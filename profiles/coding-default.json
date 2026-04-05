@@ -5,6 +5,11 @@
     "Worker",
     "Critic"
   ],
+  "sub_agent_policy": {
+    "worker_spawn_strategy": "ToolCalls",
+    "critic_review_mode": "OnFailure",
+    "max_children_per_task": 2
+  },
   "tool_allowlist": [
     "shell",
     "filesystem",

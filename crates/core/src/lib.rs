@@ -113,6 +113,36 @@ impl Default for ExecutionBudget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum WorkerSpawnStrategy {
+    Never,
+    ToolCalls,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum CriticReviewMode {
+    Never,
+    OnFailure,
+    Always,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubAgentPolicy {
+    pub worker_spawn_strategy: WorkerSpawnStrategy,
+    pub critic_review_mode: CriticReviewMode,
+    pub max_children_per_task: u8,
+}
+
+impl Default for SubAgentPolicy {
+    fn default() -> Self {
+        Self {
+            worker_spawn_strategy: WorkerSpawnStrategy::ToolCalls,
+            critic_review_mode: CriticReviewMode::OnFailure,
+            max_children_per_task: 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum MessageRole {
     User,
     Assistant,
@@ -135,6 +165,7 @@ pub struct ConversationTurn {
 pub struct AgentProfile {
     pub name: String,
     pub role_policy: Vec<AgentRole>,
+    pub sub_agent_policy: SubAgentPolicy,
     pub tool_allowlist: Vec<String>,
     pub brain_bindings: Vec<String>,
     pub budget: ExecutionBudget,
@@ -149,6 +180,7 @@ impl AgentProfile {
         Self {
             name: "coding-default".to_string(),
             role_policy: vec![AgentRole::Coordinator, AgentRole::Worker, AgentRole::Critic],
+            sub_agent_policy: SubAgentPolicy::default(),
             tool_allowlist: vec![
                 "shell".to_string(),
                 "filesystem".to_string(),
@@ -174,6 +206,11 @@ impl AgentProfile {
         Self {
             name: name.to_string(),
             role_policy: vec![AgentRole::Coordinator, AgentRole::Worker],
+            sub_agent_policy: SubAgentPolicy {
+                worker_spawn_strategy: WorkerSpawnStrategy::Never,
+                critic_review_mode: CriticReviewMode::Never,
+                max_children_per_task: 0,
+            },
             tool_allowlist: Vec::new(),
             brain_bindings: vec!["knowledge.placeholder".to_string()],
             budget: ExecutionBudget::default(),

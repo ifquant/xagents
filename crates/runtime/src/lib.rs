@@ -1,8 +1,9 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use xagents_core::{
-    AgentId, AgentProfile, AgentRole, ApprovalDecision, ExecutionEvent, ExecutionState, SessionId,
-    SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError, ToolErrorKind,
+    AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
+    ExecutionState, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError,
+    ToolErrorKind, WorkerSpawnStrategy,
 };
 use xagents_session::{SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -71,6 +72,11 @@ impl AgentRuntime {
         current_depth < profile.budget.max_spawn_depth
     }
 
+    #[must_use]
+    pub fn can_spawn_more_children(profile: &AgentProfile, spawned_children: u8) -> bool {
+        spawned_children < profile.sub_agent_policy.max_children_per_task
+    }
+
     async fn persist_event(&self, session_id: &SessionId, events: &mut Vec<ExecutionEvent>, event: ExecutionEvent) -> Result<ExecutionState> {
         let next_state = events
             .last()
@@ -130,6 +136,7 @@ impl AgentRuntime {
         let coordinator_id = AgentId::new();
         let worker_id = AgentId::new();
         let mut events = Vec::new();
+        let mut spawned_children = 0_u8;
 
         self
             .persist_event(
@@ -155,18 +162,51 @@ impl AgentRuntime {
             )
             .await?;
 
-        if !Self::can_spawn_child(&profile, 0) {
+        if matches!(
+            profile.sub_agent_policy.worker_spawn_strategy,
+            WorkerSpawnStrategy::Never
+        ) {
             let state = self
                 .persist_event(
                     &session_id,
                     &mut events,
                     ExecutionEvent::ToolCallDenied {
                         call_id: ToolCallId::new(),
-                        reason: "worker spawn depth exceeded".to_string(),
+                        reason: "worker spawning disabled by profile".to_string(),
                     },
                 )
                 .await?;
-            let final_output = "spawn denied by max depth".to_string();
+            let final_output = "worker spawning disabled by profile".to_string();
+            self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
+                .await?;
+            return Ok(SessionHandle {
+                session_id,
+                task_id,
+                final_output,
+                state,
+            });
+        }
+
+        if !Self::can_spawn_child(&profile, 0) || !Self::can_spawn_more_children(&profile, spawned_children) {
+            let state = self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::ToolCallDenied {
+                        call_id: ToolCallId::new(),
+                        reason: if !Self::can_spawn_child(&profile, 0) {
+                            "worker spawn depth exceeded".to_string()
+                        } else {
+                            "worker spawn budget exceeded".to_string()
+                        },
+                    },
+                )
+                .await?;
+            let final_output = if !Self::can_spawn_child(&profile, 0) {
+                "spawn denied by max depth".to_string()
+            } else {
+                "spawn denied by child budget".to_string()
+            };
             self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
                 .await?;
             return Ok(SessionHandle {
@@ -185,10 +225,11 @@ impl AgentRuntime {
                     agent_id: worker_id.clone(),
                     role: AgentRole::Worker,
                     depth: 1,
-                    spawned_by: Some(coordinator_id),
+                    spawned_by: Some(coordinator_id.clone()),
                 },
             )
             .await?;
+        spawned_children += 1;
 
         if profile.budget.max_tool_calls == 0 {
             let state = self
@@ -209,7 +250,7 @@ impl AgentRuntime {
             });
         }
 
-        let tool_call = self.build_tool_call(&input, worker_id);
+        let tool_call = self.build_tool_call(&input, worker_id.clone());
         self
             .persist_event(
                 &session_id,
@@ -272,7 +313,7 @@ impl AgentRuntime {
         let execution = self.tool_executor.execute(&tool_call, &tool_context);
 
         let execution_result = timeout(Duration::from_secs(profile.timeout_secs), execution).await;
-        let (state, final_output) = match execution_result {
+        let (state, mut final_output, failed) = match execution_result {
             Ok(Ok(tool_result)) if tool_result.success => {
                 if let Some(stdout) = tool_result.output.get("stdout").and_then(|value| value.as_str()) {
                     if !stdout.trim().is_empty() {
@@ -309,7 +350,7 @@ impl AgentRuntime {
                         },
                     )
                     .await?;
-                (state, merged)
+                (state, merged, false)
             }
             Ok(Ok(tool_result)) => {
                 let error = tool_result.error.unwrap_or(ToolError {
@@ -326,7 +367,7 @@ impl AgentRuntime {
                         },
                     )
                     .await?;
-                (state, format!("tool execution failed: {}", error.message))
+                (state, format!("tool execution failed: {}", error.message), true)
             }
             Ok(Err(error)) => {
                 let error = ToolError {
@@ -343,15 +384,55 @@ impl AgentRuntime {
                         },
                     )
                     .await?;
-                (state, format!("tool execution failed: {}", error.message))
+                (state, format!("tool execution failed: {}", error.message), true)
             }
             Err(_) => {
                 let state = self
                     .persist_event(&session_id, &mut events, ExecutionEvent::SessionTimedOut)
                     .await?;
-                (state, "task timed out".to_string())
+                (state, "task timed out".to_string(), true)
             }
         };
+
+        let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
+            CriticReviewMode::Never => false,
+            CriticReviewMode::OnFailure => failed,
+            CriticReviewMode::Always => true,
+        };
+
+        if should_spawn_critic
+            && Self::can_spawn_child(&profile, 0)
+            && Self::can_spawn_more_children(&profile, spawned_children)
+        {
+            let critic_id = AgentId::new();
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::AgentSpawned {
+                        agent_id: critic_id,
+                        role: AgentRole::Critic,
+                        depth: 1,
+                        spawned_by: Some(coordinator_id.clone()),
+                    },
+                )
+                .await?;
+            let critique = if failed {
+                format!("critic review: investigate failure path for input `{input}`")
+            } else {
+                format!("critic review: successful execution path accepted for input `{input}`")
+            };
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::MessageMerged {
+                        content: critique.clone(),
+                    },
+                )
+                .await?;
+            final_output = format!("{final_output}\n{critique}");
+        }
 
         self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
             .await?;
@@ -505,6 +586,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_spawn_policy_can_disable_child_agents() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = AgentProfile::coding_default();
+        profile.sub_agent_policy.worker_spawn_strategy = WorkerSpawnStrategy::Never;
+
+        let handle = runtime
+            .start_task("shell:printf 'blocked\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Failed);
+        assert!(handle.final_output.contains("worker spawning disabled"));
+    }
+
+    #[tokio::test]
+    async fn critic_can_review_failed_execution() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task("shell:false".to_string(), AgentProfile::coding_default())
+            .await
+            .expect("start task");
+
+        assert!(handle.final_output.contains("critic review"));
+    }
+
+    #[tokio::test]
     async fn timeout_is_reported() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -517,6 +627,6 @@ mod tests {
             .expect("start task");
 
         assert_eq!(handle.state, ExecutionState::TimedOut);
-        assert_eq!(handle.final_output, "task timed out");
+        assert!(handle.final_output.starts_with("task timed out"));
     }
 }

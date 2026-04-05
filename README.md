@@ -153,6 +153,7 @@ cargo run -p xagents-cli -- schema
 它们固定了这些装配维度：
 
 - `role_policy`
+- `sub_agent_policy`
 - `tool_allowlist`
 - `brain_bindings`
 - `budget`
@@ -161,6 +162,18 @@ cargo run -p xagents-cli -- schema
 - `permission_policy`
 
 这一步的目的，是把“agent 如何装配”从代码硬编码提升成外部配置入口，为后续领域 agent 扩展做准备。
+
+`sub_agent_policy` 当前控制：
+
+- `worker_spawn_strategy`
+- `critic_review_mode`
+- `max_children_per_task`
+
+也就是说，profile 现在可以直接声明：
+
+- 当前任务是否允许派生 worker
+- 失败后是否需要 critic 介入
+- 一个任务最多允许产生多少个子 agent
 
 ## 推荐阅读顺序
 
@@ -176,7 +189,6 @@ cargo run -p xagents-cli -- schema
 
 当前最合理的后续工作是：
 
-1. 把 `AgentProfile` 提升成可加载配置，而不只是在代码里构造
-2. 明确 sub-agent 生命周期和 spawn policy
-3. 补第一批真实 brain adapters
-4. 再考虑 daemon / RPC 或 richer CLI
+1. 补第一批真实 brain adapters
+2. 再考虑 daemon / RPC 或 richer CLI
+3. 之后再扩更复杂的 sub-agent 协调策略

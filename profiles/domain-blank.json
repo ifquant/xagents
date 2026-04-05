@@ -4,6 +4,11 @@
     "Coordinator",
     "Worker"
   ],
+  "sub_agent_policy": {
+    "worker_spawn_strategy": "Never",
+    "critic_review_mode": "Never",
+    "max_children_per_task": 0
+  },
   "tool_allowlist": [],
   "brain_bindings": [
     "knowledge.placeholder"
