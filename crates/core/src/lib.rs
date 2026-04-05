@@ -1,6 +1,9 @@
+use anyhow::{Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 macro_rules! id_type {
@@ -182,6 +185,25 @@ impl AgentProfile {
             },
         }
     }
+
+    #[must_use]
+    pub fn file_name(name: &str) -> String {
+        format!("{name}.json")
+    }
+
+    #[must_use]
+    pub fn path_in(dir: impl AsRef<Path>, name: &str) -> PathBuf {
+        dir.as_ref().join(Self::file_name(name))
+    }
+
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("failed to read profile file {}", path.display()))?;
+        let profile = serde_json::from_str::<Self>(&content)
+            .with_context(|| format!("failed to parse profile file {}", path.display()))?;
+        Ok(profile)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -304,6 +326,8 @@ pub struct SessionSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::tempdir;
 
     #[test]
     fn state_machine_moves_through_tool_flow() {
@@ -340,5 +364,17 @@ mod tests {
         let json = serde_json::to_string(&event).expect("serialize");
         let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn agent_profile_loads_from_json_file() {
+        let dir = tempdir().expect("tempdir");
+        let path = AgentProfile::path_in(dir.path(), "coding-default");
+        let original = AgentProfile::coding_default();
+        let data = serde_json::to_string_pretty(&original).expect("serialize");
+        fs::write(&path, data).expect("write profile");
+
+        let loaded = AgentProfile::load_from_path(&path).expect("load profile");
+        assert_eq!(loaded, original);
     }
 }

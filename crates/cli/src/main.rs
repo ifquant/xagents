@@ -14,6 +14,8 @@ use std::sync::Arc;
 struct Cli {
     #[arg(long, default_value = ".xagents-state")]
     state_dir: PathBuf,
+    #[arg(long, default_value = "profiles")]
+    profiles_dir: PathBuf,
     #[arg(long)]
     trace: bool,
     #[command(subcommand)]
@@ -23,6 +25,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Run {
+        #[arg(long, default_value = "coding-default")]
+        profile: String,
         input: String,
     },
     Resume {
@@ -42,9 +46,10 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Run { input } => {
+        Commands::Run { profile, input } => {
             let runtime = build_runtime(&cli.state_dir)?;
-            let handle = runtime.start_task(input, AgentProfile::coding_default()).await?;
+            let profile = load_profile(&cli.profiles_dir, &profile)?;
+            let handle = runtime.start_task(input, profile).await?;
             println!("session_id={}", handle.session_id.0);
             println!("state={:?}", handle.state);
             println!("{}", handle.final_output);
@@ -78,4 +83,9 @@ fn build_runtime(state_dir: &PathBuf) -> Result<AgentRuntime> {
         Arc::new(StaticPermissionGate),
         working_dir,
     ))
+}
+
+fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {
+    let path = AgentProfile::path_in(profiles_dir, profile_name);
+    AgentProfile::load_from_path(path)
 }

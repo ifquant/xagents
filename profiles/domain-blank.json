@@ -1,0 +1,22 @@
+{
+  "name": "domain-blank",
+  "role_policy": [
+    "Coordinator",
+    "Worker"
+  ],
+  "tool_allowlist": [],
+  "brain_bindings": [
+    "knowledge.placeholder"
+  ],
+  "budget": {
+    "max_tool_calls": 4,
+    "max_steps": 12,
+    "max_spawn_depth": 1
+  },
+  "timeout_secs": 5,
+  "result_schema": "application/json",
+  "permission_policy": {
+    "allowlist": [],
+    "auto_allow": false
+  }
+}

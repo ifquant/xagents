@@ -14,6 +14,7 @@
 
 - Rust workspace + 7 个 crates
 - 最小 CLI
+- `profiles/` 中的可加载 agent profiles
 - `Coordinator -> Worker -> Tool -> Merge -> Session Persist` 最小闭环
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
@@ -65,6 +66,12 @@ cargo run -p xagents-cli -- --help
 cargo run -p xagents-cli -- run "shell:printf 'hello xagents\n'"
 ```
 
+用显式 profile 跑任务：
+
+```bash
+cargo run -p xagents-cli -- run --profile coding-default "shell:printf 'hello xagents\n'"
+```
+
 读取某个 session：
 
 ```bash
@@ -96,6 +103,8 @@ cargo run -p xagents-cli -- schema
 - `ToolCall`, `ToolResult`, `ToolSpec`
 - `ExecutionEvent`, `ExecutionState`
 - `AgentProfile`, `ExecutionBudget`, `PermissionPolicy`
+
+当前 `AgentProfile` 已经支持从 `profiles/<name>.json` 加载。
 
 ### `runtime`
 
@@ -133,6 +142,25 @@ cargo run -p xagents-cli -- schema
 - `ActionProvider`
 
 这意味着 Phase 1 的重点是底层 runtime 边界，而不是实际外脑接入数量。
+
+## Profile 装配
+
+当前内置两个 profile 文件：
+
+- `profiles/coding-default.json`
+- `profiles/domain-blank.json`
+
+它们固定了这些装配维度：
+
+- `role_policy`
+- `tool_allowlist`
+- `brain_bindings`
+- `budget`
+- `timeout_secs`
+- `result_schema`
+- `permission_policy`
+
+这一步的目的，是把“agent 如何装配”从代码硬编码提升成外部配置入口，为后续领域 agent 扩展做准备。
 
 ## 推荐阅读顺序
 

@@ -1,0 +1,31 @@
+{
+  "name": "coding-default",
+  "role_policy": [
+    "Coordinator",
+    "Worker",
+    "Critic"
+  ],
+  "tool_allowlist": [
+    "shell",
+    "filesystem",
+    "search"
+  ],
+  "brain_bindings": [
+    "model.stub"
+  ],
+  "budget": {
+    "max_tool_calls": 4,
+    "max_steps": 12,
+    "max_spawn_depth": 1
+  },
+  "timeout_secs": 5,
+  "result_schema": "text/plain",
+  "permission_policy": {
+    "allowlist": [
+      "shell",
+      "filesystem",
+      "search"
+    ],
+    "auto_allow": true
+  }
+}
