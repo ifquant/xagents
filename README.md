@@ -1,0 +1,154 @@
+# xagents
+
+`xagents` 是一个用 Rust 构建的 multi-agent runtime。它的目标不是只复刻一个 coding CLI，而是先做出稳定的 agent orchestration、tool execution、session persistence 和 profile 装配底座，再在这个底座上扩展 coding agent 与各类领域 agents。
+
+当前仓库的参考优先级是：
+
+- 第一参考：`claude-code-best`
+- 第二参考：`claw/openclaw`
+- 低优先级噪声对照：`claw-code`
+
+## 当前状态
+
+当前已经落地的是 Phase 1 骨架：
+
+- Rust workspace + 7 个 crates
+- 最小 CLI
+- `Coordinator -> Worker -> Tool -> Merge -> Session Persist` 最小闭环
+- `JSONL event log + snapshot` 持久化
+- `shell`、`filesystem`、`search` 三个基础工具
+- `BrainProvider` 三层接口占位
+- event / tool / snapshot schema 导出
+
+当前还没有做的部分：
+
+- 真正的 sub-agent 扩张策略
+- compact / summarize
+- 真实 model / knowledge / action brain adapters
+- daemon / RPC
+- 完整 TUI / Claude Code 风格命令兼容
+
+## 仓库结构
+
+```text
+xagents/
+├── crates/
+│   ├── core/        # IDs、events、states、profiles、tool/result types
+│   ├── runtime/     # 调度、状态机、permission gate、最小执行链路
+│   ├── tools/       # tool protocol + shell/filesystem/search/web stub
+│   ├── session/     # JSONL event log + snapshot + resume
+│   ├── brains/      # ModelProvider / KnowledgeProvider / ActionProvider traits
+│   ├── protocol/    # schema 导出
+│   └── cli/         # xagents-cli
+├── notes/           # 研究拆解、架构文档、Rust 复刻计划
+├── tutorials/commit/
+└── claude-code-tangtao.tar.gz
+```
+
+## 快速开始
+
+运行测试：
+
+```bash
+cargo test
+```
+
+查看 CLI 帮助：
+
+```bash
+cargo run -p xagents-cli -- --help
+```
+
+跑一个最小 shell 闭环：
+
+```bash
+cargo run -p xagents-cli -- run "shell:printf 'hello xagents\n'"
+```
+
+读取某个 session：
+
+```bash
+cargo run -p xagents-cli -- resume <session-id>
+```
+
+导出 schema：
+
+```bash
+cargo run -p xagents-cli -- schema
+```
+
+默认状态目录是：
+
+```text
+.xagents-state/
+├── events/<session-id>.jsonl
+└── snapshots/<session-id>/<seq>.json
+```
+
+## 当前实现边界
+
+### `core`
+
+定义跨 crate 的稳定类型：
+
+- `AgentId`, `TaskId`, `SessionId`, `EventId`
+- `AgentRole`
+- `ToolCall`, `ToolResult`, `ToolSpec`
+- `ExecutionEvent`, `ExecutionState`
+- `AgentProfile`, `ExecutionBudget`, `PermissionPolicy`
+
+### `runtime`
+
+当前运行模型固定为：
+
+- 一个顶层任务对应一个 `Coordinator`
+- `Coordinator` 最多派生有限 `Worker`
+- `Worker` 发起工具调用
+- 所有工具执行必须经过 `PermissionGate`
+- 所有关键状态变化都落为 `ExecutionEvent`
+
+### `tools`
+
+当前内置工具：
+
+- `shell`
+- `filesystem`
+- `search`
+- `web` stub
+
+### `session`
+
+当前恢复模型：
+
+- append-only JSONL event log
+- 周期性 snapshot
+- `resume(session_id)` 回放和恢复
+
+### `brains`
+
+当前只定义接口：
+
+- `ModelProvider`
+- `KnowledgeProvider`
+- `ActionProvider`
+
+这意味着 Phase 1 的重点是底层 runtime 边界，而不是实际外脑接入数量。
+
+## 推荐阅读顺序
+
+如果你要继续推进这个仓库，建议先读：
+
+1. `notes/rust-port-plan.md`
+2. `notes/rust-port-architecture.md`
+3. `notes/claude-code-best-breakdown.md`
+4. `notes/openclaw-breakdown.md`
+5. `AGENTS.md`
+
+## 下一步方向
+
+当前最合理的后续工作是：
+
+1. 把 `AgentProfile` 提升成可加载配置，而不只是在代码里构造
+2. 明确 sub-agent 生命周期和 spawn policy
+3. 补第一批真实 brain adapters
+4. 再考虑 daemon / RPC 或 richer CLI
