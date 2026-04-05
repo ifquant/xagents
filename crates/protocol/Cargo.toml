@@ -1,0 +1,12 @@
+[package]
+name = "xagents-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+xagents-core = { path = "../core" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true

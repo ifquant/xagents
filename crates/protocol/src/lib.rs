@@ -1,0 +1,33 @@
+use xagents_core::{ExecutionEvent, SessionSnapshot, ToolCall, ToolResult};
+use schemars::{schema_for, JsonSchema};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SchemaBundle {
+    pub execution_event: Value,
+    pub tool_call: Value,
+    pub tool_result: Value,
+    pub session_snapshot: Value,
+}
+
+#[must_use]
+pub fn export_schema_bundle() -> SchemaBundle {
+    SchemaBundle {
+        execution_event: serde_json::to_value(schema_for!(ExecutionEvent)).expect("schema"),
+        tool_call: serde_json::to_value(schema_for!(ToolCall)).expect("schema"),
+        tool_result: serde_json::to_value(schema_for!(ToolResult)).expect("schema"),
+        session_snapshot: serde_json::to_value(schema_for!(SessionSnapshot)).expect("schema"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_bundle_contains_execution_event() {
+        let bundle = export_schema_bundle();
+        assert!(bundle.execution_event.is_object());
+    }
+}

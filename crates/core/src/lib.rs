@@ -1,0 +1,344 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+macro_rules! id_type {
+    ($name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+        pub struct $name(pub String);
+
+        impl $name {
+            #[must_use]
+            pub fn new() -> Self {
+                Self(Uuid::now_v7().to_string())
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+    };
+}
+
+id_type!(AgentId);
+id_type!(TaskId);
+id_type!(SessionId);
+id_type!(EventId);
+id_type!(ToolCallId);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum AgentRole {
+    Coordinator,
+    Worker,
+    Critic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ToolPermissionLevel {
+    ReadOnly,
+    Execute,
+    Write,
+    Network,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ToolErrorKind {
+    Validation,
+    PermissionDenied,
+    ExecutionFailed,
+    Timeout,
+    Cancelled,
+    NotImplemented,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolSpec {
+    pub name: String,
+    pub input_schema: Value,
+    pub output_schema: Value,
+    pub permission: ToolPermissionLevel,
+    pub auto_allowed: bool,
+    pub streaming: bool,
+    pub error_kinds: Vec<ToolErrorKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolCall {
+    pub id: ToolCallId,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub requested_by: AgentId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolError {
+    pub kind: ToolErrorKind,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolResult {
+    pub success: bool,
+    pub output: Value,
+    pub error: Option<ToolError>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PermissionPolicy {
+    pub allowlist: Vec<String>,
+    pub auto_allow: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecutionBudget {
+    pub max_tool_calls: u32,
+    pub max_steps: u32,
+    pub max_spawn_depth: u8,
+}
+
+impl Default for ExecutionBudget {
+    fn default() -> Self {
+        Self {
+            max_tool_calls: 4,
+            max_steps: 12,
+            max_spawn_depth: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum MessageRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Message {
+    pub role: MessageRole,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConversationTurn {
+    pub request: Message,
+    pub response: Option<Message>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentProfile {
+    pub name: String,
+    pub role_policy: Vec<AgentRole>,
+    pub tool_allowlist: Vec<String>,
+    pub brain_bindings: Vec<String>,
+    pub budget: ExecutionBudget,
+    pub timeout_secs: u64,
+    pub result_schema: String,
+    pub permission_policy: PermissionPolicy,
+}
+
+impl AgentProfile {
+    #[must_use]
+    pub fn coding_default() -> Self {
+        Self {
+            name: "coding-default".to_string(),
+            role_policy: vec![AgentRole::Coordinator, AgentRole::Worker, AgentRole::Critic],
+            tool_allowlist: vec![
+                "shell".to_string(),
+                "filesystem".to_string(),
+                "search".to_string(),
+            ],
+            brain_bindings: vec!["model.stub".to_string()],
+            budget: ExecutionBudget::default(),
+            timeout_secs: 5,
+            result_schema: "text/plain".to_string(),
+            permission_policy: PermissionPolicy {
+                allowlist: vec![
+                    "shell".to_string(),
+                    "filesystem".to_string(),
+                    "search".to_string(),
+                ],
+                auto_allow: true,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn blank_domain(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            role_policy: vec![AgentRole::Coordinator, AgentRole::Worker],
+            tool_allowlist: Vec::new(),
+            brain_bindings: vec!["knowledge.placeholder".to_string()],
+            budget: ExecutionBudget::default(),
+            timeout_secs: 5,
+            result_schema: "application/json".to_string(),
+            permission_policy: PermissionPolicy {
+                allowlist: Vec::new(),
+                auto_allow: false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ApprovalDecision {
+    Allow,
+    Deny { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ExecutionState {
+    Idle,
+    Running,
+    WaitingForApproval,
+    RunningTool,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum ExecutionEvent {
+    SessionStarted {
+        session_id: SessionId,
+        task_id: TaskId,
+        input: String,
+    },
+    SessionResumed {
+        session_id: SessionId,
+    },
+    AgentSpawned {
+        agent_id: AgentId,
+        role: AgentRole,
+        depth: u8,
+        spawned_by: Option<AgentId>,
+    },
+    StateChanged {
+        from: ExecutionState,
+        to: ExecutionState,
+    },
+    ToolCallRequested {
+        call: ToolCall,
+    },
+    ToolCallApproved {
+        call_id: ToolCallId,
+    },
+    ToolCallDenied {
+        call_id: ToolCallId,
+        reason: String,
+    },
+    ToolCallStarted {
+        call_id: ToolCallId,
+        tool_name: String,
+    },
+    ToolCallStdoutChunk {
+        call_id: ToolCallId,
+        chunk: String,
+    },
+    ToolCallCompleted {
+        call_id: ToolCallId,
+        result: ToolResult,
+    },
+    ToolCallFailed {
+        call_id: ToolCallId,
+        error: ToolError,
+    },
+    BudgetExhausted {
+        remaining: u32,
+    },
+    MessageMerged {
+        content: String,
+    },
+    SessionSnapshotted {
+        seq: u64,
+    },
+    SessionCompleted {
+        final_output: String,
+    },
+    SessionTimedOut,
+}
+
+impl ExecutionState {
+    #[must_use]
+    pub fn transition(&self, event: &ExecutionEvent) -> Self {
+        match event {
+            ExecutionEvent::SessionStarted { .. }
+            | ExecutionEvent::AgentSpawned { .. }
+            | ExecutionEvent::ToolCallRequested { .. }
+            | ExecutionEvent::ToolCallApproved { .. }
+            | ExecutionEvent::ToolCallStarted { .. }
+            | ExecutionEvent::ToolCallStdoutChunk { .. }
+            | ExecutionEvent::MessageMerged { .. }
+            | ExecutionEvent::SessionSnapshotted { .. } => match event {
+                ExecutionEvent::ToolCallRequested { .. } => Self::WaitingForApproval,
+                ExecutionEvent::ToolCallStarted { .. } => Self::RunningTool,
+                _ => Self::Running,
+            },
+            ExecutionEvent::StateChanged { to, .. } => to.clone(),
+            ExecutionEvent::ToolCallDenied { .. }
+            | ExecutionEvent::ToolCallFailed { .. }
+            | ExecutionEvent::BudgetExhausted { .. } => Self::Failed,
+            ExecutionEvent::SessionCompleted { .. } => Self::Completed,
+            ExecutionEvent::SessionTimedOut => Self::TimedOut,
+            ExecutionEvent::SessionResumed { .. } => Self::Running,
+            ExecutionEvent::ToolCallCompleted { .. } => Self::Running,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSnapshot {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub seq: u64,
+    pub state: ExecutionState,
+    pub final_output: Option<String>,
+    pub events_written: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_machine_moves_through_tool_flow() {
+        let idle = ExecutionState::Idle;
+        let requested = idle.transition(&ExecutionEvent::ToolCallRequested {
+            call: ToolCall {
+                id: ToolCallId::new(),
+                tool_name: "shell".to_string(),
+                arguments: Value::Null,
+                requested_by: AgentId::new(),
+            },
+        });
+        assert_eq!(requested, ExecutionState::WaitingForApproval);
+
+        let running_tool = requested.transition(&ExecutionEvent::ToolCallStarted {
+            call_id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+        });
+        assert_eq!(running_tool, ExecutionState::RunningTool);
+
+        let completed = running_tool.transition(&ExecutionEvent::SessionCompleted {
+            final_output: "ok".to_string(),
+        });
+        assert_eq!(completed, ExecutionState::Completed);
+    }
+
+    #[test]
+    fn execution_event_round_trips() {
+        let event = ExecutionEvent::ToolCallDenied {
+            call_id: ToolCallId::new(),
+            reason: "blocked".to_string(),
+        };
+
+        let json = serde_json::to_string(&event).expect("serialize");
+        let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, event);
+    }
+}

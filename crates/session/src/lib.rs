@@ -1,0 +1,148 @@
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use xagents_core::{ExecutionEvent, SessionId, SessionSnapshot};
+use std::path::{Path, PathBuf};
+use tokio::fs;
+use tokio::io::AsyncWriteExt;
+
+#[derive(Clone, Debug)]
+pub struct SessionRecord {
+    pub session_id: SessionId,
+    pub events: Vec<ExecutionEvent>,
+    pub latest_snapshot: Option<SessionSnapshot>,
+}
+
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn append(&self, session_id: &SessionId, event: &ExecutionEvent) -> Result<()>;
+    async fn snapshot(&self, snapshot: &SessionSnapshot) -> Result<()>;
+    async fn resume(&self, session_id: &SessionId) -> Result<SessionRecord>;
+}
+
+#[derive(Clone, Debug)]
+pub struct FileSessionStore {
+    base_dir: PathBuf,
+}
+
+impl FileSessionStore {
+    #[must_use]
+    pub fn new(base_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            base_dir: base_dir.into(),
+        }
+    }
+
+    fn events_path(&self, session_id: &SessionId) -> PathBuf {
+        self.base_dir.join("events").join(format!("{}.jsonl", session_id.0))
+    }
+
+    fn snapshots_dir(&self, session_id: &SessionId) -> PathBuf {
+        self.base_dir.join("snapshots").join(&session_id.0)
+    }
+
+    async fn ensure_parent(path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SessionStore for FileSessionStore {
+    async fn append(&self, session_id: &SessionId, event: &ExecutionEvent) -> Result<()> {
+        let path = self.events_path(session_id);
+        Self::ensure_parent(&path).await?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        let line = serde_json::to_string(event)?;
+        file.write_all(line.as_bytes()).await?;
+        file.write_all(b"\n").await?;
+        Ok(())
+    }
+
+    async fn snapshot(&self, snapshot: &SessionSnapshot) -> Result<()> {
+        let dir = self.snapshots_dir(&snapshot.session_id);
+        fs::create_dir_all(&dir).await?;
+        let path = dir.join(format!("{:020}.json", snapshot.seq));
+        let data = serde_json::to_vec_pretty(snapshot)?;
+        fs::write(path, data).await?;
+        Ok(())
+    }
+
+    async fn resume(&self, session_id: &SessionId) -> Result<SessionRecord> {
+        let events_path = self.events_path(session_id);
+        let mut events = Vec::new();
+        if events_path.exists() {
+            let content = fs::read_to_string(&events_path).await?;
+            for line in content.lines().filter(|line| !line.trim().is_empty()) {
+                events.push(serde_json::from_str::<ExecutionEvent>(line)?);
+            }
+        }
+
+        let snapshot_dir = self.snapshots_dir(session_id);
+        let latest_snapshot = if snapshot_dir.exists() {
+            let mut dir = fs::read_dir(&snapshot_dir).await?;
+            let mut latest: Option<PathBuf> = None;
+            while let Some(entry) = dir.next_entry().await? {
+                let path = entry.path();
+                if latest.as_ref().is_none_or(|current| path.file_name() > current.file_name()) {
+                    latest = Some(path);
+                }
+            }
+            match latest {
+                Some(path) => {
+                    let data = fs::read_to_string(path).await?;
+                    Some(serde_json::from_str(&data).context("invalid snapshot")?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        Ok(SessionRecord {
+            session_id: session_id.clone(),
+            events,
+            latest_snapshot,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xagents_core::{ExecutionState, TaskId};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn append_and_resume_round_trip() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let event = ExecutionEvent::SessionStarted {
+            session_id: session_id.clone(),
+            task_id: TaskId::new(),
+            input: "shell:printf test".to_string(),
+        };
+        store.append(&session_id, &event).await.expect("append");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: TaskId::new(),
+                seq: 1,
+                state: ExecutionState::Running,
+                final_output: None,
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events.len(), 1);
+        assert!(resumed.latest_snapshot.is_some());
+    }
+}

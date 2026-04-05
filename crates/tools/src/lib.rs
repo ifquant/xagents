@@ -1,0 +1,254 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use xagents_core::{ToolCall, ToolError, ToolErrorKind, ToolPermissionLevel, ToolResult, ToolSpec};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use tokio::process::Command;
+
+#[derive(Clone, Debug)]
+pub struct ToolContext {
+    pub working_dir: PathBuf,
+}
+
+#[async_trait]
+pub trait ToolExecutor: Send + Sync {
+    async fn execute(&self, call: &ToolCall, context: &ToolContext) -> Result<ToolResult>;
+    fn specs(&self) -> Vec<ToolSpec>;
+}
+
+#[derive(Default)]
+pub struct BasicToolExecutor;
+
+impl BasicToolExecutor {
+    async fn run_shell(&self, command: &str, working_dir: &PathBuf) -> Result<ToolResult> {
+        let output = Command::new("sh")
+            .arg("-lc")
+            .arg(command)
+            .current_dir(working_dir)
+            .output()
+            .await?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if output.status.success() {
+            Ok(ToolResult {
+                success: true,
+                output: json!({
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "status": output.status.code(),
+                }),
+                error: None,
+            })
+        } else {
+            Ok(ToolResult {
+                success: false,
+                output: json!({
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "status": output.status.code(),
+                }),
+                error: Some(ToolError {
+                    kind: ToolErrorKind::ExecutionFailed,
+                    message: "shell command failed".to_string(),
+                }),
+            })
+        }
+    }
+
+    async fn run_filesystem(&self, arguments: &Value, working_dir: &PathBuf) -> Result<ToolResult> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("read");
+        let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+        let full_path = working_dir.join(path);
+        match action {
+            "read" => {
+                let content = tokio::fs::read_to_string(&full_path).await?;
+                Ok(ToolResult {
+                    success: true,
+                    output: json!({ "path": full_path, "content": content }),
+                    error: None,
+                })
+            }
+            "list" => {
+                let mut dir = tokio::fs::read_dir(&full_path).await?;
+                let mut entries = Vec::new();
+                while let Some(entry) = dir.next_entry().await? {
+                    entries.push(entry.file_name().to_string_lossy().to_string());
+                }
+                entries.sort();
+                Ok(ToolResult {
+                    success: true,
+                    output: json!({ "path": full_path, "entries": entries }),
+                    error: None,
+                })
+            }
+            _ => Ok(ToolResult {
+                success: false,
+                output: json!({ "path": full_path, "action": action }),
+                error: Some(ToolError {
+                    kind: ToolErrorKind::Validation,
+                    message: format!("unsupported filesystem action: {action}"),
+                }),
+            }),
+        }
+    }
+
+    async fn run_search(&self, arguments: &Value, working_dir: &PathBuf) -> Result<ToolResult> {
+        let pattern = arguments
+            .get("pattern")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+        let output = match Command::new("rg")
+            .arg("--line-number")
+            .arg("--color")
+            .arg("never")
+            .arg(pattern)
+            .arg(path)
+            .current_dir(working_dir)
+            .output()
+            .await
+        {
+            Ok(output) => output,
+            Err(_) => {
+                Command::new("grep")
+                    .arg("-R")
+                    .arg("-n")
+                    .arg(pattern)
+                    .arg(path)
+                    .current_dir(working_dir)
+                    .output()
+                    .await?
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        Ok(ToolResult {
+            success: output.status.success(),
+            output: json!({
+                "stdout": stdout,
+                "stderr": stderr,
+                "status": output.status.code(),
+            }),
+            error: if output.status.success() {
+                None
+            } else {
+                Some(ToolError {
+                    kind: ToolErrorKind::ExecutionFailed,
+                    message: "search command failed".to_string(),
+                })
+            },
+        })
+    }
+
+    fn web_stub(&self) -> ToolResult {
+        ToolResult {
+            success: false,
+            output: json!({ "status": "not_implemented" }),
+            error: Some(ToolError {
+                kind: ToolErrorKind::NotImplemented,
+                message: "web tool is reserved for a later phase".to_string(),
+            }),
+        }
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for BasicToolExecutor {
+    async fn execute(&self, call: &ToolCall, context: &ToolContext) -> Result<ToolResult> {
+        match call.tool_name.as_str() {
+            "shell" => {
+                let command = call.arguments.get("command").and_then(Value::as_str).unwrap_or("printf 'placeholder\n'");
+                self.run_shell(command, &context.working_dir).await
+            }
+            "filesystem" => self.run_filesystem(&call.arguments, &context.working_dir).await,
+            "search" => self.run_search(&call.arguments, &context.working_dir).await,
+            "web" => Ok(self.web_stub()),
+            other => Ok(ToolResult {
+                success: false,
+                output: json!({ "tool_name": other }),
+                error: Some(ToolError {
+                    kind: ToolErrorKind::Validation,
+                    message: format!("unknown tool: {other}"),
+                }),
+            }),
+        }
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![
+            ToolSpec {
+                name: "shell".to_string(),
+                input_schema: json!({ "type": "object", "required": ["command"] }),
+                output_schema: json!({ "type": "object", "properties": { "stdout": { "type": "string" } } }),
+                permission: ToolPermissionLevel::Execute,
+                auto_allowed: true,
+                streaming: true,
+                error_kinds: vec![ToolErrorKind::ExecutionFailed, ToolErrorKind::Timeout],
+            },
+            ToolSpec {
+                name: "filesystem".to_string(),
+                input_schema: json!({ "type": "object", "required": ["action", "path"] }),
+                output_schema: json!({ "type": "object" }),
+                permission: ToolPermissionLevel::ReadOnly,
+                auto_allowed: true,
+                streaming: false,
+                error_kinds: vec![ToolErrorKind::Validation, ToolErrorKind::ExecutionFailed],
+            },
+            ToolSpec {
+                name: "search".to_string(),
+                input_schema: json!({ "type": "object", "required": ["pattern", "path"] }),
+                output_schema: json!({ "type": "object" }),
+                permission: ToolPermissionLevel::ReadOnly,
+                auto_allowed: true,
+                streaming: false,
+                error_kinds: vec![ToolErrorKind::ExecutionFailed],
+            },
+            ToolSpec {
+                name: "web".to_string(),
+                input_schema: json!({ "type": "object" }),
+                output_schema: json!({ "type": "object" }),
+                permission: ToolPermissionLevel::Network,
+                auto_allowed: false,
+                streaming: false,
+                error_kinds: vec![ToolErrorKind::NotImplemented],
+            },
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xagents_core::{AgentId, ToolCall, ToolCallId};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn filesystem_read_returns_file_content() {
+        let dir = tempdir().expect("tempdir");
+        let file = dir.path().join("note.txt");
+        tokio::fs::write(&file, "hello").await.expect("write");
+
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "filesystem".to_string(),
+            arguments: json!({ "action": "read", "path": "note.txt" }),
+            requested_by: AgentId::new(),
+        };
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(result.success);
+        assert_eq!(result.output["content"], "hello");
+    }
+}
