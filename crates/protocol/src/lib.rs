@@ -1,7 +1,7 @@
-use xagents_core::{ExecutionEvent, SessionSnapshot, ToolCall, ToolResult};
-use schemars::{schema_for, JsonSchema};
+use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use xagents_core::{ExecutionEvent, SessionSnapshot, ToolCall, ToolResult};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaBundle {

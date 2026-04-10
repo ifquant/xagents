@@ -964,6 +964,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "xagents-brains",
  "xagents-core",
  "xagents-session",
  "xagents-tools",

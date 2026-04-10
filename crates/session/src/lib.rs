@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use xagents_core::{ExecutionEvent, SessionCompaction, SessionId, SessionSnapshot};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+use xagents_core::{ExecutionEvent, SessionCompaction, SessionId, SessionSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct SessionRecord {
@@ -92,7 +92,9 @@ impl FileSessionStore {
     }
 
     fn events_path(&self, session_id: &SessionId) -> PathBuf {
-        self.base_dir.join("events").join(format!("{}.jsonl", session_id.0))
+        self.base_dir
+            .join("events")
+            .join(format!("{}.jsonl", session_id.0))
     }
 
     fn snapshots_dir(&self, session_id: &SessionId) -> PathBuf {
@@ -161,7 +163,10 @@ impl SessionStore for FileSessionStore {
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
-                if latest.as_ref().is_none_or(|current| path.file_name() > current.file_name()) {
+                if latest
+                    .as_ref()
+                    .is_none_or(|current| path.file_name() > current.file_name())
+                {
                     latest = Some(path);
                 }
             }
@@ -182,7 +187,10 @@ impl SessionStore for FileSessionStore {
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
-                if latest.as_ref().is_none_or(|current| path.file_name() > current.file_name()) {
+                if latest
+                    .as_ref()
+                    .is_none_or(|current| path.file_name() > current.file_name())
+                {
                     latest = Some(path);
                 }
             }
@@ -220,8 +228,8 @@ impl SessionStore for FileSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xagents_core::{ExecutionState, TaskId};
     use tempfile::tempdir;
+    use xagents_core::{ExecutionState, TaskId};
 
     #[tokio::test]
     async fn append_and_resume_round_trip() {
@@ -263,7 +271,10 @@ mod tests {
         let context = resumed.resumed_context();
         assert_eq!(resumed.events.len(), 1);
         assert_eq!(resumed.active_events.len(), 1);
-        assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 1);
+        assert_eq!(
+            resumed.latest_snapshot.expect("snapshot").turns_completed,
+            1
+        );
         assert_eq!(
             resumed.latest_compaction.expect("compaction").summary,
             "summary"
@@ -272,8 +283,10 @@ mod tests {
         assert_eq!(context.active_events.len(), 1);
         assert_eq!(context.turns_completed, 1);
         assert_eq!(context.summary.as_deref(), Some("summary"));
-        assert!(context
-            .planner_prompt_for("next step")
-            .contains("new request: next step"));
+        assert!(
+            context
+                .planner_prompt_for("next step")
+                .contains("new request: next step")
+        );
     }
 }

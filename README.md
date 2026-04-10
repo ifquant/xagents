@@ -182,11 +182,12 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 ### `brains`
 
-当前只定义接口：
+当前只定义接口和 binding registry：
 
 - `ModelProvider`
 - `KnowledgeProvider`
 - `ActionProvider`
+- `BrainRegistry`
 
 这意味着 Phase 1 的重点是底层 runtime 边界，而不是实际外脑接入数量。
 
@@ -201,6 +202,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 - `role_policy`
 - `sub_agent_policy`
+- `planner_router_binding`
 - `tool_allowlist`
 - `brain_bindings`
 - `budget`
@@ -228,6 +230,18 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `heuristic`
 - `disabled`
 
+当前内置 brain binding 选择有：
+
+- `model.stub`
+- `knowledge.placeholder`
+- `action.placeholder`
+
+CLI 在启动 runtime 前会先通过统一的 capability registry 校验 profile：
+
+- planner router binding 必须可解析
+- brain bindings 必须全部注册
+- 配置错误会在 session 启动前直接失败，而不是拖到执行中途
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -243,5 +257,6 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 当前最合理的后续工作是：
 
 1. 在 `planner_router_binding` 之上接入更真实的 profile-aware 或 model-backed router/provider
-2. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
-3. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI
+2. 把 `BrainRegistry` 升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
+3. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
+4. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

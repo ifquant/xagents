@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+xagents-brains = { path = "../brains" }
 xagents-core = { path = "../core" }
 xagents-session = { path = "../session" }
 xagents-tools = { path = "../tools" }

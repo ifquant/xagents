@@ -1,9 +1,9 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use xagents_core::{ToolCall, ToolError, ToolErrorKind, ToolPermissionLevel, ToolResult, ToolSpec};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::process::Command;
+use xagents_core::{ToolCall, ToolError, ToolErrorKind, ToolPermissionLevel, ToolResult, ToolSpec};
 
 #[derive(Clone, Debug)]
 pub struct ToolContext {
@@ -160,10 +160,17 @@ impl ToolExecutor for BasicToolExecutor {
     async fn execute(&self, call: &ToolCall, context: &ToolContext) -> Result<ToolResult> {
         match call.tool_name.as_str() {
             "shell" => {
-                let command = call.arguments.get("command").and_then(Value::as_str).unwrap_or("printf 'placeholder\n'");
+                let command = call
+                    .arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("printf 'placeholder\n'");
                 self.run_shell(command, &context.working_dir).await
             }
-            "filesystem" => self.run_filesystem(&call.arguments, &context.working_dir).await,
+            "filesystem" => {
+                self.run_filesystem(&call.arguments, &context.working_dir)
+                    .await
+            }
             "search" => self.run_search(&call.arguments, &context.working_dir).await,
             "web" => Ok(self.web_stub()),
             other => Ok(ToolResult {
@@ -222,8 +229,8 @@ impl ToolExecutor for BasicToolExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xagents_core::{AgentId, ToolCall, ToolCallId};
     use tempfile::tempdir;
+    use xagents_core::{AgentId, ToolCall, ToolCallId};
 
     #[tokio::test]
     async fn filesystem_read_returns_file_content() {

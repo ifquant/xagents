@@ -1,5 +1,13 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
+use serde_json::json;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::time::{Duration, timeout};
+use tracing::instrument;
+use xagents_brains::BrainRegistry;
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
     ExecutionState, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
@@ -7,13 +15,6 @@ use xagents_core::{
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
-use serde_json::json;
-use std::collections::VecDeque;
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::time::{Duration, timeout};
-use tracing::instrument;
 
 #[derive(Clone, Debug)]
 pub struct SessionHandle {
@@ -31,7 +32,9 @@ enum PlannedTurn {
         resumed_planner_prompt: Option<String>,
         resumed_active_event_count: Option<usize>,
     },
-    Critic { prompt: String },
+    Critic {
+        prompt: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +141,34 @@ impl PlannerRouterRegistry {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct CapabilityRegistry {
+    planner_routers: PlannerRouterRegistry,
+    brains: BrainRegistry,
+}
+
+impl CapabilityRegistry {
+    #[must_use]
+    pub fn with_builtins() -> Self {
+        Self {
+            planner_routers: PlannerRouterRegistry::with_builtins(),
+            brains: BrainRegistry::with_builtins(),
+        }
+    }
+
+    pub fn validate_profile(&self, profile: &AgentProfile) -> Result<()> {
+        self.planner_routers
+            .resolve(&profile.planner_router_binding)?;
+        self.brains.validate_bindings(&profile.brain_bindings)?;
+        Ok(())
+    }
+
+    pub fn resolve_planner_router(&self, profile: &AgentProfile) -> Result<Arc<dyn PlannerRouter>> {
+        self.planner_routers
+            .resolve(&profile.planner_router_binding)
+    }
+}
+
 #[derive(Default)]
 pub struct NoopCompactionHook;
 
@@ -214,7 +245,10 @@ impl CompactionHook for HistoryWindowCompactionHook {
 #[async_trait]
 impl PermissionGate for StaticPermissionGate {
     async fn evaluate(&self, tool_call: &ToolCall, profile: &AgentProfile) -> ApprovalDecision {
-        let allowed = profile.permission_policy.allowlist.contains(&tool_call.tool_name)
+        let allowed = profile
+            .permission_policy
+            .allowlist
+            .contains(&tool_call.tool_name)
             && profile.tool_allowlist.contains(&tool_call.tool_name);
         if allowed && profile.permission_policy.auto_allow {
             ApprovalDecision::Allow
@@ -271,7 +305,9 @@ impl PlannerRouter for HeuristicPlannerRouter {
             lower.as_str(),
             "repeat last output" | "show last output" | "what was the last output"
         ) {
-            if let Some(last_output) = AgentRuntime::planner_prompt_line(planner_prompt, "last final output:") {
+            if let Some(last_output) =
+                AgentRuntime::planner_prompt_line(planner_prompt, "last final output:")
+            {
                 let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
                 return Some(format!("shell:printf '{escaped}\\n'"));
             }
@@ -340,6 +376,11 @@ impl AgentRuntime {
     }
 
     #[must_use]
+    pub fn capability_registry_with_builtins() -> CapabilityRegistry {
+        CapabilityRegistry::with_builtins()
+    }
+
+    #[must_use]
     pub fn can_spawn_child(profile: &AgentProfile, current_depth: u8) -> bool {
         current_depth < profile.budget.max_spawn_depth
     }
@@ -349,10 +390,17 @@ impl AgentRuntime {
         spawned_children < profile.sub_agent_policy.max_children_per_task
     }
 
-    async fn persist_event(&self, session_id: &SessionId, events: &mut Vec<ExecutionEvent>, event: ExecutionEvent) -> Result<ExecutionState> {
+    async fn persist_event(
+        &self,
+        session_id: &SessionId,
+        events: &mut Vec<ExecutionEvent>,
+        event: ExecutionEvent,
+    ) -> Result<ExecutionState> {
         let next_state = events
             .last()
-            .map_or(ExecutionState::Idle, |previous| ExecutionState::Idle.transition(previous))
+            .map_or(ExecutionState::Idle, |previous| {
+                ExecutionState::Idle.transition(previous)
+            })
             .transition(&event);
         self.session_store.append(session_id, &event).await?;
         events.push(event);
@@ -472,9 +520,9 @@ impl AgentRuntime {
 
     fn terminal_state(state: ExecutionState) -> ExecutionState {
         match state {
-            ExecutionState::Running | ExecutionState::RunningTool | ExecutionState::WaitingForApproval => {
-                ExecutionState::Completed
-            }
+            ExecutionState::Running
+            | ExecutionState::RunningTool
+            | ExecutionState::WaitingForApproval => ExecutionState::Completed,
             other => other,
         }
     }
@@ -554,16 +602,7 @@ impl AgentRuntime {
     pub async fn start_task(&self, input: String, profile: AgentProfile) -> Result<SessionHandle> {
         let session_id = SessionId::new();
         let task_id = TaskId::new();
-        self
-            .run_session(
-                session_id,
-                task_id,
-                input,
-                profile,
-                Vec::new(),
-                None,
-                0,
-            )
+        self.run_session(session_id, task_id, input, profile, Vec::new(), None, 0)
             .await
     }
 
@@ -608,27 +647,25 @@ impl AgentRuntime {
         let mut tool_calls_used = 0_u32;
         let mut turns_completed = initial_turns_completed;
         let initial_observation = if let Some(context) = &resumed_context {
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::SessionResumed {
-                        session_id: session_id.clone(),
-                    },
-                )
-                .await?;
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::ContextWindowRestored {
-                        active_events_from_seq: context.active_window_start_seq,
-                        active_event_count: context.active_events.len() as u32,
-                        summary_present: context.summary.is_some(),
-                        turns_completed: context.turns_completed,
-                    },
-                )
-                .await?;
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::SessionResumed {
+                    session_id: session_id.clone(),
+                },
+            )
+            .await?;
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::ContextWindowRestored {
+                    active_events_from_seq: context.active_window_start_seq,
+                    active_event_count: context.active_events.len() as u32,
+                    summary_present: context.summary.is_some(),
+                    turns_completed: context.turns_completed,
+                },
+            )
+            .await?;
             CoordinatorObservation::ResumedInput {
                 summary_present: context.summary.is_some(),
                 active_event_count: context.active_events.len(),
@@ -636,17 +673,16 @@ impl AgentRuntime {
                 planner_prompt: context.planner_prompt_for(&input),
             }
         } else {
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::SessionStarted {
-                        session_id: session_id.clone(),
-                        task_id: task_id.clone(),
-                        input: input.clone(),
-                    },
-                )
-                .await?;
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: input.clone(),
+                },
+            )
+            .await?;
             CoordinatorObservation::InitialInput
         };
         let mut turn_queue = VecDeque::from([PlannedTurn::Coordinator(CoordinatorTurn {
@@ -654,18 +690,17 @@ impl AgentRuntime {
             observation: initial_observation,
         })]);
 
-        self
-            .persist_event(
-                &session_id,
-                &mut events,
-                ExecutionEvent::AgentSpawned {
-                    agent_id: coordinator_id.clone(),
-                    role: AgentRole::Coordinator,
-                    depth: 0,
-                    spawned_by: None,
-                },
-            )
-            .await?;
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::AgentSpawned {
+                agent_id: coordinator_id.clone(),
+                role: AgentRole::Coordinator,
+                depth: 0,
+                spawned_by: None,
+            },
+        )
+        .await?;
 
         if matches!(
             profile.sub_agent_policy.worker_spawn_strategy,
@@ -699,7 +734,9 @@ impl AgentRuntime {
             });
         }
 
-        if !Self::can_spawn_child(&profile, 0) || !Self::can_spawn_more_children(&profile, spawned_children) {
+        if !Self::can_spawn_child(&profile, 0)
+            || !Self::can_spawn_more_children(&profile, spawned_children)
+        {
             let state = self
                 .persist_event(
                     &session_id,
@@ -736,18 +773,17 @@ impl AgentRuntime {
             });
         }
 
-        self
-            .persist_event(
-                &session_id,
-                &mut events,
-                ExecutionEvent::AgentSpawned {
-                    agent_id: worker_id.clone(),
-                    role: AgentRole::Worker,
-                    depth: 1,
-                    spawned_by: Some(coordinator_id.clone()),
-                },
-            )
-            .await?;
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::AgentSpawned {
+                agent_id: worker_id.clone(),
+                role: AgentRole::Worker,
+                depth: 1,
+                spawned_by: Some(coordinator_id.clone()),
+            },
+        )
+        .await?;
         spawned_children += 1;
 
         if profile.budget.max_tool_calls == 0 {
@@ -800,17 +836,16 @@ impl AgentRuntime {
                 PlannedTurn::Worker { prompt, .. } => (AgentRole::Worker, prompt.clone()),
                 PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
             };
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::TurnStarted {
-                        turn_index,
-                        actor: actor.clone(),
-                        prompt: prompt.clone(),
-                    },
-                )
-                .await?;
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::TurnStarted {
+                    turn_index,
+                    actor: actor.clone(),
+                    prompt: prompt.clone(),
+                },
+            )
+            .await?;
 
             match turn {
                 PlannedTurn::Coordinator(coordinator) => {
@@ -824,79 +859,72 @@ impl AgentRuntime {
                             PlannedTurn::Worker { prompt, .. } => {
                                 (AgentRole::Worker, prompt.clone())
                             }
-                            PlannedTurn::Critic { prompt } => {
-                                (AgentRole::Critic, prompt.clone())
-                            }
+                            PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
                         };
                         if matches!(decision.next_turn, PlannedTurn::Critic { .. }) {
                             let critic_id = AgentId::new();
-                            self
-                                .persist_event(
-                                    &session_id,
-                                    &mut events,
-                                    ExecutionEvent::AgentSpawned {
-                                        agent_id: critic_id,
-                                        role: AgentRole::Critic,
-                                        depth: 1,
-                                        spawned_by: Some(coordinator_id.clone()),
-                                    },
-                                )
-                                .await?;
-                            spawned_children += 1;
-                        }
-                        self
-                            .persist_event(
+                            self.persist_event(
                                 &session_id,
                                 &mut events,
-                                ExecutionEvent::CoordinatorPlanned {
-                                    turn_index,
-                                    next_actor,
-                                    instruction: next_prompt,
-                                    reason: decision.reason,
+                                ExecutionEvent::AgentSpawned {
+                                    agent_id: critic_id,
+                                    role: AgentRole::Critic,
+                                    depth: 1,
+                                    spawned_by: Some(coordinator_id.clone()),
                                 },
                             )
                             .await?;
-                        turn_queue.push_back(decision.next_turn);
-                    }
-                    self
-                        .persist_event(
+                            spawned_children += 1;
+                        }
+                        self.persist_event(
                             &session_id,
                             &mut events,
-                            ExecutionEvent::TurnCompleted {
+                            ExecutionEvent::CoordinatorPlanned {
                                 turn_index,
-                                actor: AgentRole::Coordinator,
-                                outcome: "planned".to_string(),
-                                continue_to_next,
+                                next_actor,
+                                instruction: next_prompt,
+                                reason: decision.reason,
                             },
                         )
                         .await?;
+                        turn_queue.push_back(decision.next_turn);
+                    }
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::TurnCompleted {
+                            turn_index,
+                            actor: AgentRole::Coordinator,
+                            outcome: "planned".to_string(),
+                            continue_to_next,
+                        },
+                    )
+                    .await?;
                     turns_completed += 1;
                     continue;
                 }
                 PlannedTurn::Critic { prompt } => {
                     let critique =
                         format!("critic review: investigate failure path for input `{prompt}`");
-                    self
-                        .persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::MessageMerged {
-                                content: critique.clone(),
-                            },
-                        )
-                        .await?;
-                    self
-                        .persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::TurnCompleted {
-                                turn_index,
-                                actor: AgentRole::Critic,
-                                outcome: "critic_review".to_string(),
-                                continue_to_next: !turn_queue.is_empty(),
-                            },
-                        )
-                        .await?;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::MessageMerged {
+                            content: critique.clone(),
+                        },
+                    )
+                    .await?;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::TurnCompleted {
+                            turn_index,
+                            actor: AgentRole::Critic,
+                            outcome: "critic_review".to_string(),
+                            continue_to_next: !turn_queue.is_empty(),
+                        },
+                    )
+                    .await?;
                     final_output = if final_output.is_empty() {
                         critique
                     } else {
@@ -936,18 +964,21 @@ impl AgentRuntime {
                 PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
             };
             if let Some(planner_prompt) = resumed_planner_prompt {
-                self
-                    .persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::PlannerPromptPrepared {
-                            turn_index,
-                            summary_present: true,
-                            active_event_count: resumed_active_event_count.unwrap_or(0) as u32,
-                            preview: planner_prompt.lines().next().unwrap_or_default().to_string(),
-                        },
-                    )
-                    .await?;
+                self.persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::PlannerPromptPrepared {
+                        turn_index,
+                        summary_present: true,
+                        active_event_count: resumed_active_event_count.unwrap_or(0) as u32,
+                        preview: planner_prompt
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                    },
+                )
+                .await?;
             }
             let tool_call = self.build_tool_call(
                 &worker_prompt,
@@ -955,27 +986,25 @@ impl AgentRuntime {
                 resumed_planner_prompt,
                 resumed_active_event_count,
             );
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::ToolCallRequested {
-                        call: tool_call.clone(),
-                    },
-                )
-                .await?;
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::ToolCallRequested {
+                    call: tool_call.clone(),
+                },
+            )
+            .await?;
 
             match self.permission_gate.evaluate(&tool_call, &profile).await {
                 ApprovalDecision::Allow => {
-                    self
-                        .persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::ToolCallApproved {
-                                call_id: tool_call.id.clone(),
-                            },
-                        )
-                        .await?;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::ToolCallApproved {
+                            call_id: tool_call.id.clone(),
+                        },
+                    )
+                    .await?;
                 }
                 ApprovalDecision::Deny { reason } => {
                     last_state = self
@@ -989,69 +1018,70 @@ impl AgentRuntime {
                         )
                         .await?;
                     final_output = format!("tool denied: {reason}");
-                    self
-                        .persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::TurnCompleted {
-                                turn_index,
-                                actor: AgentRole::Worker,
-                                outcome: "denied".to_string(),
-                                continue_to_next: false,
-                            },
-                        )
-                        .await?;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::TurnCompleted {
+                            turn_index,
+                            actor: AgentRole::Worker,
+                            outcome: "denied".to_string(),
+                            continue_to_next: false,
+                        },
+                    )
+                    .await?;
                     turns_completed += 1;
                     break;
                 }
             }
 
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::ToolCallStarted {
-                        call_id: tool_call.id.clone(),
-                        tool_name: tool_call.tool_name.clone(),
-                    },
-                )
-                .await?;
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::ToolCallStarted {
+                    call_id: tool_call.id.clone(),
+                    tool_name: tool_call.tool_name.clone(),
+                },
+            )
+            .await?;
 
             let tool_context = ToolContext {
                 working_dir: self.working_dir.clone(),
             };
             let execution = self.tool_executor.execute(&tool_call, &tool_context);
-            let execution_result = timeout(Duration::from_secs(profile.timeout_secs), execution).await;
+            let execution_result =
+                timeout(Duration::from_secs(profile.timeout_secs), execution).await;
             tool_calls_used += 1;
 
             let mut should_continue = false;
             let failed = match execution_result {
                 Ok(Ok(tool_result)) if tool_result.success => {
-                    if let Some(stdout) = tool_result.output.get("stdout").and_then(|value| value.as_str()) {
+                    if let Some(stdout) = tool_result
+                        .output
+                        .get("stdout")
+                        .and_then(|value| value.as_str())
+                    {
                         if !stdout.trim().is_empty() {
-                            self
-                                .persist_event(
-                                    &session_id,
-                                    &mut events,
-                                    ExecutionEvent::ToolCallStdoutChunk {
-                                        call_id: tool_call.id.clone(),
-                                        chunk: stdout.to_string(),
-                                    },
-                                )
-                                .await?;
+                            self.persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::ToolCallStdoutChunk {
+                                    call_id: tool_call.id.clone(),
+                                    chunk: stdout.to_string(),
+                                },
+                            )
+                            .await?;
                         }
                     }
 
-                    self
-                        .persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::ToolCallCompleted {
-                                call_id: tool_call.id.clone(),
-                                result: tool_result.clone(),
-                            },
-                        )
-                        .await?;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::ToolCallCompleted {
+                            call_id: tool_call.id.clone(),
+                            result: tool_result.clone(),
+                        },
+                    )
+                    .await?;
                     let merged = merge_result(&worker_prompt, &tool_result);
                     last_state = self
                         .persist_event(
@@ -1063,8 +1093,10 @@ impl AgentRuntime {
                         )
                         .await?;
                     final_output = merged;
-                    if matches!(profile.sub_agent_policy.critic_review_mode, CriticReviewMode::Always)
-                        && Self::can_spawn_child(&profile, 0)
+                    if matches!(
+                        profile.sub_agent_policy.critic_review_mode,
+                        CriticReviewMode::Always
+                    ) && Self::can_spawn_child(&profile, 0)
                         && Self::can_spawn_more_children(&profile, spawned_children)
                     {
                         turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
@@ -1084,15 +1116,18 @@ impl AgentRuntime {
                                 result: tool_result.clone(),
                             },
                         });
-                        if self.plan_next_turn(
-                            match &next_coord_turn {
-                                PlannedTurn::Coordinator(coordinator) => coordinator,
-                                PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => unreachable!(),
-                            },
-                            &profile,
-                            spawned_children,
-                        )
-                        .is_some()
+                        if self
+                            .plan_next_turn(
+                                match &next_coord_turn {
+                                    PlannedTurn::Coordinator(coordinator) => coordinator,
+                                    PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
+                                        unreachable!()
+                                    }
+                                },
+                                &profile,
+                                spawned_children,
+                            )
+                            .is_some()
                         {
                             turn_queue.push_back(next_coord_turn);
                             should_continue = true;
@@ -1153,37 +1188,39 @@ impl AgentRuntime {
                         error_message: final_output.clone(),
                     },
                 });
-                if self.plan_next_turn(
-                    match &next_coord_turn {
-                        PlannedTurn::Coordinator(coordinator) => coordinator,
-                        PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => unreachable!(),
-                    },
-                    &profile,
-                    spawned_children,
-                )
-                .is_some()
+                if self
+                    .plan_next_turn(
+                        match &next_coord_turn {
+                            PlannedTurn::Coordinator(coordinator) => coordinator,
+                            PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
+                                unreachable!()
+                            }
+                        },
+                        &profile,
+                        spawned_children,
+                    )
+                    .is_some()
                 {
                     turn_queue.push_back(next_coord_turn);
                     should_continue = true;
                 }
             }
 
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::TurnCompleted {
-                        turn_index,
-                        actor: AgentRole::Worker,
-                        outcome: if failed {
-                            "failed".to_string()
-                        } else {
-                            "completed".to_string()
-                        },
-                        continue_to_next: should_continue,
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::TurnCompleted {
+                    turn_index,
+                    actor: AgentRole::Worker,
+                    outcome: if failed {
+                        "failed".to_string()
+                    } else {
+                        "completed".to_string()
                     },
-                )
-                .await?;
+                    continue_to_next: should_continue,
+                },
+            )
+            .await?;
             turns_completed += 1;
 
             if failed && !should_continue {
@@ -1221,7 +1258,9 @@ impl AgentRuntime {
         let session_completed = ExecutionEvent::SessionCompleted {
             final_output: final_output.clone(),
         };
-        self.session_store.append(session_id, &session_completed).await?;
+        self.session_store
+            .append(session_id, &session_completed)
+            .await?;
         events.push(session_completed);
 
         let mut last_compaction_seq = None;
@@ -1291,7 +1330,12 @@ fn merge_result(input: &str, tool_result: &xagents_core::ToolResult) -> String {
         .output
         .get("stdout")
         .and_then(|value| value.as_str())
-        .or_else(|| tool_result.output.get("content").and_then(|value| value.as_str()))
+        .or_else(|| {
+            tool_result
+                .output
+                .get("content")
+                .and_then(|value| value.as_str())
+        })
         .unwrap_or_default()
         .trim()
         .to_string();
@@ -1305,10 +1349,10 @@ fn merge_result(input: &str, tool_result: &xagents_core::ToolResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
     use xagents_core::ExecutionState;
     use xagents_session::FileSessionStore;
     use xagents_tools::BasicToolExecutor;
-    use tempfile::tempdir;
 
     struct FixedPlannerRouter {
         instruction: String,
@@ -1340,18 +1384,27 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
         let handle = runtime
-            .start_task("shell:printf 'hello runtime\\n'".to_string(), AgentProfile::coding_default())
+            .start_task(
+                "shell:printf 'hello runtime\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
             .await
             .expect("start task");
 
         assert_eq!(handle.state, ExecutionState::Completed);
         assert_eq!(handle.final_output.trim(), "hello runtime");
 
-        let resumed = runtime.resume_session(&handle.session_id).await.expect("resume");
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
         assert!(resumed.events.len() >= 4);
         assert_eq!(resumed.active_events.len(), resumed.events.len());
         assert!(resumed.latest_snapshot.is_some());
-        assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 2);
+        assert_eq!(
+            resumed.latest_snapshot.expect("snapshot").turns_completed,
+            2
+        );
         assert!(resumed.latest_compaction.is_none());
     }
 
@@ -1457,24 +1510,35 @@ mod tests {
             .await
             .expect("create content dir");
         let file = content_dir.join("sample.txt");
-        tokio::fs::write(&file, "needle value").await.expect("write");
+        tokio::fs::write(&file, "needle value")
+            .await
+            .expect("write");
         let runtime = runtime_for(&dir);
 
         let handle = runtime
-            .start_task("search:needle:content".to_string(), AgentProfile::coding_default())
+            .start_task(
+                "search:needle:content".to_string(),
+                AgentProfile::coding_default(),
+            )
             .await
             .expect("start task");
 
         assert_eq!(handle.state, ExecutionState::Completed);
         assert_eq!(handle.final_output.trim(), "needle value");
 
-        let resumed = runtime.resume_session(&handle.session_id).await.expect("resume");
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorPlanned { next_actor, .. } if *next_actor == AgentRole::Worker
         )));
         let snapshot = resumed.latest_snapshot.expect("snapshot");
-        assert_eq!(snapshot.last_compaction_seq, resumed.latest_compaction.as_ref().map(|c| c.seq));
+        assert_eq!(
+            snapshot.last_compaction_seq,
+            resumed.latest_compaction.as_ref().map(|c| c.seq)
+        );
         assert!(snapshot.turns_completed >= 4);
         assert!(resumed.active_events.len() < resumed.events.len());
         assert_eq!(
@@ -1486,11 +1550,13 @@ mod tests {
                     .expect("compaction")
                     .active_events_from_seq
         );
-        assert!(resumed
-            .latest_compaction
-            .expect("compaction")
-            .summary
-            .contains("compacted"));
+        assert!(
+            resumed
+                .latest_compaction
+                .expect("compaction")
+                .summary
+                .contains("compacted")
+        );
 
         let context = runtime
             .resume_context(&handle.session_id)
@@ -1499,11 +1565,13 @@ mod tests {
         assert_eq!(context.active_window_start_seq, 20);
         assert_eq!(context.active_events.len(), resumed.active_events.len());
         assert_eq!(context.turns_completed, snapshot.turns_completed);
-        assert!(context
-            .summary
-            .as_deref()
-            .expect("summary")
-            .contains("pre-compaction events active"));
+        assert!(
+            context
+                .summary
+                .as_deref()
+                .expect("summary")
+                .contains("pre-compaction events active")
+        );
     }
 
     #[tokio::test]
@@ -1534,10 +1602,12 @@ mod tests {
             .resume_session(&first.session_id)
             .await
             .expect("resume");
-        assert!(resumed.events.iter().any(|event| matches!(
-            event,
-            ExecutionEvent::SessionResumed { .. }
-        )));
+        assert!(
+            resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::SessionResumed { .. }))
+        );
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::ContextWindowRestored {
@@ -1581,10 +1651,12 @@ mod tests {
 
         assert!(continued.final_output.contains("planner prompt:"));
         assert!(continued.final_output.contains("active events:"));
-        assert!(continued.final_output.contains("request: what should we do next"));
-        assert!(continued
-            .final_output
-            .contains("resumed planner prompt"));
+        assert!(
+            continued
+                .final_output
+                .contains("request: what should we do next")
+        );
+        assert!(continued.final_output.contains("resumed planner prompt"));
 
         let resumed = runtime
             .resume_session(&initial.session_id)
@@ -1679,12 +1751,10 @@ mod tests {
         let mut disabled_router_profile = AgentProfile::coding_default();
         disabled_router_profile.planner_router_binding = "disabled".to_string();
         let registry = PlannerRouterRegistry::with_builtins();
-        let runtime = runtime_for(&dir)
-            .with_planner_router(AgentRuntime::planner_router_for_profile(
-                &disabled_router_profile,
-                &registry,
-            )
-            .expect("resolve planner router"));
+        let runtime = runtime_for(&dir).with_planner_router(
+            AgentRuntime::planner_router_for_profile(&disabled_router_profile, &registry)
+                .expect("resolve planner router"),
+        );
         let initial = runtime
             .start_task(
                 "shell:printf 'first run\\n'".to_string(),
@@ -1703,7 +1773,11 @@ mod tests {
             .expect("continue task");
 
         assert!(continued.final_output.contains("planner prompt:"));
-        assert!(continued.final_output.contains("request: repeat last output"));
+        assert!(
+            continued
+                .final_output
+                .contains("request: repeat last output")
+        );
         assert_ne!(continued.final_output.trim(), "first run");
 
         let resumed = runtime
@@ -1722,5 +1796,49 @@ mod tests {
         assert!(registry.resolve("heuristic").is_ok());
         assert!(registry.resolve("disabled").is_ok());
         assert!(registry.resolve("missing").is_err());
+    }
+
+    #[test]
+    fn capability_registry_validates_builtin_profiles() {
+        let registry = CapabilityRegistry::with_builtins();
+
+        registry
+            .validate_profile(&AgentProfile::coding_default())
+            .expect("coding profile should validate");
+        registry
+            .validate_profile(&AgentProfile::blank_domain("domain-blank"))
+            .expect("domain profile should validate");
+    }
+
+    #[test]
+    fn capability_registry_rejects_unknown_brain_binding() {
+        let registry = CapabilityRegistry::with_builtins();
+        let mut profile = AgentProfile::coding_default();
+        profile.brain_bindings = vec!["model.missing".to_string()];
+
+        let error = registry
+            .validate_profile(&profile)
+            .expect_err("unknown brain binding should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown brain binding `model.missing`")
+        );
+    }
+
+    #[test]
+    fn capability_registry_rejects_unknown_planner_router_binding() {
+        let registry = CapabilityRegistry::with_builtins();
+        let mut profile = AgentProfile::coding_default();
+        profile.planner_router_binding = "planner.missing".to_string();
+
+        let error = registry
+            .validate_profile(&profile)
+            .expect_err("unknown planner binding should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown planner router binding `planner.missing`")
+        );
     }
 }

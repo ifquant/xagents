@@ -1,14 +1,14 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
 use xagents_core::{AgentProfile, SessionId};
 use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
-    AgentRuntime, HistoryWindowCompactionHook, PlannerRouterRegistry, StaticPermissionGate,
+    AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
 use xagents_session::FileSessionStore;
 use xagents_tools::BasicToolExecutor;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "xagents")]
@@ -95,11 +95,17 @@ async fn main() -> Result<()> {
                 }
             }
             if let Some(compaction) = record.latest_compaction {
-                println!("active_events_from_seq={}", compaction.active_events_from_seq);
+                println!(
+                    "active_events_from_seq={}",
+                    compaction.active_events_from_seq
+                );
                 println!("compaction_summary={}", compaction.summary);
             }
             println!("context_turns_completed={}", context.turns_completed);
-            println!("context_active_window_start_seq={}", context.active_window_start_seq);
+            println!(
+                "context_active_window_start_seq={}",
+                context.active_window_start_seq
+            );
             println!("context_active_events={}", context.active_events.len());
             if let Some(summary) = context.summary {
                 println!("context_summary={summary}");
@@ -126,9 +132,9 @@ fn build_runtime(state_dir: &PathBuf) -> Result<AgentRuntime> {
 }
 
 fn build_runtime_for_profile(state_dir: &PathBuf, profile: &AgentProfile) -> Result<AgentRuntime> {
-    let registry = PlannerRouterRegistry::with_builtins();
-    Ok(build_runtime(state_dir)?
-        .with_planner_router(AgentRuntime::planner_router_for_profile(profile, &registry)?))
+    let registry = CapabilityRegistry::with_builtins();
+    registry.validate_profile(profile)?;
+    Ok(build_runtime(state_dir)?.with_planner_router(registry.resolve_planner_router(profile)?))
 }
 
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {
