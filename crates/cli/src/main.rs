@@ -56,7 +56,9 @@ async fn main() -> Result<()> {
         }
         Commands::Resume { session_id } => {
             let runtime = build_runtime(&cli.state_dir)?;
-            let record = runtime.resume_session(&SessionId(session_id)).await?;
+            let session_id = SessionId(session_id);
+            let record = runtime.resume_session(&session_id).await?;
+            let context = runtime.resume_context(&session_id).await?;
             println!("session_id={}", record.session_id.0);
             println!("events={}", record.events.len());
             println!("active_events={}", record.active_events.len());
@@ -73,6 +75,12 @@ async fn main() -> Result<()> {
             if let Some(compaction) = record.latest_compaction {
                 println!("active_events_from_seq={}", compaction.active_events_from_seq);
                 println!("compaction_summary={}", compaction.summary);
+            }
+            println!("context_turns_completed={}", context.turns_completed);
+            println!("context_active_window_start_seq={}", context.active_window_start_seq);
+            println!("context_active_events={}", context.active_events.len());
+            if let Some(summary) = context.summary {
+                println!("context_summary={summary}");
             }
         }
         Commands::Schema => {

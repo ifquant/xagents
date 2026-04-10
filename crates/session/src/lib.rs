@@ -14,6 +14,45 @@ pub struct SessionRecord {
     pub latest_compaction: Option<SessionCompaction>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ResumedContext {
+    pub summary: Option<String>,
+    pub active_window_start_seq: u64,
+    pub active_events: Vec<ExecutionEvent>,
+    pub turns_completed: u32,
+    pub final_output: Option<String>,
+}
+
+impl SessionRecord {
+    #[must_use]
+    pub fn resumed_context(&self) -> ResumedContext {
+        let active_window_start_seq = self
+            .latest_compaction
+            .as_ref()
+            .map_or(1, |compaction| compaction.active_events_from_seq);
+        let turns_completed = self
+            .latest_snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.turns_completed);
+        let final_output = self
+            .latest_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.final_output.clone());
+        let summary = self
+            .latest_compaction
+            .as_ref()
+            .map(|compaction| compaction.summary.clone());
+
+        ResumedContext {
+            summary,
+            active_window_start_seq,
+            active_events: self.active_events.clone(),
+            turns_completed,
+            final_output,
+        }
+    }
+}
+
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn append(&self, session_id: &SessionId, event: &ExecutionEvent) -> Result<()>;
@@ -204,6 +243,7 @@ mod tests {
             .expect("compaction");
 
         let resumed = store.resume(&session_id).await.expect("resume");
+        let context = resumed.resumed_context();
         assert_eq!(resumed.events.len(), 1);
         assert_eq!(resumed.active_events.len(), 1);
         assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 1);
@@ -211,5 +251,9 @@ mod tests {
             resumed.latest_compaction.expect("compaction").summary,
             "summary"
         );
+        assert_eq!(context.active_window_start_seq, 1);
+        assert_eq!(context.active_events.len(), 1);
+        assert_eq!(context.turns_completed, 1);
+        assert_eq!(context.summary.as_deref(), Some("summary"));
     }
 }

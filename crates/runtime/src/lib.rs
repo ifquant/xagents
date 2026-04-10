@@ -5,7 +5,7 @@ use xagents_core::{
     ExecutionState, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
     ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
-use xagents_session::{SessionRecord, SessionStore};
+use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -973,6 +973,11 @@ impl AgentRuntime {
     pub async fn resume_session(&self, session_id: &SessionId) -> Result<SessionRecord> {
         self.session_store.resume(session_id).await
     }
+
+    pub async fn resume_context(&self, session_id: &SessionId) -> Result<ResumedContext> {
+        let record = self.session_store.resume(session_id).await?;
+        Ok(record.resumed_context())
+    }
 }
 
 fn merge_result(input: &str, tool_result: &xagents_core::ToolResult) -> String {
@@ -1126,12 +1131,16 @@ mod tests {
     #[tokio::test]
     async fn search_turn_can_schedule_follow_up_read() {
         let dir = tempdir().expect("tempdir");
-        let file = dir.path().join("sample.txt");
+        let content_dir = dir.path().join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("create content dir");
+        let file = content_dir.join("sample.txt");
         tokio::fs::write(&file, "needle value").await.expect("write");
         let runtime = runtime_for(&dir);
 
         let handle = runtime
-            .start_task("search:needle:.".to_string(), AgentProfile::coding_default())
+            .start_task("search:needle:content".to_string(), AgentProfile::coding_default())
             .await
             .expect("start task");
 
@@ -1161,5 +1170,18 @@ mod tests {
             .expect("compaction")
             .summary
             .contains("compacted"));
+
+        let context = runtime
+            .resume_context(&handle.session_id)
+            .await
+            .expect("resume context");
+        assert_eq!(context.active_window_start_seq, 20);
+        assert_eq!(context.active_events.len(), resumed.active_events.len());
+        assert_eq!(context.turns_completed, snapshot.turns_completed);
+        assert!(context
+            .summary
+            .as_deref()
+            .expect("summary")
+            .contains("pre-compaction events active"));
     }
 }
