@@ -35,6 +35,7 @@
 - async profile-aware/model-backed planner routing
 - structured `PlanDecision` planner contract
 - planner decision events in the execution log
+- planning trace ids across planner and execution events
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -285,6 +286,13 @@ worker 当前对 profile binding 的消费方式是：
 - `payload`
 
 当 planner 真正产出结构化决策时，runtime 现在也会把它单独落成 `PlannerDecisionRecorded` 事件，而不是只把结果压缩成 `CoordinatorPlanned` 的文本字段。
+
+同一条 planner 决策现在还会分配一个 `PlanningTraceId`，并透传到后续事件，例如：
+
+- `PlannerDecisionRecorded`
+- `CoordinatorPlanned`
+- `ToolCallRequested` / `ToolCallStarted` / `ToolCallCompleted` / `ToolCallFailed`
+- `MessageMerged`
 
 ## 推荐阅读顺序
 

@@ -10,9 +10,9 @@ use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, Message, MessageRole, PlanDecision, PlannedExecutionPath, SessionCompaction,
-    SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult,
-    WorkerSpawnStrategy,
+    ExecutionState, Message, MessageRole, PlanDecision, PlannedExecutionPath, PlanningTraceId,
+    SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError,
+    ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -32,6 +32,7 @@ enum PlannedTurn {
         prompt: String,
         resumed_planner_prompt: Option<String>,
         resumed_active_event_count: Option<usize>,
+        planning_trace_id: Option<PlanningTraceId>,
     },
     Critic {
         prompt: String,
@@ -86,6 +87,7 @@ struct CoordinatorDecision {
     next_turn: PlannedTurn,
     reason: String,
     planner_decision: Option<PlanDecision>,
+    planning_trace_id: Option<PlanningTraceId>,
 }
 
 #[async_trait]
@@ -565,14 +567,17 @@ impl AgentRuntime {
                 } else {
                     "dispatch initial worker turn".to_string()
                 };
+                let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
                 Some(CoordinatorDecision {
                     next_turn: PlannedTurn::Worker {
                         prompt: routed_prompt,
                         resumed_planner_prompt: None,
                         resumed_active_event_count: None,
+                        planning_trace_id: planning_trace_id.clone(),
                     },
                     reason,
                     planner_decision: routed,
+                    planning_trace_id,
                 })
             }
             CoordinatorObservation::ResumedInput {
@@ -604,14 +609,17 @@ impl AgentRuntime {
                         "dispatch resumed worker turn with rebuilt planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
                     )
                 };
+                let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
                 Some(CoordinatorDecision {
                     next_turn: PlannedTurn::Worker {
                         prompt: routed_prompt,
                         resumed_planner_prompt: Some(planner_prompt.clone()),
                         resumed_active_event_count: Some(*active_event_count),
+                        planning_trace_id: planning_trace_id.clone(),
                     },
                     reason,
                     planner_decision: routed,
+                    planning_trace_id,
                 })
             }
             CoordinatorObservation::ToolSuccess {
@@ -629,11 +637,13 @@ impl AgentRuntime {
                                 prompt: format!("fs:read:{path}"),
                                 resumed_planner_prompt: None,
                                 resumed_active_event_count: None,
+                                planning_trace_id: None,
                             },
                             reason: format!(
                                 "inspect first search hit produced by `{originating_prompt}`"
                             ),
                             planner_decision: None,
+                            planning_trace_id: None,
                         });
                     }
                 }
@@ -652,6 +662,7 @@ impl AgentRuntime {
                         },
                         reason: reason.clone(),
                         planner_decision: None,
+                        planning_trace_id: None,
                     });
                 }
 
@@ -677,6 +688,7 @@ impl AgentRuntime {
                         },
                         reason: format!("review failure `{error_message}`"),
                         planner_decision: None,
+                        planning_trace_id: None,
                     });
                 }
 
@@ -1060,6 +1072,7 @@ impl AgentRuntime {
                     &session_id,
                     &mut events,
                     ExecutionEvent::ToolCallDenied {
+                        trace_id: None,
                         call_id: ToolCallId::new(),
                         reason: "worker spawning disabled by profile".to_string(),
                     },
@@ -1091,6 +1104,7 @@ impl AgentRuntime {
                     &session_id,
                     &mut events,
                     ExecutionEvent::ToolCallDenied {
+                        trace_id: None,
                         call_id: ToolCallId::new(),
                         reason: if !Self::can_spawn_child(&profile, 0) {
                             "worker spawn depth exceeded".to_string()
@@ -1232,6 +1246,10 @@ impl AgentRuntime {
                                 &session_id,
                                 &mut events,
                                 ExecutionEvent::PlannerDecisionRecorded {
+                                    trace_id: decision
+                                        .planning_trace_id
+                                        .clone()
+                                        .expect("planner decision should have a trace id"),
                                     turn_index,
                                     request: coordinator.prompt.clone(),
                                     decision: planner_decision,
@@ -1243,6 +1261,7 @@ impl AgentRuntime {
                             &session_id,
                             &mut events,
                             ExecutionEvent::CoordinatorPlanned {
+                                trace_id: decision.planning_trace_id.clone(),
                                 turn_index,
                                 next_actor,
                                 instruction: next_prompt,
@@ -1273,6 +1292,7 @@ impl AgentRuntime {
                         &session_id,
                         &mut events,
                         ExecutionEvent::MessageMerged {
+                            trace_id: None,
                             content: critique.clone(),
                         },
                     )
@@ -1324,6 +1344,12 @@ impl AgentRuntime {
                     resumed_planner_prompt.as_deref(),
                     *resumed_active_event_count,
                 ),
+                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+            };
+            let planning_trace_id = match &turn {
+                PlannedTurn::Worker {
+                    planning_trace_id, ..
+                } => planning_trace_id.clone(),
                 PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
             };
             if let Some(planner_prompt) = resumed_planner_prompt {
@@ -1383,6 +1409,7 @@ impl AgentRuntime {
                                 &session_id,
                                 &mut events,
                                 ExecutionEvent::MessageMerged {
+                                    trace_id: planning_trace_id.clone(),
                                     content: content.clone(),
                                 },
                             )
@@ -1481,6 +1508,7 @@ impl AgentRuntime {
                 &session_id,
                 &mut events,
                 ExecutionEvent::ToolCallRequested {
+                    trace_id: planning_trace_id.clone(),
                     call: tool_call.clone(),
                 },
             )
@@ -1492,6 +1520,7 @@ impl AgentRuntime {
                         &session_id,
                         &mut events,
                         ExecutionEvent::ToolCallApproved {
+                            trace_id: planning_trace_id.clone(),
                             call_id: tool_call.id.clone(),
                         },
                     )
@@ -1503,6 +1532,7 @@ impl AgentRuntime {
                             &session_id,
                             &mut events,
                             ExecutionEvent::ToolCallDenied {
+                                trace_id: planning_trace_id.clone(),
                                 call_id: tool_call.id.clone(),
                                 reason: reason.clone(),
                             },
@@ -1529,6 +1559,7 @@ impl AgentRuntime {
                 &session_id,
                 &mut events,
                 ExecutionEvent::ToolCallStarted {
+                    trace_id: planning_trace_id.clone(),
                     call_id: tool_call.id.clone(),
                     tool_name: tool_call.tool_name.clone(),
                 },
@@ -1556,6 +1587,7 @@ impl AgentRuntime {
                                 &session_id,
                                 &mut events,
                                 ExecutionEvent::ToolCallStdoutChunk {
+                                    trace_id: planning_trace_id.clone(),
                                     call_id: tool_call.id.clone(),
                                     chunk: stdout.to_string(),
                                 },
@@ -1568,6 +1600,7 @@ impl AgentRuntime {
                         &session_id,
                         &mut events,
                         ExecutionEvent::ToolCallCompleted {
+                            trace_id: planning_trace_id.clone(),
                             call_id: tool_call.id.clone(),
                             result: tool_result.clone(),
                         },
@@ -1579,6 +1612,7 @@ impl AgentRuntime {
                             &session_id,
                             &mut events,
                             ExecutionEvent::MessageMerged {
+                                trace_id: planning_trace_id.clone(),
                                 content: merged.clone(),
                             },
                         )
@@ -1637,6 +1671,7 @@ impl AgentRuntime {
                             &session_id,
                             &mut events,
                             ExecutionEvent::ToolCallFailed {
+                                trace_id: planning_trace_id.clone(),
                                 call_id: tool_call.id.clone(),
                                 error: error.clone(),
                             },
@@ -1655,6 +1690,7 @@ impl AgentRuntime {
                             &session_id,
                             &mut events,
                             ExecutionEvent::ToolCallFailed {
+                                trace_id: planning_trace_id.clone(),
                                 call_id: tool_call.id.clone(),
                                 error: error.clone(),
                             },
@@ -2203,7 +2239,7 @@ mod tests {
             .expect("resume");
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::MessageMerged { content } if content.contains("summarize the current workspace")
+            ExecutionEvent::MessageMerged { content, .. } if content.contains("summarize the current workspace")
         )));
     }
 
@@ -2250,6 +2286,33 @@ mod tests {
             .resume_session(&handle.session_id)
             .await
             .expect("resume");
+        let trace_id = resumed.events.iter().find_map(|event| match event {
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id,
+                request,
+                decision,
+                ..
+            } if request == "look up workspace layout"
+                && decision.path == PlannedExecutionPath::Knowledge =>
+            {
+                Some(trace_id.clone())
+            }
+            _ => None,
+        });
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { trace_id: event_trace_id, instruction, .. }
+                if trace_id.is_some()
+                    && *event_trace_id == trace_id
+                    && instruction == "knowledge:workspace layout"
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { trace_id: event_trace_id, content }
+                if trace_id.is_some()
+                    && *event_trace_id == trace_id
+                    && content.contains("knowledge placeholder for workspace layout")
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerDecisionRecorded { request, decision, .. }
@@ -2322,6 +2385,26 @@ mod tests {
             .resume_session(&initial.session_id)
             .await
             .expect("resume");
+        let trace_id = resumed.events.iter().find_map(|event| match event {
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id,
+                request,
+                decision,
+                ..
+            } if request == "run action plan_step"
+                && decision.path == PlannedExecutionPath::Action =>
+            {
+                Some(trace_id.clone())
+            }
+            _ => None,
+        });
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { trace_id: event_trace_id, content }
+                if trace_id.is_some()
+                    && *event_trace_id == trace_id
+                    && content.contains("\"action\": \"plan_step\"")
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerDecisionRecorded { request, decision, .. }

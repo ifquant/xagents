@@ -31,6 +31,7 @@ id_type!(TaskId);
 id_type!(SessionId);
 id_type!(EventId);
 id_type!(ToolCallId);
+id_type!(PlanningTraceId);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum AgentRole {
@@ -315,12 +316,14 @@ pub enum ExecutionEvent {
         continue_to_next: bool,
     },
     CoordinatorPlanned {
+        trace_id: Option<PlanningTraceId>,
         turn_index: u32,
         next_actor: AgentRole,
         instruction: String,
         reason: String,
     },
     PlannerDecisionRecorded {
+        trace_id: PlanningTraceId,
         turn_index: u32,
         request: String,
         decision: PlanDecision,
@@ -336,28 +339,35 @@ pub enum ExecutionEvent {
         to: ExecutionState,
     },
     ToolCallRequested {
+        trace_id: Option<PlanningTraceId>,
         call: ToolCall,
     },
     ToolCallApproved {
+        trace_id: Option<PlanningTraceId>,
         call_id: ToolCallId,
     },
     ToolCallDenied {
+        trace_id: Option<PlanningTraceId>,
         call_id: ToolCallId,
         reason: String,
     },
     ToolCallStarted {
+        trace_id: Option<PlanningTraceId>,
         call_id: ToolCallId,
         tool_name: String,
     },
     ToolCallStdoutChunk {
+        trace_id: Option<PlanningTraceId>,
         call_id: ToolCallId,
         chunk: String,
     },
     ToolCallCompleted {
+        trace_id: Option<PlanningTraceId>,
         call_id: ToolCallId,
         result: ToolResult,
     },
     ToolCallFailed {
+        trace_id: Option<PlanningTraceId>,
         call_id: ToolCallId,
         error: ToolError,
     },
@@ -365,6 +375,7 @@ pub enum ExecutionEvent {
         remaining: u32,
     },
     MessageMerged {
+        trace_id: Option<PlanningTraceId>,
         content: String,
     },
     CompactionRequested {
@@ -453,6 +464,7 @@ mod tests {
     fn state_machine_moves_through_tool_flow() {
         let idle = ExecutionState::Idle;
         let requested = idle.transition(&ExecutionEvent::ToolCallRequested {
+            trace_id: None,
             call: ToolCall {
                 id: ToolCallId::new(),
                 tool_name: "shell".to_string(),
@@ -463,6 +475,7 @@ mod tests {
         assert_eq!(requested, ExecutionState::WaitingForApproval);
 
         let running_tool = requested.transition(&ExecutionEvent::ToolCallStarted {
+            trace_id: None,
             call_id: ToolCallId::new(),
             tool_name: "shell".to_string(),
         });
@@ -477,6 +490,7 @@ mod tests {
     #[test]
     fn execution_event_round_trips() {
         let event = ExecutionEvent::ToolCallDenied {
+            trace_id: Some(PlanningTraceId::new()),
             call_id: ToolCallId::new(),
             reason: "blocked".to_string(),
         };
