@@ -90,8 +90,20 @@ pub struct CompactionPlan {
     pub summary: String,
 }
 
+pub trait PlannerRouter: Send + Sync {
+    fn route_resumed_request(
+        &self,
+        request: &str,
+        planner_prompt: &str,
+        profile: &AgentProfile,
+    ) -> Option<String>;
+}
+
 #[derive(Default)]
 pub struct StaticPermissionGate;
+
+#[derive(Default)]
+pub struct HeuristicPlannerRouter;
 
 #[derive(Default)]
 pub struct NoopCompactionHook;
@@ -181,11 +193,67 @@ impl PermissionGate for StaticPermissionGate {
     }
 }
 
+impl PlannerRouter for HeuristicPlannerRouter {
+    fn route_resumed_request(
+        &self,
+        request: &str,
+        planner_prompt: &str,
+        _profile: &AgentProfile,
+    ) -> Option<String> {
+        if request.contains(':') {
+            return None;
+        }
+
+        let normalized = request.trim();
+        let lower = normalized.to_ascii_lowercase();
+
+        if let Some(term) = lower
+            .strip_prefix("search for ")
+            .or_else(|| lower.strip_prefix("find "))
+        {
+            let term = term.trim();
+            if !term.is_empty() {
+                return Some(format!("search:{term}:."));
+            }
+        }
+
+        if let Some(path) = lower
+            .strip_prefix("read ")
+            .or_else(|| lower.strip_prefix("open "))
+        {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(format!("fs:read:{path}"));
+            }
+        }
+
+        if let Some(path) = lower.strip_prefix("list ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(format!("fs:list:{path}"));
+            }
+        }
+
+        if matches!(
+            lower.as_str(),
+            "repeat last output" | "show last output" | "what was the last output"
+        ) {
+            if let Some(last_output) = AgentRuntime::planner_prompt_line(planner_prompt, "last final output:") {
+                let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
+                return Some(format!("shell:printf '{escaped}\\n'"));
+            }
+        }
+
+        None
+    }
+}
+
 pub struct AgentRuntime {
     session_store: Arc<dyn SessionStore>,
     tool_executor: Arc<dyn ToolExecutor>,
     permission_gate: Arc<dyn PermissionGate>,
     compaction_hook: Arc<dyn CompactionHook>,
+    planner_router: Arc<dyn PlannerRouter>,
     working_dir: PathBuf,
 }
 
@@ -202,6 +270,7 @@ impl AgentRuntime {
             tool_executor,
             permission_gate,
             compaction_hook: Arc::new(NoopCompactionHook),
+            planner_router: Arc::new(HeuristicPlannerRouter),
             working_dir: working_dir.into(),
         }
     }
@@ -209,6 +278,12 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_compaction_hook(mut self, compaction_hook: Arc<dyn CompactionHook>) -> Self {
         self.compaction_hook = compaction_hook;
+        self
+    }
+
+    #[must_use]
+    pub fn with_planner_router(mut self, planner_router: Arc<dyn PlannerRouter>) -> Self {
+        self.planner_router = planner_router;
         self
     }
 
@@ -254,7 +329,8 @@ impl AgentRuntime {
                 planner_prompt,
             } => {
                 let routed_prompt = self
-                    .plan_resumed_worker_prompt(&turn.prompt, planner_prompt)
+                    .planner_router
+                    .route_resumed_request(&turn.prompt, planner_prompt, profile)
                     .unwrap_or_else(|| turn.prompt.clone());
                 let reason = if routed_prompt == turn.prompt {
                     format!(
@@ -361,54 +437,6 @@ impl AgentRuntime {
             .find_map(|line| line.strip_prefix(prefix))
             .map(str::trim)
             .filter(|value| !value.is_empty() && *value != "none")
-    }
-
-    fn plan_resumed_worker_prompt(&self, request: &str, planner_prompt: &str) -> Option<String> {
-        if request.contains(':') {
-            return None;
-        }
-
-        let normalized = request.trim();
-        let lower = normalized.to_ascii_lowercase();
-
-        if let Some(term) = lower
-            .strip_prefix("search for ")
-            .or_else(|| lower.strip_prefix("find "))
-        {
-            let term = term.trim();
-            if !term.is_empty() {
-                return Some(format!("search:{term}:."));
-            }
-        }
-
-        if let Some(path) = lower
-            .strip_prefix("read ")
-            .or_else(|| lower.strip_prefix("open "))
-        {
-            let path = path.trim();
-            if !path.is_empty() {
-                return Some(format!("fs:read:{path}"));
-            }
-        }
-
-        if let Some(path) = lower.strip_prefix("list ") {
-            let path = path.trim();
-            if !path.is_empty() {
-                return Some(format!("fs:list:{path}"));
-            }
-        }
-
-        if matches!(
-            lower.as_str(),
-            "repeat last output" | "show last output" | "what was the last output"
-        ) {
-            if let Some(last_output) = Self::planner_prompt_line(planner_prompt, "last final output:") {
-                let escaped = Self::shell_escape_single_quoted(last_output);
-                return Some(format!("shell:printf '{escaped}\\n'"));
-            }
-        }
-
-        None
     }
 
     fn build_tool_call(
@@ -1230,6 +1258,21 @@ mod tests {
     use xagents_tools::BasicToolExecutor;
     use tempfile::tempdir;
 
+    struct FixedPlannerRouter {
+        instruction: String,
+    }
+
+    impl PlannerRouter for FixedPlannerRouter {
+        fn route_resumed_request(
+            &self,
+            _request: &str,
+            _planner_prompt: &str,
+            _profile: &AgentProfile,
+        ) -> Option<String> {
+            Some(self.instruction.clone())
+        }
+    }
+
     fn runtime_for(dir: &tempfile::TempDir) -> AgentRuntime {
         AgentRuntime::new(
             Arc::new(FileSessionStore::new(dir.path().join("state"))),
@@ -1532,6 +1575,49 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction.starts_with("shell:printf 'first run")
+        )));
+    }
+
+    #[tokio::test]
+    async fn custom_planner_router_can_override_resumed_routing() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(4, 6)))
+        .with_planner_router(Arc::new(FixedPlannerRouter {
+            instruction: "shell:printf 'router override\\n'".to_string(),
+        }));
+
+        let initial = runtime
+            .start_task(
+                "shell:printf 'first run\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        let continued = runtime
+            .continue_session(
+                initial.session_id.clone(),
+                "anything".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert_eq!(continued.final_output.trim(), "router override");
+
+        let resumed = runtime
+            .resume_session(&initial.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "shell:printf 'router override\\n'"
         )));
     }
 }
