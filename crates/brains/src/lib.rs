@@ -186,7 +186,8 @@ impl ActionProvider for NullBrainProvider {
 
 impl NullBrainProvider {
     fn planner_route(planner_context: &str, request: &str, profile: &AgentProfile) -> String {
-        let lower = request.trim().to_ascii_lowercase();
+        let normalized = request.trim();
+        let lower = normalized.to_ascii_lowercase();
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -205,6 +206,27 @@ impl NullBrainProvider {
             .brain_bindings
             .iter()
             .any(|binding| binding.starts_with("action."));
+
+        if lower.starts_with("continue after ") && has_model {
+            if let Some(original) =
+                Self::replan_original_request(normalized).filter(|original| original.contains(':'))
+            {
+                return Self::serialize_plan_decision(PlanDecision {
+                    path: PlannedExecutionPath::Model,
+                    instruction: Some(original.to_string()),
+                    reason: "planner kept explicit execution follow-up unchanged".to_string(),
+                    confidence: 0.3,
+                    payload: serde_json::json!({ "kind": "explicit-follow-up" }),
+                });
+            }
+            return Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason: "planner selected model follow-up after external result".to_string(),
+                confidence: 0.78,
+                payload: serde_json::json!({ "kind": "external-result-follow-up" }),
+            });
+        }
 
         if lower.contains(':') {
             return Self::serialize_plan_decision(PlanDecision {
@@ -347,11 +369,11 @@ impl NullBrainProvider {
         } else if has_knowledge {
             Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Knowledge,
-                instruction: Some(format!("knowledge:{request}")),
+                instruction: Some(format!("knowledge:{normalized}")),
                 reason: "planner fell back to knowledge path because no model binding is available"
                     .to_string(),
                 confidence: 0.45,
-                payload: serde_json::json!({ "query": request }),
+                payload: serde_json::json!({ "query": normalized }),
             })
         } else if profile.result_schema == "application/json" && has_action {
             Self::serialize_plan_decision(PlanDecision {
@@ -374,6 +396,14 @@ impl NullBrainProvider {
 
     fn serialize_plan_decision(decision: PlanDecision) -> String {
         serde_json::to_string(&decision).expect("plan decision should serialize")
+    }
+
+    fn replan_original_request(request: &str) -> Option<&str> {
+        request
+            .lines()
+            .find_map(|line| line.strip_prefix("original request:"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     }
 }
 

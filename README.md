@@ -474,3 +474,14 @@ coordinator 现在会读取结果摘要，再决定是否安排下一次 worker 
 而不是“工具一跑完就直接收尾”。
 
 默认实现里，显式 `model` 成功仍然视为当前回合的自然收束点；外部能力结果才会默认触发继续规划。这是为了先把“工具/外脑观察后继续推进”的主链补齐，同时避免 model-only 回合无条件自旋。
+
+默认 planner 现在也能识别这类 follow-up 输入，而不只是测试替身能跑。对于类似：
+
+```text
+continue after tool result
+original request: ...
+tool: ...
+result: ...
+```
+
+heuristic / model-backed planner 都会把它当成“外部结果后的继续规划请求”，默认转回 model follow-up，而不是把它误判成一个已经带前缀的显式工具命令。

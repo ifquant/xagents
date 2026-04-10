@@ -297,11 +297,26 @@ impl PlannerRouter for HeuristicPlannerRouter {
         _profile: &AgentProfile,
         _brains: Option<&BrainProviders>,
     ) -> Option<PlanDecision> {
+        let normalized = request.trim();
+        if normalized.starts_with("continue after ") {
+            if AgentRuntime::replan_original_request(normalized)
+                .is_some_and(|original| original.contains(':'))
+            {
+                return None;
+            }
+            return Some(AgentRuntime::plan_decision(
+                PlannedExecutionPath::Model,
+                None,
+                "heuristic planner selected model follow-up after external result",
+                0.58,
+                json!({ "kind": "external-result-follow-up" }),
+            ));
+        }
+
         if request.contains(':') {
             return None;
         }
 
-        let normalized = request.trim();
         let lower = normalized.to_ascii_lowercase();
 
         if let Some(term) = lower
@@ -417,7 +432,7 @@ impl PlannerRouter for ModelBackedPlannerRouter {
         profile: &AgentProfile,
         brains: Option<&BrainProviders>,
     ) -> Option<PlanDecision> {
-        if request.contains(':') {
+        if request.contains(':') && !request.trim().starts_with("continue after ") {
             return None;
         }
 
@@ -848,6 +863,14 @@ impl AgentRuntime {
             "continue after {result_kind} result\noriginal request: {originating_prompt}\nresult: {}",
             content.trim()
         )
+    }
+
+    fn replan_original_request(replan_request: &str) -> Option<&str> {
+        replan_request
+            .lines()
+            .find_map(|line| line.strip_prefix("original request:"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     }
 
     fn parse_tool_call(&self, input: &str, worker_id: AgentId) -> Option<ToolCall> {
@@ -2830,6 +2853,28 @@ mod tests {
             ExecutionEvent::CoordinatorPlanned { instruction, .. }
                 if instruction == "shell:printf 'follow-up tool\\n'"
         )));
+    }
+
+    #[tokio::test]
+    async fn default_model_backed_router_understands_external_result_follow_up() {
+        let profile = AgentProfile::coding_default();
+        let brains = BrainRegistry::with_builtins()
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let router = ModelBackedPlannerRouter;
+
+        let decision = router
+            .route_request(
+                "continue after tool result\noriginal request: summarize the workspace\ntool: shell\nresult: listed files",
+                None,
+                &profile,
+                Some(&brains),
+            )
+            .await
+            .expect("route follow-up");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
     }
 
     #[tokio::test]
