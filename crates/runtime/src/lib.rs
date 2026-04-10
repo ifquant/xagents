@@ -8,6 +8,7 @@ use xagents_core::{
 use xagents_session::{SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
@@ -19,6 +20,12 @@ pub struct SessionHandle {
     pub task_id: TaskId,
     pub final_output: String,
     pub state: ExecutionState,
+}
+
+#[derive(Clone, Debug)]
+struct PlannedTurn {
+    actor: AgentRole,
+    prompt: String,
 }
 
 #[async_trait]
@@ -87,6 +94,31 @@ impl AgentRuntime {
         Ok(next_state)
     }
 
+    fn maybe_plan_follow_up_turn(&self, prompt: &str, tool_result: &xagents_core::ToolResult) -> Option<PlannedTurn> {
+        if !prompt.starts_with("search:") {
+            return None;
+        }
+        let stdout = tool_result.output.get("stdout")?.as_str()?;
+        let first_line = stdout.lines().find(|line| !line.trim().is_empty())?;
+        let path = first_line.split(':').next()?.trim();
+        if path.is_empty() {
+            return None;
+        }
+        Some(PlannedTurn {
+            actor: AgentRole::Worker,
+            prompt: format!("fs:read:{path}"),
+        })
+    }
+
+    fn terminal_state(state: ExecutionState) -> ExecutionState {
+        match state {
+            ExecutionState::Running | ExecutionState::RunningTool | ExecutionState::WaitingForApproval => {
+                ExecutionState::Completed
+            }
+            other => other,
+        }
+    }
+
     fn build_tool_call(&self, input: &str, worker_id: AgentId) -> ToolCall {
         if let Some(rest) = input.strip_prefix("search:") {
             let mut parts = rest.splitn(2, ':');
@@ -137,6 +169,12 @@ impl AgentRuntime {
         let worker_id = AgentId::new();
         let mut events = Vec::new();
         let mut spawned_children = 0_u8;
+        let mut tool_calls_used = 0_u32;
+        let mut turns_completed = 0_u32;
+        let mut turn_queue = VecDeque::from([PlannedTurn {
+            actor: AgentRole::Worker,
+            prompt: input.clone(),
+        }]);
 
         self
             .persist_event(
@@ -177,13 +215,20 @@ impl AgentRuntime {
                 )
                 .await?;
             let final_output = "worker spawning disabled by profile".to_string();
-            self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
-                .await?;
+            self.finalize_session(
+                &session_id,
+                &task_id,
+                &events,
+                Self::terminal_state(state.clone()),
+                final_output.clone(),
+                turns_completed,
+            )
+            .await?;
             return Ok(SessionHandle {
                 session_id,
                 task_id,
                 final_output,
-                state,
+                state: Self::terminal_state(state),
             });
         }
 
@@ -207,13 +252,20 @@ impl AgentRuntime {
             } else {
                 "spawn denied by child budget".to_string()
             };
-            self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
-                .await?;
+            self.finalize_session(
+                &session_id,
+                &task_id,
+                &events,
+                Self::terminal_state(state.clone()),
+                final_output.clone(),
+                turns_completed,
+            )
+            .await?;
             return Ok(SessionHandle {
                 session_id,
                 task_id,
                 final_output,
-                state,
+                state: Self::terminal_state(state),
             });
         }
 
@@ -240,207 +292,330 @@ impl AgentRuntime {
                 )
                 .await?;
             let final_output = "budget exhausted before tool call".to_string();
-            self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
-                .await?;
+            self.finalize_session(
+                &session_id,
+                &task_id,
+                &events,
+                Self::terminal_state(state.clone()),
+                final_output.clone(),
+                turns_completed,
+            )
+            .await?;
             return Ok(SessionHandle {
                 session_id,
                 task_id,
                 final_output,
-                state,
+                state: Self::terminal_state(state),
             });
         }
 
-        let tool_call = self.build_tool_call(&input, worker_id.clone());
-        self
-            .persist_event(
-                &session_id,
-                &mut events,
-                ExecutionEvent::ToolCallRequested {
-                    call: tool_call.clone(),
-                },
-            )
-            .await?;
+        let mut last_state = ExecutionState::Running;
+        let mut final_output = String::new();
 
-        match self.permission_gate.evaluate(&tool_call, &profile).await {
-            ApprovalDecision::Allow => {
-                self
+        while let Some(turn) = turn_queue.pop_front() {
+            if turns_completed >= profile.budget.max_steps {
+                last_state = self
                     .persist_event(
                         &session_id,
                         &mut events,
-                        ExecutionEvent::ToolCallApproved {
-                            call_id: tool_call.id.clone(),
-                        },
+                        ExecutionEvent::BudgetExhausted { remaining: 0 },
                     )
                     .await?;
+                final_output = "step budget exhausted".to_string();
+                break;
             }
-            ApprovalDecision::Deny { reason } => {
-                let state = self
-                    .persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::ToolCallDenied {
-                            call_id: tool_call.id.clone(),
-                            reason: reason.clone(),
-                        },
-                    )
-                    .await?;
-                let final_output = format!("tool denied: {reason}");
-                self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
-                    .await?;
-                return Ok(SessionHandle {
-                    session_id,
-                    task_id,
-                    final_output,
-                    state,
-                });
-            }
-        }
 
-        self
-            .persist_event(
-                &session_id,
-                &mut events,
-                ExecutionEvent::ToolCallStarted {
-                    call_id: tool_call.id.clone(),
-                    tool_name: tool_call.tool_name.clone(),
-                },
-            )
-            .await?;
+            let turn_index = turns_completed + 1;
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::TurnStarted {
+                        turn_index,
+                        actor: turn.actor.clone(),
+                        prompt: turn.prompt.clone(),
+                    },
+                )
+                .await?;
 
-        let tool_context = ToolContext {
-            working_dir: self.working_dir.clone(),
-        };
-        let execution = self.tool_executor.execute(&tool_call, &tool_context);
-
-        let execution_result = timeout(Duration::from_secs(profile.timeout_secs), execution).await;
-        let (state, mut final_output, failed) = match execution_result {
-            Ok(Ok(tool_result)) if tool_result.success => {
-                if let Some(stdout) = tool_result.output.get("stdout").and_then(|value| value.as_str()) {
-                    if !stdout.trim().is_empty() {
-                        self
-                            .persist_event(
-                                &session_id,
-                                &mut events,
-                                ExecutionEvent::ToolCallStdoutChunk {
-                                    call_id: tool_call.id.clone(),
-                                    chunk: stdout.to_string(),
-                                },
-                            )
-                            .await?;
-                    }
+            match turn.actor {
+                AgentRole::Critic => {
+                    let critique =
+                        format!("critic review: investigate failure path for input `{}`", turn.prompt);
+                    self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::MessageMerged {
+                                content: critique.clone(),
+                            },
+                        )
+                        .await?;
+                    self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TurnCompleted {
+                                turn_index,
+                                actor: AgentRole::Critic,
+                                outcome: "critic_review".to_string(),
+                                continue_to_next: !turn_queue.is_empty(),
+                            },
+                        )
+                        .await?;
+                    final_output = if final_output.is_empty() {
+                        critique
+                    } else {
+                        format!("{final_output}\n{critique}")
+                    };
+                    turns_completed += 1;
+                    continue;
                 }
+                AgentRole::Coordinator => continue,
+                AgentRole::Worker => {}
+            }
 
+            if tool_calls_used >= profile.budget.max_tool_calls {
+                last_state = self
+                    .persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::BudgetExhausted { remaining: 0 },
+                    )
+                    .await?;
+                final_output = "budget exhausted before next turn".to_string();
+                break;
+            }
+
+            let tool_call = self.build_tool_call(&turn.prompt, worker_id.clone());
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::ToolCallRequested {
+                        call: tool_call.clone(),
+                    },
+                )
+                .await?;
+
+            match self.permission_gate.evaluate(&tool_call, &profile).await {
+                ApprovalDecision::Allow => {
+                    self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallApproved {
+                                call_id: tool_call.id.clone(),
+                            },
+                        )
+                        .await?;
+                }
+                ApprovalDecision::Deny { reason } => {
+                    last_state = self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallDenied {
+                                call_id: tool_call.id.clone(),
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await?;
+                    final_output = format!("tool denied: {reason}");
+                    self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TurnCompleted {
+                                turn_index,
+                                actor: AgentRole::Worker,
+                                outcome: "denied".to_string(),
+                                continue_to_next: false,
+                            },
+                        )
+                        .await?;
+                    turns_completed += 1;
+                    break;
+                }
+            }
+
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::ToolCallStarted {
+                        call_id: tool_call.id.clone(),
+                        tool_name: tool_call.tool_name.clone(),
+                    },
+                )
+                .await?;
+
+            let tool_context = ToolContext {
+                working_dir: self.working_dir.clone(),
+            };
+            let execution = self.tool_executor.execute(&tool_call, &tool_context);
+            let execution_result = timeout(Duration::from_secs(profile.timeout_secs), execution).await;
+            tool_calls_used += 1;
+
+            let mut should_continue = false;
+            let failed = match execution_result {
+                Ok(Ok(tool_result)) if tool_result.success => {
+                    if let Some(stdout) = tool_result.output.get("stdout").and_then(|value| value.as_str()) {
+                        if !stdout.trim().is_empty() {
+                            self
+                                .persist_event(
+                                    &session_id,
+                                    &mut events,
+                                    ExecutionEvent::ToolCallStdoutChunk {
+                                        call_id: tool_call.id.clone(),
+                                        chunk: stdout.to_string(),
+                                    },
+                                )
+                                .await?;
+                        }
+                    }
+
+                    self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallCompleted {
+                                call_id: tool_call.id.clone(),
+                                result: tool_result.clone(),
+                            },
+                        )
+                        .await?;
+                    let merged = merge_result(&turn.prompt, &tool_result);
+                    last_state = self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::MessageMerged {
+                                content: merged.clone(),
+                            },
+                        )
+                        .await?;
+                    final_output = merged;
+                    if let Some(next_turn) = self.maybe_plan_follow_up_turn(&turn.prompt, &tool_result) {
+                        turn_queue.push_back(next_turn);
+                        should_continue = true;
+                    }
+                    false
+                }
+                Ok(Ok(tool_result)) => {
+                    let error = tool_result.error.unwrap_or(ToolError {
+                        kind: ToolErrorKind::ExecutionFailed,
+                        message: "tool failed without explicit error".to_string(),
+                    });
+                    last_state = self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallFailed {
+                                call_id: tool_call.id.clone(),
+                                error: error.clone(),
+                            },
+                        )
+                        .await?;
+                    final_output = format!("tool execution failed: {}", error.message);
+                    true
+                }
+                Ok(Err(error)) => {
+                    let error = ToolError {
+                        kind: ToolErrorKind::ExecutionFailed,
+                        message: error.to_string(),
+                    };
+                    last_state = self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallFailed {
+                                call_id: tool_call.id.clone(),
+                                error: error.clone(),
+                            },
+                        )
+                        .await?;
+                    final_output = format!("tool execution failed: {}", error.message);
+                    true
+                }
+                Err(_) => {
+                    last_state = self
+                        .persist_event(&session_id, &mut events, ExecutionEvent::SessionTimedOut)
+                        .await?;
+                    final_output = "task timed out".to_string();
+                    true
+                }
+            };
+
+            let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
+                CriticReviewMode::Never => false,
+                CriticReviewMode::OnFailure => failed,
+                CriticReviewMode::Always => true,
+            };
+
+            if should_spawn_critic
+                && Self::can_spawn_child(&profile, 0)
+                && Self::can_spawn_more_children(&profile, spawned_children)
+            {
+                let critic_id = AgentId::new();
                 self
                     .persist_event(
                         &session_id,
                         &mut events,
-                        ExecutionEvent::ToolCallCompleted {
-                            call_id: tool_call.id.clone(),
-                            result: tool_result.clone(),
+                        ExecutionEvent::AgentSpawned {
+                            agent_id: critic_id,
+                            role: AgentRole::Critic,
+                            depth: 1,
+                            spawned_by: Some(coordinator_id.clone()),
                         },
                     )
                     .await?;
-                let merged = merge_result(&input, &tool_result);
-                let state = self
-                    .persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::MessageMerged {
-                            content: merged.clone(),
-                        },
-                    )
-                    .await?;
-                (state, merged, false)
-            }
-            Ok(Ok(tool_result)) => {
-                let error = tool_result.error.unwrap_or(ToolError {
-                    kind: ToolErrorKind::ExecutionFailed,
-                    message: "tool failed without explicit error".to_string(),
+                spawned_children += 1;
+                turn_queue.push_back(PlannedTurn {
+                    actor: AgentRole::Critic,
+                    prompt: turn.prompt.clone(),
                 });
-                let state = self
-                    .persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::ToolCallFailed {
-                            call_id: tool_call.id.clone(),
-                            error: error.clone(),
-                        },
-                    )
-                    .await?;
-                (state, format!("tool execution failed: {}", error.message), true)
+                should_continue = true;
             }
-            Ok(Err(error)) => {
-                let error = ToolError {
-                    kind: ToolErrorKind::ExecutionFailed,
-                    message: error.to_string(),
-                };
-                let state = self
-                    .persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::ToolCallFailed {
-                            call_id: tool_call.id.clone(),
-                            error: error.clone(),
-                        },
-                    )
-                    .await?;
-                (state, format!("tool execution failed: {}", error.message), true)
-            }
-            Err(_) => {
-                let state = self
-                    .persist_event(&session_id, &mut events, ExecutionEvent::SessionTimedOut)
-                    .await?;
-                (state, "task timed out".to_string(), true)
-            }
-        };
 
-        let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
-            CriticReviewMode::Never => false,
-            CriticReviewMode::OnFailure => failed,
-            CriticReviewMode::Always => true,
-        };
-
-        if should_spawn_critic
-            && Self::can_spawn_child(&profile, 0)
-            && Self::can_spawn_more_children(&profile, spawned_children)
-        {
-            let critic_id = AgentId::new();
             self
                 .persist_event(
                     &session_id,
                     &mut events,
-                    ExecutionEvent::AgentSpawned {
-                        agent_id: critic_id,
-                        role: AgentRole::Critic,
-                        depth: 1,
-                        spawned_by: Some(coordinator_id.clone()),
+                    ExecutionEvent::TurnCompleted {
+                        turn_index,
+                        actor: AgentRole::Worker,
+                        outcome: if failed {
+                            "failed".to_string()
+                        } else {
+                            "completed".to_string()
+                        },
+                        continue_to_next: should_continue,
                     },
                 )
                 .await?;
-            let critique = if failed {
-                format!("critic review: investigate failure path for input `{input}`")
-            } else {
-                format!("critic review: successful execution path accepted for input `{input}`")
-            };
-            self
-                .persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::MessageMerged {
-                        content: critique.clone(),
-                    },
-                )
-                .await?;
-            final_output = format!("{final_output}\n{critique}");
+            turns_completed += 1;
+
+            if failed && !should_continue {
+                break;
+            }
         }
 
-        self.finalize_session(&session_id, &task_id, &events, state.clone(), final_output.clone())
-            .await?;
+        let terminal_state = Self::terminal_state(last_state.clone());
+        self.finalize_session(
+            &session_id,
+            &task_id,
+            &events,
+            terminal_state.clone(),
+            final_output.clone(),
+            turns_completed,
+        )
+        .await?;
         Ok(SessionHandle {
             session_id,
             task_id,
             final_output,
-            state,
+            state: terminal_state,
         })
     }
 
@@ -451,6 +626,7 @@ impl AgentRuntime {
         events: &[ExecutionEvent],
         state: ExecutionState,
         final_output: String,
+        turns_completed: u32,
     ) -> Result<()> {
         self.session_store
             .append(
@@ -465,6 +641,7 @@ impl AgentRuntime {
                 session_id: session_id.clone(),
                 task_id: task_id.clone(),
                 seq: events.len() as u64 + 1,
+                turns_completed,
                 state,
                 final_output: Some(final_output),
                 events_written: events.len() as u64 + 1,
@@ -528,12 +705,13 @@ mod tests {
             .await
             .expect("start task");
 
-        assert_eq!(handle.state, ExecutionState::Running);
+        assert_eq!(handle.state, ExecutionState::Completed);
         assert_eq!(handle.final_output.trim(), "hello runtime");
 
         let resumed = runtime.resume_session(&handle.session_id).await.expect("resume");
         assert!(resumed.events.len() >= 4);
         assert!(resumed.latest_snapshot.is_some());
+        assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 1);
     }
 
     #[tokio::test]
@@ -628,5 +806,25 @@ mod tests {
 
         assert_eq!(handle.state, ExecutionState::TimedOut);
         assert!(handle.final_output.starts_with("task timed out"));
+    }
+
+    #[tokio::test]
+    async fn search_turn_can_schedule_follow_up_read() {
+        let dir = tempdir().expect("tempdir");
+        let file = dir.path().join("sample.txt");
+        tokio::fs::write(&file, "needle value").await.expect("write");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task("search:needle:.".to_string(), AgentProfile::coding_default())
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Completed);
+        assert_eq!(handle.final_output.trim(), "needle value");
+
+        let resumed = runtime.resume_session(&handle.session_id).await.expect("resume");
+        let snapshot = resumed.latest_snapshot.expect("snapshot");
+        assert!(snapshot.turns_completed >= 2);
     }
 }

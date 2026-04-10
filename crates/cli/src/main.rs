@@ -61,6 +61,7 @@ async fn main() -> Result<()> {
             println!("events={}", record.events.len());
             if let Some(snapshot) = record.latest_snapshot {
                 println!("snapshot_state={:?}", snapshot.state);
+                println!("turns_completed={}", snapshot.turns_completed);
                 if let Some(output) = snapshot.final_output {
                     println!("{output}");
                 }

@@ -16,6 +16,7 @@
 - 最小 CLI
 - `profiles/` 中的可加载 agent profiles
 - `Coordinator -> Worker -> Tool -> Merge -> Session Persist` 最小闭环
+- turn 级事件和多轮 turn loop 边界
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -72,6 +73,12 @@ cargo run -p xagents-cli -- run "shell:printf 'hello xagents\n'"
 cargo run -p xagents-cli -- run --profile coding-default "shell:printf 'hello xagents\n'"
 ```
 
+跑一个最小多轮示例：
+
+```bash
+cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
+```
+
 读取某个 session：
 
 ```bash
@@ -90,6 +97,12 @@ cargo run -p xagents-cli -- schema
 .xagents-state/
 ├── events/<session-id>.jsonl
 └── snapshots/<session-id>/<seq>.json
+```
+
+`profiles/` 默认相对于当前工作目录解析。如果你在仓库外运行 CLI，需要显式传入：
+
+```bash
+cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles run --profile coding-default "search:needle:."
 ```
 
 ## 当前实现边界
@@ -112,9 +125,11 @@ cargo run -p xagents-cli -- schema
 
 - 一个顶层任务对应一个 `Coordinator`
 - `Coordinator` 最多派生有限 `Worker`
-- `Worker` 发起工具调用
+- `Worker` 以 turn loop 形式发起工具调用
 - 所有工具执行必须经过 `PermissionGate`
 - 所有关键状态变化都落为 `ExecutionEvent`
+- turn 级边界通过 `TurnStarted` / `TurnCompleted` 明确落盘
+- 当前已经有一个最小 follow-up hook：`search` 成功后自动读取第一个命中的文件
 
 ### `tools`
 
@@ -132,6 +147,7 @@ cargo run -p xagents-cli -- schema
 - append-only JSONL event log
 - 周期性 snapshot
 - `resume(session_id)` 回放和恢复
+- snapshot 会记录 `turns_completed`
 
 ### `brains`
 
@@ -189,6 +205,6 @@ cargo run -p xagents-cli -- schema
 
 当前最合理的后续工作是：
 
-1. 补第一批真实 brain adapters
-2. 再考虑 daemon / RPC 或 richer CLI
-3. 之后再扩更复杂的 sub-agent 协调策略
+1. 先继续把 turn generation 更贴近 Claude Code，而不是急着扩 brain
+2. 补 compaction / summarize hook，让长会话边界稳定
+3. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

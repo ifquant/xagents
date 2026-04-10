@@ -277,6 +277,17 @@ pub enum ExecutionEvent {
         depth: u8,
         spawned_by: Option<AgentId>,
     },
+    TurnStarted {
+        turn_index: u32,
+        actor: AgentRole,
+        prompt: String,
+    },
+    TurnCompleted {
+        turn_index: u32,
+        actor: AgentRole,
+        outcome: String,
+        continue_to_next: bool,
+    },
     StateChanged {
         from: ExecutionState,
         to: ExecutionState,
@@ -328,16 +339,19 @@ impl ExecutionState {
         match event {
             ExecutionEvent::SessionStarted { .. }
             | ExecutionEvent::AgentSpawned { .. }
+            | ExecutionEvent::TurnStarted { .. }
             | ExecutionEvent::ToolCallRequested { .. }
             | ExecutionEvent::ToolCallApproved { .. }
             | ExecutionEvent::ToolCallStarted { .. }
             | ExecutionEvent::ToolCallStdoutChunk { .. }
-            | ExecutionEvent::MessageMerged { .. }
-            | ExecutionEvent::SessionSnapshotted { .. } => match event {
+            | ExecutionEvent::MessageMerged { .. } => match event {
                 ExecutionEvent::ToolCallRequested { .. } => Self::WaitingForApproval,
                 ExecutionEvent::ToolCallStarted { .. } => Self::RunningTool,
                 _ => Self::Running,
             },
+            ExecutionEvent::TurnCompleted { .. } | ExecutionEvent::SessionSnapshotted { .. } => {
+                self.clone()
+            }
             ExecutionEvent::StateChanged { to, .. } => to.clone(),
             ExecutionEvent::ToolCallDenied { .. }
             | ExecutionEvent::ToolCallFailed { .. }
@@ -355,6 +369,7 @@ pub struct SessionSnapshot {
     pub session_id: SessionId,
     pub task_id: TaskId,
     pub seq: u64,
+    pub turns_completed: u32,
     pub state: ExecutionState,
     pub final_output: Option<String>,
     pub events_written: u64,

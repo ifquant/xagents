@@ -134,6 +134,7 @@ mod tests {
                 session_id: session_id.clone(),
                 task_id: TaskId::new(),
                 seq: 1,
+                turns_completed: 1,
                 state: ExecutionState::Running,
                 final_output: None,
                 events_written: 1,
@@ -143,6 +144,6 @@ mod tests {
 
         let resumed = store.resume(&session_id).await.expect("resume");
         assert_eq!(resumed.events.len(), 1);
-        assert!(resumed.latest_snapshot.is_some());
+        assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 1);
     }
 }
