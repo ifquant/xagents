@@ -485,3 +485,18 @@ result: ...
 ```
 
 heuristic / model-backed planner 都会把它当成“外部结果后的继续规划请求”，默认转回 model follow-up，而不是把它误判成一个已经带前缀的显式工具命令。
+
+这一步又补了一层更保守的停止策略：
+
+- worker 会同时保留 `prompt` 和 `source_request`
+- 初始/恢复路由时，`source_request` 代表上层用户请求
+- follow-up 重新规划出来的新 worker turn，则把自己的执行 prompt 记成新的 `source_request`
+
+这样 coordinator 在观察 `tool / knowledge / action` 结果时，第一次 follow-up 看到的还是上层请求，不会过早被 `knowledge:...` / `shell:...` 这种低层前缀截断；但一旦已经进入下一层执行，又不会因为一直拿着同一个原始请求而自旋。
+
+对于 `model` 成功回合，runtime 现在采用显式 directive 策略：
+
+- 普通自然语言 model 回合默认收束
+- 只有当这个 model 回合是在处理 `continue after ... result` 这类外部结果 follow-up，并且输出里明确给出 `next: ...` 或 `continue with: ...` 时，coordinator 才会继续派发下一次 worker turn
+
+这让当前 placeholder 阶段的多步闭环保持可控，也为后面接真实模型时的结构化 observation contract 预留了稳定边界。

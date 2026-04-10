@@ -30,6 +30,7 @@ enum PlannedTurn {
     Coordinator(CoordinatorTurn),
     Worker {
         prompt: String,
+        source_request: String,
         resumed_planner_prompt: Option<String>,
         resumed_active_event_count: Option<usize>,
         planning_trace_id: Option<PlanningTraceId>,
@@ -83,6 +84,11 @@ enum CoordinatorObservation {
     BrainSuccess {
         originating_prompt: String,
         result_kind: &'static str,
+        content: String,
+    },
+    ModelFollowUp {
+        originating_prompt: String,
+        next_prompt: String,
         content: String,
     },
 }
@@ -591,6 +597,7 @@ impl AgentRuntime {
                 Some(CoordinatorDecision {
                     next_turn: PlannedTurn::Worker {
                         prompt: routed_prompt,
+                        source_request: turn.prompt.clone(),
                         resumed_planner_prompt: None,
                         resumed_active_event_count: None,
                         planning_trace_id: planning_trace_id.clone(),
@@ -633,6 +640,7 @@ impl AgentRuntime {
                 Some(CoordinatorDecision {
                     next_turn: PlannedTurn::Worker {
                         prompt: routed_prompt,
+                        source_request: turn.prompt.clone(),
                         resumed_planner_prompt: Some(planner_prompt.clone()),
                         resumed_active_event_count: Some(*active_event_count),
                         planning_trace_id: planning_trace_id.clone(),
@@ -655,6 +663,7 @@ impl AgentRuntime {
                         return Some(CoordinatorDecision {
                             next_turn: PlannedTurn::Worker {
                                 prompt: format!("fs:read:{path}"),
+                                source_request: format!("fs:read:{path}"),
                                 resumed_planner_prompt: None,
                                 resumed_active_event_count: None,
                                 planning_trace_id: None,
@@ -682,7 +691,8 @@ impl AgentRuntime {
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
                         next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt,
+                            prompt: routed_prompt.clone(),
+                            source_request: routed_prompt.clone(),
                             resumed_planner_prompt: None,
                             resumed_active_event_count: None,
                             planning_trace_id: Some(planning_trace_id.clone()),
@@ -764,7 +774,8 @@ impl AgentRuntime {
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
                         next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt,
+                            prompt: routed_prompt.clone(),
+                            source_request: routed_prompt.clone(),
                             resumed_planner_prompt: None,
                             resumed_active_event_count: None,
                             planning_trace_id: Some(planning_trace_id.clone()),
@@ -776,6 +787,41 @@ impl AgentRuntime {
                         planner_decision: Some(decision),
                         planning_trace_id: Some(planning_trace_id),
                     })
+                })
+            }
+            CoordinatorObservation::ModelFollowUp {
+                originating_prompt,
+                next_prompt,
+                content,
+            } => {
+                if next_prompt == originating_prompt.as_str() {
+                    return None;
+                }
+                let planning_trace_id = PlanningTraceId::new();
+                Some(CoordinatorDecision {
+                    next_turn: PlannedTurn::Worker {
+                        prompt: next_prompt.clone(),
+                        source_request: next_prompt.clone(),
+                        resumed_planner_prompt: None,
+                        resumed_active_event_count: None,
+                        planning_trace_id: Some(planning_trace_id.clone()),
+                    },
+                    reason: format!(
+                        "model requested explicit follow-up after observation; next={next_prompt}; summary={}",
+                        content.lines().next().unwrap_or_default()
+                    ),
+                    planner_decision: Some(Self::plan_decision(
+                        Self::planned_path_for_prompt(next_prompt),
+                        Some(next_prompt.clone()),
+                        "model emitted explicit next-step directive after external result",
+                        0.84,
+                        json!({
+                            "kind": "model-follow-up-directive",
+                            "originating_prompt": originating_prompt,
+                            "content_preview": content.lines().next().unwrap_or_default(),
+                        }),
+                    )),
+                    planning_trace_id: Some(planning_trace_id),
                 })
             }
         }
@@ -871,6 +917,35 @@ impl AgentRuntime {
             .find_map(|line| line.strip_prefix("original request:"))
             .map(str::trim)
             .filter(|value| !value.is_empty())
+    }
+
+    fn is_external_result_follow_up(request: &str) -> bool {
+        request.trim().starts_with("continue after ")
+    }
+
+    fn model_follow_up_instruction(content: &str) -> Option<String> {
+        content
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("next:")
+                    .or_else(|| line.trim().strip_prefix("continue with:"))
+                    .map(str::trim)
+            })
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+    }
+
+    fn planned_path_for_prompt(prompt: &str) -> PlannedExecutionPath {
+        if prompt.starts_with("knowledge:") {
+            PlannedExecutionPath::Knowledge
+        } else if prompt.starts_with("action:") {
+            PlannedExecutionPath::Action
+        } else if prompt.contains(':') {
+            PlannedExecutionPath::Tool
+        } else {
+            PlannedExecutionPath::Model
+        }
     }
 
     fn parse_tool_call(&self, input: &str, worker_id: AgentId) -> Option<ToolCall> {
@@ -1467,17 +1542,20 @@ impl AgentRuntime {
                 PlannedTurn::Worker { prompt, .. } => prompt.clone(),
                 PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
             };
-            let (resumed_planner_prompt, resumed_active_event_count) = match &turn {
-                PlannedTurn::Worker {
-                    resumed_planner_prompt,
-                    resumed_active_event_count,
-                    ..
-                } => (
-                    resumed_planner_prompt.as_deref(),
-                    *resumed_active_event_count,
-                ),
-                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
-            };
+            let (worker_source_request, resumed_planner_prompt, resumed_active_event_count) =
+                match &turn {
+                    PlannedTurn::Worker {
+                        source_request,
+                        resumed_planner_prompt,
+                        resumed_active_event_count,
+                        ..
+                    } => (
+                        source_request.clone(),
+                        resumed_planner_prompt.as_deref(),
+                        *resumed_active_event_count,
+                    ),
+                    PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+                };
             let planning_trace_id = match &turn {
                 PlannedTurn::Worker {
                     planning_trace_id, ..
@@ -1555,11 +1633,27 @@ impl AgentRuntime {
                                 unreachable!()
                             }
                         };
-                        if !matches!(worker_execution, WorkerExecution::Model) {
+                        if matches!(worker_execution, WorkerExecution::Model)
+                            && Self::is_external_result_follow_up(&worker_prompt)
+                        {
+                            if let Some(next_prompt) =
+                                Self::model_follow_up_instruction(&final_output)
+                            {
+                                turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
+                                    prompt: worker_prompt.clone(),
+                                    observation: CoordinatorObservation::ModelFollowUp {
+                                        originating_prompt: worker_source_request.clone(),
+                                        next_prompt,
+                                        content: final_output.clone(),
+                                    },
+                                }));
+                                should_continue = true;
+                            }
+                        } else if !matches!(worker_execution, WorkerExecution::Model) {
                             let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
                                 prompt: worker_prompt.clone(),
                                 observation: CoordinatorObservation::BrainSuccess {
-                                    originating_prompt: worker_prompt.clone(),
+                                    originating_prompt: worker_source_request.clone(),
                                     result_kind,
                                     content: final_output.clone(),
                                 },
@@ -1593,7 +1687,7 @@ impl AgentRuntime {
                             turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
                                 prompt: worker_prompt.clone(),
                                 observation: CoordinatorObservation::ReviewRequest {
-                                    originating_prompt: worker_prompt.clone(),
+                                    originating_prompt: worker_source_request.clone(),
                                     reason: format!("review successful {result_kind} turn"),
                                 },
                             }));
@@ -1621,7 +1715,7 @@ impl AgentRuntime {
                     let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
                         prompt: worker_prompt.clone(),
                         observation: CoordinatorObservation::ToolFailure {
-                            originating_prompt: worker_prompt.clone(),
+                            originating_prompt: worker_source_request.clone(),
                             error_message: final_output.clone(),
                         },
                     });
@@ -1796,7 +1890,7 @@ impl AgentRuntime {
                         turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
                             prompt: worker_prompt.clone(),
                             observation: CoordinatorObservation::ReviewRequest {
-                                originating_prompt: worker_prompt.clone(),
+                                originating_prompt: worker_source_request.clone(),
                                 reason: "review successful worker turn".to_string(),
                             },
                         }));
@@ -1805,7 +1899,7 @@ impl AgentRuntime {
                         let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
                             prompt: worker_prompt.clone(),
                             observation: CoordinatorObservation::ToolSuccess {
-                                originating_prompt: worker_prompt.clone(),
+                                originating_prompt: worker_source_request.clone(),
                                 tool_name: tool_call.tool_name.clone(),
                                 result: tool_result.clone(),
                             },
@@ -1881,7 +1975,7 @@ impl AgentRuntime {
                 let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
                     prompt: worker_prompt.clone(),
                     observation: CoordinatorObservation::ToolFailure {
-                        originating_prompt: worker_prompt.clone(),
+                        originating_prompt: worker_source_request.clone(),
                         error_message: final_output.clone(),
                     },
                 });
@@ -2047,8 +2141,11 @@ fn merge_result(input: &str, tool_result: &xagents_core::ToolResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
+    use async_trait::async_trait;
     use std::sync::Mutex;
     use tempfile::tempdir;
+    use xagents_brains::{BrainRegistry, ModelProvider, NullBrainProvider};
     use xagents_core::ExecutionState;
     use xagents_session::FileSessionStore;
     use xagents_tools::BasicToolExecutor;
@@ -2060,6 +2157,25 @@ mod tests {
     #[derive(Default)]
     struct ReplanningTestRouter {
         requests: Mutex<Vec<String>>,
+    }
+
+    struct FollowUpDirectiveModelProvider;
+
+    #[async_trait]
+    impl ModelProvider for FollowUpDirectiveModelProvider {
+        async fn complete(&self, messages: &[Message], _profile: &AgentProfile) -> Result<String> {
+            let request = messages
+                .iter()
+                .rev()
+                .find(|message| matches!(message.role, MessageRole::User))
+                .map(|message| message.content.as_str())
+                .unwrap_or_default();
+            if request.starts_with("continue after ") {
+                Ok("observed tool output\nnext: shell:printf 'model follow-up\\n'".to_string())
+            } else {
+                Ok("plain model answer".to_string())
+            }
+        }
     }
 
     #[async_trait]
@@ -2459,6 +2575,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
         let mut profile = AgentProfile::coding_default();
+        profile.planner_router_binding = "heuristic".to_string();
         profile
             .brain_bindings
             .push("knowledge.placeholder".to_string());
@@ -2488,9 +2605,15 @@ mod tests {
             .await
             .expect("start task");
 
-        assert_eq!(
-            handle.final_output.trim(),
-            "knowledge placeholder for workspace layout"
+        assert!(
+            handle
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
+        assert!(
+            handle
+                .final_output
+                .contains("continue after knowledge result")
         );
 
         let resumed = runtime
@@ -2671,7 +2794,16 @@ mod tests {
             .await
             .expect("continue task");
 
-        assert_eq!(continued.final_output.trim(), "first run");
+        assert!(
+            continued
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
+        assert!(
+            continued
+                .final_output
+                .contains("continue after tool result")
+        );
 
         let resumed = runtime
             .resume_session(&initial.session_id)
@@ -2875,6 +3007,79 @@ mod tests {
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
+    }
+
+    #[tokio::test]
+    async fn external_result_model_follow_up_stops_without_directive() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("knowledge.placeholder".to_string());
+
+        let handle = runtime
+            .start_task("look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+        assert_eq!(handle.state, ExecutionState::Completed);
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("model provider placeholder for coding-default")
+                    && content.contains("continue after knowledge result")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { reason, .. }
+                if reason.contains("model requested explicit follow-up after observation")
+        )));
+    }
+
+    #[tokio::test]
+    async fn external_result_model_follow_up_executes_explicit_next_step() {
+        let dir = tempdir().expect("tempdir");
+        let mut brain_registry = BrainRegistry::default();
+        brain_registry.register_model("model.follow-up", || {
+            Arc::new(FollowUpDirectiveModelProvider)
+        });
+        brain_registry.register_knowledge("knowledge.placeholder", || Arc::new(NullBrainProvider));
+        let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
+        let mut profile = AgentProfile::coding_default();
+        profile.planner_router_binding = "heuristic".to_string();
+        profile.brain_bindings = vec![
+            "model.follow-up".to_string(),
+            "knowledge.placeholder".to_string(),
+        ];
+
+        let handle = runtime
+            .start_task("look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "model follow-up");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { decision, .. }
+                if decision.reason == "model emitted explicit next-step directive after external result"
+                    && decision.instruction.as_deref() == Some("shell:printf 'model follow-up\\n'")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'model follow-up\\n'"
+                    && reason.contains("model requested explicit follow-up after observation")
+        )));
     }
 
     #[tokio::test]
