@@ -193,6 +193,19 @@ pub struct ExternalObservationRequest {
     pub result_summary: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolFailureObservation {
+    pub originating_request: String,
+    pub failure_kind: String,
+    pub error_message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewObservation {
+    pub originating_request: String,
+    pub review_reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfile {
     pub name: String,
@@ -550,5 +563,30 @@ mod tests {
         let json = serde_json::to_string(&request).expect("serialize");
         let decoded: ExternalObservationRequest = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn tool_failure_observation_round_trips() {
+        let observation = ToolFailureObservation {
+            originating_request: "inspect workspace".to_string(),
+            failure_kind: "tool".to_string(),
+            error_message: "tool execution failed: denied".to_string(),
+        };
+
+        let json = serde_json::to_string(&observation).expect("serialize");
+        let decoded: ToolFailureObservation = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn review_observation_round_trips() {
+        let observation = ReviewObservation {
+            originating_request: "summarize workspace".to_string(),
+            review_reason: "review successful worker turn".to_string(),
+        };
+
+        let json = serde_json::to_string(&observation).expect("serialize");
+        let decoded: ReviewObservation = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, observation);
     }
 }

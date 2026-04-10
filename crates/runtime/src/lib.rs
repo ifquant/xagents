@@ -11,9 +11,9 @@ use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
     ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PlanDecision, PlannedExecutionPath, PlanningTraceId, SessionCompaction, SessionId,
-    SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult,
-    WorkerSpawnStrategy,
+    PlanDecision, PlannedExecutionPath, PlanningTraceId, ReviewObservation, SessionCompaction,
+    SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError, ToolErrorKind,
+    ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -75,12 +75,10 @@ enum CoordinatorObservation {
         result: ToolResult,
     },
     ReviewRequest {
-        originating_prompt: String,
-        reason: String,
+        observation: ReviewObservation,
     },
     ToolFailure {
-        originating_prompt: String,
-        error_message: String,
+        observation: ToolFailureObservation,
     },
     BrainSuccess {
         originating_prompt: String,
@@ -707,18 +705,15 @@ impl AgentRuntime {
                     })
                 })
             }
-            CoordinatorObservation::ReviewRequest {
-                originating_prompt,
-                reason,
-            } => {
+            CoordinatorObservation::ReviewRequest { observation } => {
                 if Self::can_spawn_child(profile, 0)
                     && Self::can_spawn_more_children(profile, spawned_children)
                 {
                     return Some(CoordinatorDecision {
                         next_turn: PlannedTurn::Critic {
-                            prompt: originating_prompt.clone(),
+                            prompt: observation.originating_request.clone(),
                         },
-                        reason: reason.clone(),
+                        reason: observation.review_reason.clone(),
                         planner_decision: None,
                         planning_trace_id: None,
                     });
@@ -726,10 +721,7 @@ impl AgentRuntime {
 
                 None
             }
-            CoordinatorObservation::ToolFailure {
-                originating_prompt,
-                error_message,
-            } => {
+            CoordinatorObservation::ToolFailure { observation } => {
                 let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
                     CriticReviewMode::Never => false,
                     CriticReviewMode::OnFailure => true,
@@ -742,9 +734,9 @@ impl AgentRuntime {
                 {
                     return Some(CoordinatorDecision {
                         next_turn: PlannedTurn::Critic {
-                            prompt: originating_prompt.clone(),
+                            prompt: observation.originating_request.clone(),
                         },
-                        reason: format!("review failure `{error_message}`"),
+                        reason: format!("review failure `{}`", observation.error_message),
                         planner_decision: None,
                         planning_trace_id: None,
                     });
@@ -924,9 +916,40 @@ impl AgentRuntime {
         ))
     }
 
+    fn tool_failure_observation(
+        originating_request: &str,
+        failure_kind: &str,
+        error_message: &str,
+    ) -> ToolFailureObservation {
+        ToolFailureObservation {
+            originating_request: originating_request.to_string(),
+            failure_kind: failure_kind.to_string(),
+            error_message: error_message.to_string(),
+        }
+    }
+
+    fn review_observation(originating_request: &str, review_reason: &str) -> ReviewObservation {
+        ReviewObservation {
+            originating_request: originating_request.to_string(),
+            review_reason: review_reason.to_string(),
+        }
+    }
+
     fn replan_original_request(replan_request: &str) -> Option<String> {
         if let Ok(observation) = serde_json::from_str::<ExternalObservationRequest>(replan_request)
         {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
+        if let Ok(observation) = serde_json::from_str::<ToolFailureObservation>(replan_request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
+        if let Ok(observation) = serde_json::from_str::<ReviewObservation>(replan_request) {
             let original = observation.originating_request.trim();
             if !original.is_empty() {
                 return Some(original.to_string());
@@ -943,6 +966,8 @@ impl AgentRuntime {
     fn is_external_result_follow_up(request: &str) -> bool {
         request.trim().starts_with("continue after ")
             || serde_json::from_str::<ExternalObservationRequest>(request).is_ok()
+            || serde_json::from_str::<ToolFailureObservation>(request).is_ok()
+            || serde_json::from_str::<ReviewObservation>(request).is_ok()
     }
 
     fn parse_model_follow_up_directive(content: &str) -> Option<ModelFollowUpDirective> {
@@ -1724,8 +1749,10 @@ impl AgentRuntime {
                             turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
                                 prompt: worker_prompt.clone(),
                                 observation: CoordinatorObservation::ReviewRequest {
-                                    originating_prompt: worker_source_request.clone(),
-                                    reason: format!("review successful {result_kind} turn"),
+                                    observation: Self::review_observation(
+                                        &worker_source_request,
+                                        &format!("review successful {result_kind} turn"),
+                                    ),
                                 },
                             }));
                             should_continue = true;
@@ -1752,8 +1779,11 @@ impl AgentRuntime {
                     let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
                         prompt: worker_prompt.clone(),
                         observation: CoordinatorObservation::ToolFailure {
-                            originating_prompt: worker_source_request.clone(),
-                            error_message: final_output.clone(),
+                            observation: Self::tool_failure_observation(
+                                &worker_source_request,
+                                "brain",
+                                &final_output,
+                            ),
                         },
                     });
                     if self
@@ -1927,8 +1957,10 @@ impl AgentRuntime {
                         turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
                             prompt: worker_prompt.clone(),
                             observation: CoordinatorObservation::ReviewRequest {
-                                originating_prompt: worker_source_request.clone(),
-                                reason: "review successful worker turn".to_string(),
+                                observation: Self::review_observation(
+                                    &worker_source_request,
+                                    "review successful worker turn",
+                                ),
                             },
                         }));
                         should_continue = true;
@@ -2012,8 +2044,11 @@ impl AgentRuntime {
                 let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
                     prompt: worker_prompt.clone(),
                     observation: CoordinatorObservation::ToolFailure {
-                        originating_prompt: worker_source_request.clone(),
-                        error_message: final_output.clone(),
+                        observation: Self::tool_failure_observation(
+                            &worker_source_request,
+                            "tool",
+                            &final_output,
+                        ),
                     },
                 });
                 if self
@@ -3057,6 +3092,59 @@ mod tests {
             )
             .await
             .expect("route follow-up");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[tokio::test]
+    async fn default_model_backed_router_understands_tool_failure_observation() {
+        let profile = AgentProfile::coding_default();
+        let brains = BrainRegistry::with_builtins()
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let router = ModelBackedPlannerRouter;
+
+        let decision = router
+            .route_request(
+                &serde_json::to_string(&ToolFailureObservation {
+                    originating_request: "summarize the workspace".to_string(),
+                    failure_kind: "tool".to_string(),
+                    error_message: "tool execution failed: denied".to_string(),
+                })
+                .expect("serialize observation"),
+                None,
+                &profile,
+                Some(&brains),
+            )
+            .await
+            .expect("route failure observation");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[tokio::test]
+    async fn default_model_backed_router_understands_review_observation() {
+        let profile = AgentProfile::coding_default();
+        let brains = BrainRegistry::with_builtins()
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let router = ModelBackedPlannerRouter;
+
+        let decision = router
+            .route_request(
+                &serde_json::to_string(&ReviewObservation {
+                    originating_request: "summarize the workspace".to_string(),
+                    review_reason: "review successful worker turn".to_string(),
+                })
+                .expect("serialize observation"),
+                None,
+                &profile,
+                Some(&brains),
+            )
+            .await
+            .expect("route review observation");
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);

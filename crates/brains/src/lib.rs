@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, ExternalObservationRequest, Message, MessageRole, PlanDecision,
-    PlannedExecutionPath,
+    PlannedExecutionPath, ReviewObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -234,6 +234,20 @@ impl NullBrainProvider {
             });
         }
 
+        if (serde_json::from_str::<ToolFailureObservation>(normalized).is_ok()
+            || serde_json::from_str::<ReviewObservation>(normalized).is_ok())
+            && has_model
+        {
+            return Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason: "planner selected model follow-up after failure or review observation"
+                    .to_string(),
+                confidence: 0.74,
+                payload: serde_json::json!({ "kind": "control-follow-up" }),
+            });
+        }
+
         if lower.contains(':') {
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
@@ -411,6 +425,18 @@ impl NullBrainProvider {
                 return Some(original.to_string());
             }
         }
+        if let Ok(observation) = serde_json::from_str::<ToolFailureObservation>(request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
+        if let Ok(observation) = serde_json::from_str::<ReviewObservation>(request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
@@ -423,7 +449,10 @@ impl NullBrainProvider {
 #[cfg(test)]
 mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
-    use xagents_core::{AgentProfile, ExternalObservationRequest, PlannedExecutionPath};
+    use xagents_core::{
+        AgentProfile, ExternalObservationRequest, PlannedExecutionPath, ReviewObservation,
+        ToolFailureObservation,
+    };
 
     #[test]
     fn builtin_brain_registry_resolves_bindings() {
@@ -500,6 +529,43 @@ mod tests {
                     originating_request: "summarize workspace".to_string(),
                     tool_name: Some("shell".to_string()),
                     result_summary: "listed files".to_string(),
+                })
+                .expect("serialize observation"),
+                &AgentProfile::coding_default(),
+            ))
+            .expect("decode plan decision");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_understands_structured_tool_failure_observation() {
+        let decision =
+            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
+                "planner router mode: model-backed",
+                &serde_json::to_string(&ToolFailureObservation {
+                    originating_request: "inspect workspace".to_string(),
+                    failure_kind: "tool".to_string(),
+                    error_message: "tool execution failed: denied".to_string(),
+                })
+                .expect("serialize observation"),
+                &AgentProfile::coding_default(),
+            ))
+            .expect("decode plan decision");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_understands_structured_review_observation() {
+        let decision =
+            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
+                "planner router mode: model-backed",
+                &serde_json::to_string(&ReviewObservation {
+                    originating_request: "inspect workspace".to_string(),
+                    review_reason: "review successful worker turn".to_string(),
                 })
                 .expect("serialize observation"),
                 &AgentProfile::coding_default(),
