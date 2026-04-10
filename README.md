@@ -32,6 +32,7 @@
 - natural-language worker path backed by model provider binding
 - explicit knowledge/action worker paths backed by brain bindings
 - heuristic planner routing for knowledge/action natural-language requests
+- async profile-aware/model-backed planner routing
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -180,7 +181,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示
 - 恢复后的自然语言输入现在会先重建一个 planner prompt，并通过 `PlannerPromptPrepared` 事件落盘
 - coordinator 现在会对部分恢复后的自然语言请求做轻量路由，例如转成 `search:`、`fs:*` 或基于上次输出生成 `shell:`
-- resumed routing 现在通过 `PlannerRouter` trait 挂接，默认实现是 heuristic router
+- resumed routing 现在通过异步 `PlannerRouter` trait 挂接，`coding-default` 默认使用 `model-backed` router
 
 当前默认 compaction hook 已经升级成一个轻量 history window 策略：当 turn 数达到阈值时，生成 summary，并只保留最近一段 events 作为 active history。
 
@@ -236,6 +237,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 当前内置 router 选择有：
 
 - `heuristic`
+- `model-backed`
 - `disabled`
 
 当前内置 brain binding 选择有：
@@ -263,6 +265,15 @@ worker 当前对 profile binding 的消费方式是：
 - `look up ...` / `research ...` / `recall ...` -> `knowledge:...`
 - `run action ...` / `invoke action ...` / `trigger action ...` -> `action:...:{}`
 
+当前 `model-backed` planner 会先读取：
+
+- `tool_allowlist`
+- `brain_bindings`
+- `result_schema`
+- resumed planner prompt
+
+然后再通过绑定到 profile 的 `model provider` 决定是否改写为 tool / knowledge / action path，或者保留 model path。
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -277,8 +288,8 @@ worker 当前对 profile binding 的消费方式是：
 
 当前最合理的后续工作是：
 
-1. 在 `planner_router_binding` 之上接入更真实的 profile-aware 或 model-backed router/provider
+1. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
 2. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
-3. 把当前 heuristic planner 升级成更真实的 profile-aware 或 model-backed planner，而不是只靠规则改写
+3. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由
 4. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 5. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

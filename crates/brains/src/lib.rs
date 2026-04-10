@@ -151,6 +151,14 @@ impl ModelProvider for NullBrainProvider {
             .map(|message| message.content.as_str())
             .unwrap_or("none");
 
+        if planner_context.starts_with("planner router mode: model-backed") {
+            return Ok(Self::planner_route(
+                planner_context,
+                last_user_message,
+                profile,
+            ));
+        }
+
         Ok(format!(
             "model provider placeholder for {} | planner: {} | request: {}",
             profile.name, planner_context, last_user_message
@@ -173,6 +181,109 @@ impl ActionProvider for NullBrainProvider {
             "payload": payload,
             "status": "placeholder",
         }))
+    }
+}
+
+impl NullBrainProvider {
+    fn planner_route(planner_context: &str, request: &str, profile: &AgentProfile) -> String {
+        let lower = request.trim().to_ascii_lowercase();
+        let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
+        let has_filesystem = profile
+            .tool_allowlist
+            .iter()
+            .any(|tool| tool == "filesystem");
+        let has_shell = profile.tool_allowlist.iter().any(|tool| tool == "shell");
+        let has_model = profile
+            .brain_bindings
+            .iter()
+            .any(|binding| binding.starts_with("model."));
+        let has_knowledge = profile
+            .brain_bindings
+            .iter()
+            .any(|binding| binding.starts_with("knowledge."));
+        let has_action = profile
+            .brain_bindings
+            .iter()
+            .any(|binding| binding.starts_with("action."));
+
+        if lower.contains(':') {
+            return "route:none".to_string();
+        }
+
+        if let Some(term) = lower
+            .strip_prefix("search for ")
+            .or_else(|| lower.strip_prefix("find "))
+        {
+            let term = term.trim();
+            if has_search && !term.is_empty() {
+                return format!("route:search:{term}:.");
+            }
+        }
+
+        if let Some(path) = lower
+            .strip_prefix("read ")
+            .or_else(|| lower.strip_prefix("open "))
+        {
+            let path = path.trim();
+            if has_filesystem && !path.is_empty() {
+                return format!("route:fs:read:{path}");
+            }
+        }
+
+        if let Some(path) = lower.strip_prefix("list ") {
+            let path = path.trim();
+            if has_filesystem && !path.is_empty() {
+                return format!("route:fs:list:{path}");
+            }
+        }
+
+        if let Some(query) = lower
+            .strip_prefix("look up ")
+            .or_else(|| lower.strip_prefix("research "))
+            .or_else(|| lower.strip_prefix("recall "))
+        {
+            let query = query.trim();
+            if has_knowledge && !query.is_empty() {
+                return format!("route:knowledge:{query}");
+            }
+        }
+
+        if let Some(name) = lower
+            .strip_prefix("run action ")
+            .or_else(|| lower.strip_prefix("invoke action "))
+            .or_else(|| lower.strip_prefix("trigger action "))
+        {
+            let name = name.trim();
+            if has_action && !name.is_empty() {
+                return format!("route:action:{name}:{{}}");
+            }
+        }
+
+        if matches!(
+            lower.as_str(),
+            "repeat last output" | "show last output" | "what was the last output"
+        ) && has_shell
+        {
+            if let Some(last_output) = planner_context
+                .lines()
+                .find_map(|line| line.strip_prefix("last final output:"))
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != "none")
+            {
+                let escaped = last_output.replace('\'', "'\"'\"'");
+                return format!("route:shell:printf '{escaped}\\n'");
+            }
+        }
+
+        if has_model {
+            "route:model".to_string()
+        } else if has_knowledge {
+            format!("route:knowledge:{request}")
+        } else if profile.result_schema == "application/json" && has_action {
+            "route:action:default:{}".to_string()
+        } else {
+            "route:none".to_string()
+        }
     }
 }
 

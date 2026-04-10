@@ -10,7 +10,7 @@
     "critic_review_mode": "OnFailure",
     "max_children_per_task": 2
   },
-  "planner_router_binding": "heuristic",
+  "planner_router_binding": "model-backed",
   "tool_allowlist": [
     "shell",
     "filesystem",

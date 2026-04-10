@@ -107,12 +107,14 @@ pub struct CompactionPlan {
     pub summary: String,
 }
 
+#[async_trait]
 pub trait PlannerRouter: Send + Sync {
-    fn route_resumed_request(
+    async fn route_request(
         &self,
         request: &str,
-        planner_prompt: &str,
+        planner_prompt: Option<&str>,
         profile: &AgentProfile,
+        brains: Option<&BrainProviders>,
     ) -> Option<String>;
 }
 
@@ -127,6 +129,9 @@ pub struct HeuristicPlannerRouter;
 #[derive(Default)]
 pub struct DisabledPlannerRouter;
 
+#[derive(Default)]
+pub struct ModelBackedPlannerRouter;
+
 #[derive(Clone, Default)]
 pub struct PlannerRouterRegistry {
     factories: HashMap<String, PlannerRouterFactory>,
@@ -137,6 +142,7 @@ impl PlannerRouterRegistry {
     pub fn with_builtins() -> Self {
         let mut registry = Self::default();
         registry.register("heuristic", || Arc::new(HeuristicPlannerRouter));
+        registry.register("model-backed", || Arc::new(ModelBackedPlannerRouter));
         registry.register("disabled", || Arc::new(DisabledPlannerRouter));
         registry
     }
@@ -273,12 +279,14 @@ impl PermissionGate for StaticPermissionGate {
     }
 }
 
+#[async_trait]
 impl PlannerRouter for HeuristicPlannerRouter {
-    fn route_resumed_request(
+    async fn route_request(
         &self,
         request: &str,
-        planner_prompt: &str,
+        planner_prompt: Option<&str>,
         _profile: &AgentProfile,
+        _brains: Option<&BrainProviders>,
     ) -> Option<String> {
         if request.contains(':') {
             return None;
@@ -340,8 +348,8 @@ impl PlannerRouter for HeuristicPlannerRouter {
             lower.as_str(),
             "repeat last output" | "show last output" | "what was the last output"
         ) {
-            if let Some(last_output) =
-                AgentRuntime::planner_prompt_line(planner_prompt, "last final output:")
+            if let Some(last_output) = planner_prompt
+                .and_then(|prompt| AgentRuntime::planner_prompt_line(prompt, "last final output:"))
             {
                 let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
                 return Some(format!("shell:printf '{escaped}\\n'"));
@@ -352,12 +360,57 @@ impl PlannerRouter for HeuristicPlannerRouter {
     }
 }
 
+#[async_trait]
+impl PlannerRouter for ModelBackedPlannerRouter {
+    async fn route_request(
+        &self,
+        request: &str,
+        planner_prompt: Option<&str>,
+        profile: &AgentProfile,
+        brains: Option<&BrainProviders>,
+    ) -> Option<String> {
+        if request.contains(':') {
+            return None;
+        }
+
+        let model_provider = brains.and_then(|providers| providers.model.as_ref())?;
+        let mut system_lines = vec![
+            "planner router mode: model-backed".to_string(),
+            format!("profile: {}", profile.name),
+            format!("result schema: {}", profile.result_schema),
+            format!("tool allowlist: {}", profile.tool_allowlist.join(",")),
+            format!("brain bindings: {}", profile.brain_bindings.join(",")),
+        ];
+        if let Some(prompt) = planner_prompt {
+            system_lines.push(prompt.to_string());
+        }
+        let messages = vec![
+            Message {
+                role: MessageRole::System,
+                content: system_lines.join("\n"),
+            },
+            Message {
+                role: MessageRole::User,
+                content: request.to_string(),
+            },
+        ];
+        let completion = model_provider.complete(&messages, profile).await.ok()?;
+        let route = completion.strip_prefix("route:")?;
+        match route {
+            "none" | "model" => None,
+            routed => Some(routed.to_string()),
+        }
+    }
+}
+
+#[async_trait]
 impl PlannerRouter for DisabledPlannerRouter {
-    fn route_resumed_request(
+    async fn route_request(
         &self,
         _request: &str,
-        _planner_prompt: &str,
+        _planner_prompt: Option<&str>,
         _profile: &AgentProfile,
+        _brains: Option<&BrainProviders>,
     ) -> Option<String> {
         None
     }
@@ -450,22 +503,24 @@ impl AgentRuntime {
         Ok(next_state)
     }
 
-    fn plan_next_turn(
+    async fn plan_next_turn(
         &self,
         turn: &CoordinatorTurn,
         profile: &AgentProfile,
         spawned_children: u8,
     ) -> Option<CoordinatorDecision> {
+        let resolved_brains = self.resolve_brains_for_profile(profile).ok();
         match &turn.observation {
             CoordinatorObservation::InitialInput => {
                 let routed_prompt = self
                     .planner_router
-                    .route_resumed_request(&turn.prompt, "", profile)
+                    .route_request(&turn.prompt, None, profile, resolved_brains.as_ref())
+                    .await
                     .unwrap_or_else(|| turn.prompt.clone());
                 let reason = if routed_prompt == turn.prompt {
                     "dispatch initial worker turn".to_string()
                 } else {
-                    "route initial request via planner heuristics".to_string()
+                    "route initial request via planner".to_string()
                 };
                 Some(CoordinatorDecision {
                     next_turn: PlannedTurn::Worker {
@@ -484,7 +539,13 @@ impl AgentRuntime {
             } => {
                 let routed_prompt = self
                     .planner_router
-                    .route_resumed_request(&turn.prompt, planner_prompt, profile)
+                    .route_request(
+                        &turn.prompt,
+                        Some(planner_prompt),
+                        profile,
+                        resolved_brains.as_ref(),
+                    )
+                    .await
                     .unwrap_or_else(|| turn.prompt.clone());
                 let reason = if routed_prompt == turn.prompt {
                     format!(
@@ -1062,7 +1123,9 @@ impl AgentRuntime {
 
             match turn {
                 PlannedTurn::Coordinator(coordinator) => {
-                    let decision = self.plan_next_turn(&coordinator, &profile, spawned_children);
+                    let decision = self
+                        .plan_next_turn(&coordinator, &profile, spawned_children)
+                        .await;
                     let continue_to_next = decision.is_some();
                     if let Some(decision) = decision {
                         let (next_actor, next_prompt) = match &decision.next_turn {
@@ -1290,6 +1353,7 @@ impl AgentRuntime {
                             &profile,
                             spawned_children,
                         )
+                        .await
                         .is_some()
                     {
                         turn_queue.push_back(next_coord_turn);
@@ -1467,6 +1531,7 @@ impl AgentRuntime {
                                 &profile,
                                 spawned_children,
                             )
+                            .await
                             .is_some()
                         {
                             turn_queue.push_back(next_coord_turn);
@@ -1539,6 +1604,7 @@ impl AgentRuntime {
                         &profile,
                         spawned_children,
                     )
+                    .await
                     .is_some()
                 {
                     turn_queue.push_back(next_coord_turn);
@@ -1698,12 +1764,14 @@ mod tests {
         instruction: String,
     }
 
+    #[async_trait]
     impl PlannerRouter for FixedPlannerRouter {
-        fn route_resumed_request(
+        async fn route_request(
             &self,
             _request: &str,
-            _planner_prompt: &str,
+            _planner_prompt: Option<&str>,
             _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
         ) -> Option<String> {
             Some(self.instruction.clone())
         }
@@ -2310,6 +2378,7 @@ mod tests {
     fn planner_router_registry_resolves_builtin_binding() {
         let registry = PlannerRouterRegistry::with_builtins();
         assert!(registry.resolve("heuristic").is_ok());
+        assert!(registry.resolve("model-backed").is_ok());
         assert!(registry.resolve("disabled").is_ok());
         assert!(registry.resolve("missing").is_err());
     }

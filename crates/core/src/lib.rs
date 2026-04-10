@@ -182,7 +182,7 @@ impl AgentProfile {
             name: "coding-default".to_string(),
             role_policy: vec![AgentRole::Coordinator, AgentRole::Worker, AgentRole::Critic],
             sub_agent_policy: SubAgentPolicy::default(),
-            planner_router_binding: "heuristic".to_string(),
+            planner_router_binding: "model-backed".to_string(),
             tool_allowlist: vec![
                 "shell".to_string(),
                 "filesystem".to_string(),
