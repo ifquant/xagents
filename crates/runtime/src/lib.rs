@@ -25,7 +25,11 @@ pub struct SessionHandle {
 #[derive(Clone, Debug)]
 enum PlannedTurn {
     Coordinator(CoordinatorTurn),
-    Worker { prompt: String },
+    Worker {
+        prompt: String,
+        resumed_summary: Option<String>,
+        resumed_active_event_count: Option<usize>,
+    },
     Critic { prompt: String },
 }
 
@@ -237,6 +241,8 @@ impl AgentRuntime {
             CoordinatorObservation::InitialInput => Some(CoordinatorDecision {
                 next_turn: PlannedTurn::Worker {
                     prompt: turn.prompt.clone(),
+                    resumed_summary: None,
+                    resumed_active_event_count: None,
                 },
                 reason: "dispatch initial worker turn".to_string(),
             }),
@@ -247,6 +253,14 @@ impl AgentRuntime {
             } => Some(CoordinatorDecision {
                 next_turn: PlannedTurn::Worker {
                     prompt: turn.prompt.clone(),
+                    resumed_summary: if *summary_present {
+                        Some(format!(
+                            "restored summary available with {active_event_count} active events after {prior_turns_completed} turns"
+                        ))
+                    } else {
+                        None
+                    },
+                    resumed_active_event_count: Some(*active_event_count),
                 },
                 reason: format!(
                     "dispatch resumed worker turn with summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
@@ -265,6 +279,8 @@ impl AgentRuntime {
                         return Some(CoordinatorDecision {
                             next_turn: PlannedTurn::Worker {
                                 prompt: format!("fs:read:{path}"),
+                                resumed_summary: None,
+                                resumed_active_event_count: None,
                             },
                             reason: format!(
                                 "inspect first search hit produced by `{originating_prompt}`"
@@ -327,7 +343,17 @@ impl AgentRuntime {
         }
     }
 
-    fn build_tool_call(&self, input: &str, worker_id: AgentId) -> ToolCall {
+    fn shell_escape_single_quoted(input: &str) -> String {
+        input.replace('\'', "'\"'\"'")
+    }
+
+    fn build_tool_call(
+        &self,
+        input: &str,
+        worker_id: AgentId,
+        resumed_summary: Option<&str>,
+        resumed_active_event_count: Option<usize>,
+    ) -> ToolCall {
         if let Some(rest) = input.strip_prefix("search:") {
             let mut parts = rest.splitn(2, ':');
             let pattern = parts.next().unwrap_or_default();
@@ -360,10 +386,21 @@ impl AgentRuntime {
                 requested_by: worker_id,
             }
         } else {
+            let command = if let Some(summary) = resumed_summary {
+                let escaped_summary = Self::shell_escape_single_quoted(summary);
+                let escaped_input = Self::shell_escape_single_quoted(input);
+                let active_events = resumed_active_event_count.unwrap_or(0);
+                format!(
+                    "printf 'resumed context summary: {}\\nactive events: {}\\nrequest: {}\\n'",
+                    escaped_summary, active_events, escaped_input
+                )
+            } else {
+                "printf 'runtime placeholder task executed\\n'".to_string()
+            };
             ToolCall {
                 id: ToolCallId::new(),
                 tool_name: "shell".to_string(),
-                arguments: json!({ "command": "printf 'runtime placeholder task executed\\n'" }),
+                arguments: json!({ "command": command }),
                 requested_by: worker_id,
             }
         }
@@ -615,7 +652,7 @@ impl AgentRuntime {
                 PlannedTurn::Coordinator(coordinator) => {
                     (AgentRole::Coordinator, coordinator.prompt.clone())
                 }
-                PlannedTurn::Worker { prompt } => (AgentRole::Worker, prompt.clone()),
+                PlannedTurn::Worker { prompt, .. } => (AgentRole::Worker, prompt.clone()),
                 PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
             };
             self
@@ -639,7 +676,7 @@ impl AgentRuntime {
                             PlannedTurn::Coordinator(next) => {
                                 (AgentRole::Coordinator, next.prompt.clone())
                             }
-                            PlannedTurn::Worker { prompt } => {
+                            PlannedTurn::Worker { prompt, .. } => {
                                 (AgentRole::Worker, prompt.clone())
                             }
                             PlannedTurn::Critic { prompt } => {
@@ -739,10 +776,26 @@ impl AgentRuntime {
             }
 
             let worker_prompt = match &turn {
-                PlannedTurn::Worker { prompt } => prompt.clone(),
+                PlannedTurn::Worker { prompt, .. } => prompt.clone(),
                 PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
             };
-            let tool_call = self.build_tool_call(&worker_prompt, worker_id.clone());
+            let (resumed_summary, resumed_active_event_count) = match &turn {
+                PlannedTurn::Worker {
+                    resumed_summary,
+                    resumed_active_event_count,
+                    ..
+                } => (
+                    resumed_summary.as_deref(),
+                    *resumed_active_event_count,
+                ),
+                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+            };
+            let tool_call = self.build_tool_call(
+                &worker_prompt,
+                worker_id.clone(),
+                resumed_summary,
+                resumed_active_event_count,
+            );
             self
                 .persist_event(
                     &session_id,
@@ -1321,5 +1374,39 @@ mod tests {
         )));
         let snapshot = resumed.latest_snapshot.expect("snapshot");
         assert!(snapshot.turns_completed >= 4);
+    }
+
+    #[tokio::test]
+    async fn resumed_natural_language_turn_consumes_context_summary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let content_dir = dir.path().join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("create content dir");
+        tokio::fs::write(content_dir.join("sample.txt"), "needle value")
+            .await
+            .expect("write");
+
+        let initial = runtime
+            .start_task(
+                "search:needle:content".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        let continued = runtime
+            .continue_session(
+                initial.session_id.clone(),
+                "what should we do next".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert!(continued.final_output.contains("resumed context summary:"));
+        assert!(continued.final_output.contains("active events:"));
+        assert!(continued.final_output.contains("request: what should we do next"));
     }
 }
