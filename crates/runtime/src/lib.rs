@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
     ExecutionState, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, WorkerSpawnStrategy,
+    ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -23,9 +23,40 @@ pub struct SessionHandle {
 }
 
 #[derive(Clone, Debug)]
-struct PlannedTurn {
-    actor: AgentRole,
+enum PlannedTurn {
+    Coordinator(CoordinatorTurn),
+    Worker { prompt: String },
+    Critic { prompt: String },
+}
+
+#[derive(Clone, Debug)]
+struct CoordinatorTurn {
     prompt: String,
+    observation: CoordinatorObservation,
+}
+
+#[derive(Clone, Debug)]
+enum CoordinatorObservation {
+    InitialInput,
+    ToolSuccess {
+        originating_prompt: String,
+        tool_name: String,
+        result: ToolResult,
+    },
+    ReviewRequest {
+        originating_prompt: String,
+        reason: String,
+    },
+    ToolFailure {
+        originating_prompt: String,
+        error_message: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct CoordinatorDecision {
+    next_turn: PlannedTurn,
+    reason: String,
 }
 
 #[async_trait]
@@ -94,20 +125,83 @@ impl AgentRuntime {
         Ok(next_state)
     }
 
-    fn maybe_plan_follow_up_turn(&self, prompt: &str, tool_result: &xagents_core::ToolResult) -> Option<PlannedTurn> {
-        if !prompt.starts_with("search:") {
-            return None;
+    fn plan_next_turn(
+        &self,
+        turn: &CoordinatorTurn,
+        profile: &AgentProfile,
+        spawned_children: u8,
+    ) -> Option<CoordinatorDecision> {
+        match &turn.observation {
+            CoordinatorObservation::InitialInput => Some(CoordinatorDecision {
+                next_turn: PlannedTurn::Worker {
+                    prompt: turn.prompt.clone(),
+                },
+                reason: "dispatch initial worker turn".to_string(),
+            }),
+            CoordinatorObservation::ToolSuccess {
+                originating_prompt,
+                tool_name,
+                result,
+            } => {
+                if tool_name == "search" {
+                    let stdout = result.output.get("stdout")?.as_str()?;
+                    let first_line = stdout.lines().find(|line| !line.trim().is_empty())?;
+                    let path = first_line.split(':').next()?.trim();
+                    if !path.is_empty() {
+                        return Some(CoordinatorDecision {
+                            next_turn: PlannedTurn::Worker {
+                                prompt: format!("fs:read:{path}"),
+                            },
+                            reason: format!(
+                                "inspect first search hit produced by `{originating_prompt}`"
+                            ),
+                        });
+                    }
+                }
+                None
+            }
+            CoordinatorObservation::ReviewRequest {
+                originating_prompt,
+                reason,
+            } => {
+                if Self::can_spawn_child(profile, 0)
+                    && Self::can_spawn_more_children(profile, spawned_children)
+                {
+                    return Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Critic {
+                            prompt: originating_prompt.clone(),
+                        },
+                        reason: reason.clone(),
+                    });
+                }
+
+                None
+            }
+            CoordinatorObservation::ToolFailure {
+                originating_prompt,
+                error_message,
+            } => {
+                let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
+                    CriticReviewMode::Never => false,
+                    CriticReviewMode::OnFailure => true,
+                    CriticReviewMode::Always => true,
+                };
+
+                if should_spawn_critic
+                    && Self::can_spawn_child(profile, 0)
+                    && Self::can_spawn_more_children(profile, spawned_children)
+                {
+                    return Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Critic {
+                            prompt: originating_prompt.clone(),
+                        },
+                        reason: format!("review failure `{error_message}`"),
+                    });
+                }
+
+                None
+            }
         }
-        let stdout = tool_result.output.get("stdout")?.as_str()?;
-        let first_line = stdout.lines().find(|line| !line.trim().is_empty())?;
-        let path = first_line.split(':').next()?.trim();
-        if path.is_empty() {
-            return None;
-        }
-        Some(PlannedTurn {
-            actor: AgentRole::Worker,
-            prompt: format!("fs:read:{path}"),
-        })
     }
 
     fn terminal_state(state: ExecutionState) -> ExecutionState {
@@ -171,10 +265,10 @@ impl AgentRuntime {
         let mut spawned_children = 0_u8;
         let mut tool_calls_used = 0_u32;
         let mut turns_completed = 0_u32;
-        let mut turn_queue = VecDeque::from([PlannedTurn {
-            actor: AgentRole::Worker,
+        let mut turn_queue = VecDeque::from([PlannedTurn::Coordinator(CoordinatorTurn {
             prompt: input.clone(),
-        }]);
+            observation: CoordinatorObservation::InitialInput,
+        })]);
 
         self
             .persist_event(
@@ -326,22 +420,89 @@ impl AgentRuntime {
             }
 
             let turn_index = turns_completed + 1;
+            let (actor, prompt) = match &turn {
+                PlannedTurn::Coordinator(coordinator) => {
+                    (AgentRole::Coordinator, coordinator.prompt.clone())
+                }
+                PlannedTurn::Worker { prompt } => (AgentRole::Worker, prompt.clone()),
+                PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
+            };
             self
                 .persist_event(
                     &session_id,
                     &mut events,
                     ExecutionEvent::TurnStarted {
                         turn_index,
-                        actor: turn.actor.clone(),
-                        prompt: turn.prompt.clone(),
+                        actor: actor.clone(),
+                        prompt: prompt.clone(),
                     },
                 )
                 .await?;
 
-            match turn.actor {
-                AgentRole::Critic => {
+            match turn {
+                PlannedTurn::Coordinator(coordinator) => {
+                    let decision = self.plan_next_turn(&coordinator, &profile, spawned_children);
+                    let continue_to_next = decision.is_some();
+                    if let Some(decision) = decision {
+                        let (next_actor, next_prompt) = match &decision.next_turn {
+                            PlannedTurn::Coordinator(next) => {
+                                (AgentRole::Coordinator, next.prompt.clone())
+                            }
+                            PlannedTurn::Worker { prompt } => {
+                                (AgentRole::Worker, prompt.clone())
+                            }
+                            PlannedTurn::Critic { prompt } => {
+                                (AgentRole::Critic, prompt.clone())
+                            }
+                        };
+                        if matches!(decision.next_turn, PlannedTurn::Critic { .. }) {
+                            let critic_id = AgentId::new();
+                            self
+                                .persist_event(
+                                    &session_id,
+                                    &mut events,
+                                    ExecutionEvent::AgentSpawned {
+                                        agent_id: critic_id,
+                                        role: AgentRole::Critic,
+                                        depth: 1,
+                                        spawned_by: Some(coordinator_id.clone()),
+                                    },
+                                )
+                                .await?;
+                            spawned_children += 1;
+                        }
+                        self
+                            .persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::CoordinatorPlanned {
+                                    turn_index,
+                                    next_actor,
+                                    instruction: next_prompt,
+                                    reason: decision.reason,
+                                },
+                            )
+                            .await?;
+                        turn_queue.push_back(decision.next_turn);
+                    }
+                    self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TurnCompleted {
+                                turn_index,
+                                actor: AgentRole::Coordinator,
+                                outcome: "planned".to_string(),
+                                continue_to_next,
+                            },
+                        )
+                        .await?;
+                    turns_completed += 1;
+                    continue;
+                }
+                PlannedTurn::Critic { prompt } => {
                     let critique =
-                        format!("critic review: investigate failure path for input `{}`", turn.prompt);
+                        format!("critic review: investigate failure path for input `{prompt}`");
                     self
                         .persist_event(
                             &session_id,
@@ -371,8 +532,7 @@ impl AgentRuntime {
                     turns_completed += 1;
                     continue;
                 }
-                AgentRole::Coordinator => continue,
-                AgentRole::Worker => {}
+                PlannedTurn::Worker { .. } => {}
             }
 
             if tool_calls_used >= profile.budget.max_tool_calls {
@@ -387,7 +547,11 @@ impl AgentRuntime {
                 break;
             }
 
-            let tool_call = self.build_tool_call(&turn.prompt, worker_id.clone());
+            let worker_prompt = match &turn {
+                PlannedTurn::Worker { prompt } => prompt.clone(),
+                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+            };
+            let tool_call = self.build_tool_call(&worker_prompt, worker_id.clone());
             self
                 .persist_event(
                     &session_id,
@@ -485,7 +649,7 @@ impl AgentRuntime {
                             },
                         )
                         .await?;
-                    let merged = merge_result(&turn.prompt, &tool_result);
+                    let merged = merge_result(&worker_prompt, &tool_result);
                     last_state = self
                         .persist_event(
                             &session_id,
@@ -496,9 +660,40 @@ impl AgentRuntime {
                         )
                         .await?;
                     final_output = merged;
-                    if let Some(next_turn) = self.maybe_plan_follow_up_turn(&turn.prompt, &tool_result) {
-                        turn_queue.push_back(next_turn);
+                    if matches!(profile.sub_agent_policy.critic_review_mode, CriticReviewMode::Always)
+                        && Self::can_spawn_child(&profile, 0)
+                        && Self::can_spawn_more_children(&profile, spawned_children)
+                    {
+                        turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
+                            prompt: worker_prompt.clone(),
+                            observation: CoordinatorObservation::ReviewRequest {
+                                originating_prompt: worker_prompt.clone(),
+                                reason: "review successful worker turn".to_string(),
+                            },
+                        }));
                         should_continue = true;
+                    } else if tool_result.success {
+                        let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                            prompt: worker_prompt.clone(),
+                            observation: CoordinatorObservation::ToolSuccess {
+                                originating_prompt: worker_prompt.clone(),
+                                tool_name: tool_call.tool_name.clone(),
+                                result: tool_result.clone(),
+                            },
+                        });
+                        if self.plan_next_turn(
+                            match &next_coord_turn {
+                                PlannedTurn::Coordinator(coordinator) => coordinator,
+                                PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => unreachable!(),
+                            },
+                            &profile,
+                            spawned_children,
+                        )
+                        .is_some()
+                        {
+                            turn_queue.push_back(next_coord_turn);
+                            should_continue = true;
+                        }
                     }
                     false
                 }
@@ -547,35 +742,27 @@ impl AgentRuntime {
                 }
             };
 
-            let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
-                CriticReviewMode::Never => false,
-                CriticReviewMode::OnFailure => failed,
-                CriticReviewMode::Always => true,
-            };
-
-            if should_spawn_critic
-                && Self::can_spawn_child(&profile, 0)
-                && Self::can_spawn_more_children(&profile, spawned_children)
-            {
-                let critic_id = AgentId::new();
-                self
-                    .persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::AgentSpawned {
-                            agent_id: critic_id,
-                            role: AgentRole::Critic,
-                            depth: 1,
-                            spawned_by: Some(coordinator_id.clone()),
-                        },
-                    )
-                    .await?;
-                spawned_children += 1;
-                turn_queue.push_back(PlannedTurn {
-                    actor: AgentRole::Critic,
-                    prompt: turn.prompt.clone(),
+            if failed {
+                let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                    prompt: worker_prompt.clone(),
+                    observation: CoordinatorObservation::ToolFailure {
+                        originating_prompt: worker_prompt.clone(),
+                        error_message: final_output.clone(),
+                    },
                 });
-                should_continue = true;
+                if self.plan_next_turn(
+                    match &next_coord_turn {
+                        PlannedTurn::Coordinator(coordinator) => coordinator,
+                        PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => unreachable!(),
+                    },
+                    &profile,
+                    spawned_children,
+                )
+                .is_some()
+                {
+                    turn_queue.push_back(next_coord_turn);
+                    should_continue = true;
+                }
             }
 
             self
@@ -711,7 +898,7 @@ mod tests {
         let resumed = runtime.resume_session(&handle.session_id).await.expect("resume");
         assert!(resumed.events.len() >= 4);
         assert!(resumed.latest_snapshot.is_some());
-        assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 1);
+        assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 2);
     }
 
     #[tokio::test]
@@ -824,7 +1011,11 @@ mod tests {
         assert_eq!(handle.final_output.trim(), "needle value");
 
         let resumed = runtime.resume_session(&handle.session_id).await.expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { next_actor, .. } if *next_actor == AgentRole::Worker
+        )));
         let snapshot = resumed.latest_snapshot.expect("snapshot");
-        assert!(snapshot.turns_completed >= 2);
+        assert!(snapshot.turns_completed >= 4);
     }
 }

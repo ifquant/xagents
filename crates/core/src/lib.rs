@@ -288,6 +288,12 @@ pub enum ExecutionEvent {
         outcome: String,
         continue_to_next: bool,
     },
+    CoordinatorPlanned {
+        turn_index: u32,
+        next_actor: AgentRole,
+        instruction: String,
+        reason: String,
+    },
     StateChanged {
         from: ExecutionState,
         to: ExecutionState,
@@ -340,6 +346,7 @@ impl ExecutionState {
             ExecutionEvent::SessionStarted { .. }
             | ExecutionEvent::AgentSpawned { .. }
             | ExecutionEvent::TurnStarted { .. }
+            | ExecutionEvent::CoordinatorPlanned { .. }
             | ExecutionEvent::ToolCallRequested { .. }
             | ExecutionEvent::ToolCallApproved { .. }
             | ExecutionEvent::ToolCallStarted { .. }

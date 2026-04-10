@@ -17,6 +17,7 @@
 - `profiles/` 中的可加载 agent profiles
 - `Coordinator -> Worker -> Tool -> Merge -> Session Persist` 最小闭环
 - turn 级事件和多轮 turn loop 边界
+- coordinator-driven turn planning
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -125,11 +126,13 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 - 一个顶层任务对应一个 `Coordinator`
 - `Coordinator` 最多派生有限 `Worker`
+- `Coordinator` 显式规划下一轮，并通过事件记录 planning 决策
 - `Worker` 以 turn loop 形式发起工具调用
 - 所有工具执行必须经过 `PermissionGate`
 - 所有关键状态变化都落为 `ExecutionEvent`
 - turn 级边界通过 `TurnStarted` / `TurnCompleted` 明确落盘
-- 当前已经有一个最小 follow-up hook：`search` 成功后自动读取第一个命中的文件
+- planning 边界通过 `CoordinatorPlanned` 明确落盘
+- 当前已经有一个最小 planning 规则：`search` 成功后，由 coordinator 决定读取第一个命中的文件
 
 ### `tools`
 
