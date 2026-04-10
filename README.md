@@ -497,6 +497,7 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 对于 `model` 成功回合，runtime 现在采用显式 directive 策略：
 
 - 普通自然语言 model 回合默认收束
-- 只有当这个 model 回合是在处理 `continue after ... result` 这类外部结果 follow-up，并且输出里明确给出 `next: ...` 或 `continue with: ...` 时，coordinator 才会继续派发下一次 worker turn
+- 只有当这个 model 回合是在处理 `continue after ... result` 这类外部结果 follow-up，并且输出能解析成 `ModelFollowUpDirective` 时，coordinator 才会继续派发下一次 worker turn
+- 当前 directive 采用 JSON-first 约定：`{"next_instruction":"...", "summary":"..."}`；旧的 `next: ...` / `continue with: ...` 文本行仍作为兼容回退
 
 这让当前 placeholder 阶段的多步闭环保持可控，也为后面接真实模型时的结构化 observation contract 预留了稳定边界。

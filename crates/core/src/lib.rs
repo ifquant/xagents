@@ -179,6 +179,12 @@ pub struct PlanDecision {
     pub payload: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelFollowUpDirective {
+    pub next_instruction: String,
+    pub summary: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfile {
     pub name: String,
@@ -510,5 +516,17 @@ mod tests {
 
         let loaded = AgentProfile::load_from_path(&path).expect("load profile");
         assert_eq!(loaded, original);
+    }
+
+    #[test]
+    fn model_follow_up_directive_round_trips() {
+        let directive = ModelFollowUpDirective {
+            next_instruction: "shell:printf 'next\\n'".to_string(),
+            summary: Some("observed shell result".to_string()),
+        };
+
+        let json = serde_json::to_string(&directive).expect("serialize");
+        let decoded: ModelFollowUpDirective = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, directive);
     }
 }

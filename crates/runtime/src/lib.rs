@@ -10,9 +10,9 @@ use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, Message, MessageRole, PlanDecision, PlannedExecutionPath, PlanningTraceId,
-    SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolResult, WorkerSpawnStrategy,
+    ExecutionState, Message, MessageRole, ModelFollowUpDirective, PlanDecision,
+    PlannedExecutionPath, PlanningTraceId, SessionCompaction, SessionId, SessionSnapshot, TaskId,
+    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -923,17 +923,32 @@ impl AgentRuntime {
         request.trim().starts_with("continue after ")
     }
 
-    fn model_follow_up_instruction(content: &str) -> Option<String> {
-        content
-            .lines()
-            .find_map(|line| {
-                line.trim()
-                    .strip_prefix("next:")
-                    .or_else(|| line.trim().strip_prefix("continue with:"))
-                    .map(str::trim)
+    fn parse_model_follow_up_directive(content: &str) -> Option<ModelFollowUpDirective> {
+        serde_json::from_str::<ModelFollowUpDirective>(content)
+            .ok()
+            .or_else(|| {
+                content
+                    .lines()
+                    .find_map(|line| {
+                        line.trim()
+                            .strip_prefix("next:")
+                            .or_else(|| line.trim().strip_prefix("continue with:"))
+                            .map(str::trim)
+                    })
+                    .filter(|value| !value.is_empty())
+                    .map(|next_instruction| ModelFollowUpDirective {
+                        next_instruction: next_instruction.to_string(),
+                        summary: content
+                            .lines()
+                            .find(|line| {
+                                let trimmed = line.trim();
+                                !trimmed.is_empty()
+                                    && !trimmed.starts_with("next:")
+                                    && !trimmed.starts_with("continue with:")
+                            })
+                            .map(|line| line.trim().to_string()),
+                    })
             })
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
     }
 
     fn planned_path_for_prompt(prompt: &str) -> PlannedExecutionPath {
@@ -1636,14 +1651,14 @@ impl AgentRuntime {
                         if matches!(worker_execution, WorkerExecution::Model)
                             && Self::is_external_result_follow_up(&worker_prompt)
                         {
-                            if let Some(next_prompt) =
-                                Self::model_follow_up_instruction(&final_output)
+                            if let Some(directive) =
+                                Self::parse_model_follow_up_directive(&final_output)
                             {
                                 turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
                                     prompt: worker_prompt.clone(),
                                     observation: CoordinatorObservation::ModelFollowUp {
                                         originating_prompt: worker_source_request.clone(),
-                                        next_prompt,
+                                        next_prompt: directive.next_instruction,
                                         content: final_output.clone(),
                                     },
                                 }));
@@ -2171,7 +2186,11 @@ mod tests {
                 .map(|message| message.content.as_str())
                 .unwrap_or_default();
             if request.starts_with("continue after ") {
-                Ok("observed tool output\nnext: shell:printf 'model follow-up\\n'".to_string())
+                Ok(serde_json::to_string(&ModelFollowUpDirective {
+                    next_instruction: "shell:printf 'model follow-up\\n'".to_string(),
+                    summary: Some("observed tool output".to_string()),
+                })
+                .expect("serialize model follow-up directive"))
             } else {
                 Ok("plain model answer".to_string())
             }
@@ -3080,6 +3099,17 @@ mod tests {
                 if instruction == "shell:printf 'model follow-up\\n'"
                     && reason.contains("model requested explicit follow-up after observation")
         )));
+    }
+
+    #[test]
+    fn model_follow_up_directive_parser_accepts_structured_json() {
+        let directive = AgentRuntime::parse_model_follow_up_directive(
+            "{\"next_instruction\":\"knowledge:workspace layout\",\"summary\":\"tool observed\"}",
+        )
+        .expect("parse directive");
+
+        assert_eq!(directive.next_instruction, "knowledge:workspace layout");
+        assert_eq!(directive.summary.as_deref(), Some("tool observed"));
     }
 
     #[tokio::test]
