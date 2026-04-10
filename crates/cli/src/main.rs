@@ -265,6 +265,7 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
         println!("trace_outcome={outcome}");
     }
     println!("trace_events={}", trace.event_count);
+    println!("trace_last_updated_at_ns={}", trace.last_updated_at_ns);
 }
 
 fn print_trace_query_result(result: &PlanningTraceQueryResult) {
@@ -275,9 +276,16 @@ fn print_trace_query_result(result: &PlanningTraceQueryResult) {
 
 fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     println!("sessions={}", result.total_sessions);
+    println!("matched_sessions={}", result.matched_sessions);
     println!("total={}", result.total);
     println!("offset={}", result.offset);
     println!("returned={}", result.returned);
+    for (path, count) in &result.stats.path_counts {
+        println!("stats_path_{path}={count}");
+    }
+    for (outcome, count) in &result.stats.outcome_counts {
+        println!("stats_outcome_{outcome}={count}");
+    }
 }
 
 fn print_session_trace_summary(trace: &SessionTraceSummary) {

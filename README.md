@@ -360,6 +360,16 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 
 其中 `trace-search` 会遍历 state 目录下所有已知 session，汇总匹配到的 trace summary，再按 query sort 返回分页结果。
 
+为了让 `recent` 在跨 session 查询里更稳定，`PlanningTraceSummary` 现在还会持久化一个 `last_updated_at_ns` 字段。新写入的 summary 会在事件追加时更新时间戳；旧 session 如果只有 event log 或旧版 summary 文件，`session` crate 会在恢复时基于文件修改时间和事件顺序补出一个回退时间轴。
+
+`trace-search` 结果现在还会直接附带最小聚合统计：
+
+- `matched_sessions`
+- `stats.path_counts`
+- `stats.outcome_counts`
+
+CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定是否展开具体 trace。
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -374,7 +384,7 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 
 当前最合理的后续工作是：
 
-1. 把跨 session trace 查询继续推进成更完整的索引面，例如组合过滤、统计聚合和更稳的全局 recent 语义
+1. 把跨 session trace 查询继续推进成更完整的审计面，例如组合过滤、统计分组和时间窗口查询
 2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
 3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
 4. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由
