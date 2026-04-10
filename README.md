@@ -363,6 +363,11 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `--bucket-size-ns`
 - `--top-groups-limit`
 
+其中 `trace-search` 额外支持一组 baseline 时间窗口参数，用于趋势比较：
+
+- `--compare-updated-after-ns`
+- `--compare-updated-before-ns`
+
 其中 `trace-search` 会遍历 state 目录下所有已知 session，汇总匹配到的 trace summary，再按 query sort 返回分页结果。
 
 为了让 `recent` 在跨 session 查询里更稳定，`PlanningTraceSummary` 现在还会持久化一个 `last_updated_at_ns` 字段。新写入的 summary 会在事件追加时更新时间戳；旧 session 如果只有 event log 或旧版 summary 文件，`session` crate 会在恢复时基于文件修改时间和事件顺序补出一个回退时间轴。
@@ -406,6 +411,29 @@ xagents trace-search --group-by outcome --top-groups-limit 5
 - `--bucket-size-ns` 会把 `last_updated_at_ns` 按固定窗口切桶，并在 `stats.time_buckets` 中返回 `start-end` 形式的 bucket key
 - `--top-groups-limit` 会把 `path_counts`、`outcome_counts`、`grouped_counts`、`time_buckets` 都裁成按频次排序后的 top N
 
+如果你要比较两个时间窗口，可以直接把当前窗口和 baseline 窗口一起传给 `trace-search`：
+
+```bash
+xagents trace-search \
+  --updated-after-ns 1712890000000000000 \
+  --updated-before-ns 1712976400000000000 \
+  --compare-updated-after-ns 1712803600000000000 \
+  --compare-updated-before-ns 1712890000000000000 \
+  --group-by path
+```
+
+当前返回里会额外带：
+
+- `baseline_stats.*`
+- `delta_path_*`
+- `delta_outcome_*`
+- `delta_group_*`
+- `delta_bucket_*`
+
+这些 delta 的含义是：
+
+- `current_window_count - baseline_window_count`
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -420,7 +448,7 @@ xagents trace-search --group-by outcome --top-groups-limit 5
 
 当前最合理的后续工作是：
 
-1. 把跨 session trace 查询继续推进成更完整的审计面，例如多维时间分桶、趋势比较和更强的 query DSL
+1. 把跨 session trace 查询继续推进成更完整的审计面，例如自动窗口对齐、趋势比率和更强的 query DSL
 2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
 3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
 4. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由

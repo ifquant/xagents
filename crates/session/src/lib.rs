@@ -61,6 +61,8 @@ pub struct PlanningTraceQuery {
     pub outcome: Option<String>,
     pub updated_after_ns: Option<u128>,
     pub updated_before_ns: Option<u128>,
+    pub compare_updated_after_ns: Option<u128>,
+    pub compare_updated_before_ns: Option<u128>,
     pub group_by: Vec<PlanningTraceGroupBy>,
     pub bucket_size_ns: Option<u128>,
     pub top_groups_limit: Option<usize>,
@@ -91,6 +93,7 @@ pub struct GlobalPlanningTraceQueryResult {
     pub offset: usize,
     pub returned: usize,
     pub stats: PlanningTraceAggregateStats,
+    pub comparison: Option<PlanningTraceAggregateComparison>,
     pub traces: Vec<SessionTraceSummary>,
 }
 
@@ -103,6 +106,15 @@ pub struct PlanningTraceAggregateStats {
     pub outcome_counts: BTreeMap<String, usize>,
     pub grouped_counts: BTreeMap<String, usize>,
     pub time_buckets: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanningTraceAggregateComparison {
+    pub baseline_stats: PlanningTraceAggregateStats,
+    pub path_deltas: BTreeMap<String, isize>,
+    pub outcome_deltas: BTreeMap<String, isize>,
+    pub grouped_deltas: BTreeMap<String, isize>,
+    pub time_bucket_deltas: BTreeMap<String, isize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,6 +444,7 @@ impl FileSessionStore {
         let total_sessions = session_ids.len();
         let mut traces = Vec::new();
         let mut matched_sessions = 0;
+        let mut baseline_traces = Vec::new();
 
         for session_id in &session_ids {
             let record = self.resume(session_id).await?;
@@ -443,12 +456,59 @@ impl FileSessionStore {
                 session_id: session_id.clone(),
                 trace,
             }));
+
+            if query.compare_updated_after_ns.is_some() || query.compare_updated_before_ns.is_some()
+            {
+                baseline_traces.extend(
+                    record
+                        .planning_trace_summaries()
+                        .into_iter()
+                        .filter(|trace| {
+                            trace_matches_query(
+                                trace,
+                                query.compare_updated_after_ns,
+                                query.compare_updated_before_ns,
+                                query,
+                            )
+                        })
+                        .map(|trace| SessionTraceSummary {
+                            session_id: session_id.clone(),
+                            trace,
+                        }),
+                );
+            }
         }
 
         sort_global_trace_summaries(&mut traces, &query.sort);
+        if !baseline_traces.is_empty() {
+            sort_global_trace_summaries(&mut baseline_traces, &query.sort);
+        }
 
         let total = traces.len();
         let stats = aggregate_trace_stats(&traces, query);
+        let comparison = if query.compare_updated_after_ns.is_some()
+            || query.compare_updated_before_ns.is_some()
+        {
+            let baseline_stats = aggregate_trace_stats(&baseline_traces, query);
+            Some(PlanningTraceAggregateComparison {
+                path_deltas: diff_count_maps(&stats.path_counts, &baseline_stats.path_counts),
+                outcome_deltas: diff_count_maps(
+                    &stats.outcome_counts,
+                    &baseline_stats.outcome_counts,
+                ),
+                grouped_deltas: diff_count_maps(
+                    &stats.grouped_counts,
+                    &baseline_stats.grouped_counts,
+                ),
+                time_bucket_deltas: diff_count_maps(
+                    &stats.time_buckets,
+                    &baseline_stats.time_buckets,
+                ),
+                baseline_stats,
+            })
+        } else {
+            None
+        };
         let traces = paginate(traces, query.offset, query.limit);
         let returned = traces.len();
 
@@ -459,6 +519,7 @@ impl FileSessionStore {
             offset: query.offset,
             returned,
             stats,
+            comparison,
             traces,
         })
     }
@@ -637,21 +698,12 @@ fn query_trace_summaries(
     query: &PlanningTraceQuery,
 ) -> PlanningTraceQueryResult {
     traces.retain(|trace| {
-        let path_matches = query
-            .path
-            .as_ref()
-            .is_none_or(|expected| trace.path.as_ref() == Some(expected));
-        let outcome_matches = query
-            .outcome
-            .as_deref()
-            .is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
-        let updated_after_matches = query
-            .updated_after_ns
-            .is_none_or(|expected| trace.last_updated_at_ns >= expected);
-        let updated_before_matches = query
-            .updated_before_ns
-            .is_none_or(|expected| trace.last_updated_at_ns <= expected);
-        path_matches && outcome_matches && updated_after_matches && updated_before_matches
+        trace_matches_query(
+            trace,
+            query.updated_after_ns,
+            query.updated_before_ns,
+            query,
+        )
     });
 
     sort_trace_summaries(&mut traces, &query.sort);
@@ -666,6 +718,27 @@ fn query_trace_summaries(
         returned,
         traces,
     }
+}
+
+fn trace_matches_query(
+    trace: &PlanningTraceSummary,
+    updated_after_ns: Option<u128>,
+    updated_before_ns: Option<u128>,
+    query: &PlanningTraceQuery,
+) -> bool {
+    let path_matches = query
+        .path
+        .as_ref()
+        .is_none_or(|expected| trace.path.as_ref() == Some(expected));
+    let outcome_matches = query
+        .outcome
+        .as_deref()
+        .is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
+    let updated_after_matches =
+        updated_after_ns.is_none_or(|expected| trace.last_updated_at_ns >= expected);
+    let updated_before_matches =
+        updated_before_ns.is_none_or(|expected| trace.last_updated_at_ns <= expected);
+    path_matches && outcome_matches && updated_after_matches && updated_before_matches
 }
 
 fn sort_trace_summaries(traces: &mut [PlanningTraceSummary], sort: &PlanningTraceSort) {
@@ -794,6 +867,29 @@ fn maybe_limit_count_map(
     entries.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     entries.truncate(limit);
     entries.into_iter().collect()
+}
+
+fn diff_count_maps(
+    current: &BTreeMap<String, usize>,
+    baseline: &BTreeMap<String, usize>,
+) -> BTreeMap<String, isize> {
+    let mut deltas = BTreeMap::new();
+    let mut keys = BTreeMap::<String, ()>::new();
+
+    for key in current.keys() {
+        keys.insert(key.clone(), ());
+    }
+    for key in baseline.keys() {
+        keys.insert(key.clone(), ());
+    }
+
+    for key in keys.into_keys() {
+        let current_value = current.get(&key).copied().unwrap_or(0) as isize;
+        let baseline_value = baseline.get(&key).copied().unwrap_or(0) as isize;
+        deltas.insert(key, current_value - baseline_value);
+    }
+
+    deltas
 }
 
 fn current_timestamp_ns() -> Result<u128> {
@@ -1132,6 +1228,8 @@ mod tests {
             outcome: Some("message_merged".to_string()),
             updated_after_ns: None,
             updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
             group_by: Vec::new(),
             bucket_size_ns: None,
             top_groups_limit: None,
@@ -1202,6 +1300,8 @@ mod tests {
                 outcome: Some("message_merged".to_string()),
                 updated_after_ns: None,
                 updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
                 group_by: vec![PlanningTraceGroupBy::Path, PlanningTraceGroupBy::Outcome],
                 bucket_size_ns: None,
                 top_groups_limit: None,
@@ -1286,6 +1386,8 @@ mod tests {
                 outcome: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
                 group_by: Vec::new(),
                 bucket_size_ns: None,
                 top_groups_limit: None,
@@ -1338,6 +1440,8 @@ mod tests {
             outcome: None,
             updated_after_ns: Some(200),
             updated_before_ns: Some(400),
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
             group_by: Vec::new(),
             bucket_size_ns: None,
             top_groups_limit: None,
@@ -1432,6 +1536,8 @@ mod tests {
                 outcome: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
                 group_by: vec![PlanningTraceGroupBy::PathOutcome],
                 bucket_size_ns: Some(5_000_000),
                 top_groups_limit: Some(1),
@@ -1460,5 +1566,96 @@ mod tests {
             Some(&2)
         );
         assert!(!result.stats.time_buckets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_supports_compare_window_deltas() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let baseline_session = SessionId("session-baseline".to_string());
+        let current_session = SessionId("session-current".to_string());
+
+        store
+            .append(
+                &baseline_session,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-baseline".to_string()),
+                    turn_index: 1,
+                    request: "baseline".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:baseline".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    },
+                },
+            )
+            .await
+            .expect("append baseline");
+
+        let baseline_ns = store
+            .resume(&baseline_session)
+            .await
+            .expect("resume baseline")
+            .planning_trace_summaries[0]
+            .last_updated_at_ns;
+
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        store
+            .append(
+                &current_session,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-current".to_string()),
+                    turn_index: 1,
+                    request: "current".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Action,
+                        instruction: Some("action:current:{}".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    },
+                },
+            )
+            .await
+            .expect("append current");
+
+        let current_ns = store
+            .resume(&current_session)
+            .await
+            .expect("resume current")
+            .planning_trace_summaries[0]
+            .last_updated_at_ns;
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                outcome: None,
+                updated_after_ns: Some(current_ns.saturating_sub(1)),
+                updated_before_ns: Some(current_ns + 1),
+                compare_updated_after_ns: Some(baseline_ns.saturating_sub(1)),
+                compare_updated_before_ns: Some(baseline_ns + 1),
+                group_by: vec![PlanningTraceGroupBy::Path],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        let comparison = result.comparison.expect("comparison should exist");
+        assert_eq!(
+            comparison.baseline_stats.path_counts.get("knowledge"),
+            Some(&1)
+        );
+        assert_eq!(comparison.path_deltas.get("action"), Some(&1));
+        assert_eq!(comparison.path_deltas.get("knowledge"), Some(&-1));
+        assert_eq!(comparison.grouped_deltas.get("path:action"), Some(&1));
+        assert_eq!(comparison.grouped_deltas.get("path:knowledge"), Some(&-1));
     }
 }

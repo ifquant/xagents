@@ -77,6 +77,10 @@ enum Commands {
         updated_after_ns: Option<u128>,
         #[arg(long)]
         updated_before_ns: Option<u128>,
+        #[arg(long)]
+        compare_updated_after_ns: Option<u128>,
+        #[arg(long)]
+        compare_updated_before_ns: Option<u128>,
         #[arg(long, value_enum)]
         group_by: Vec<CliTraceGroupBy>,
         #[arg(long)]
@@ -212,6 +216,8 @@ async fn main() -> Result<()> {
                     outcome,
                     updated_after_ns,
                     updated_before_ns,
+                    compare_updated_after_ns: None,
+                    compare_updated_before_ns: None,
                     group_by: group_by.into_iter().map(Into::into).collect(),
                     bucket_size_ns,
                     top_groups_limit,
@@ -231,6 +237,8 @@ async fn main() -> Result<()> {
             outcome,
             updated_after_ns,
             updated_before_ns,
+            compare_updated_after_ns,
+            compare_updated_before_ns,
             group_by,
             bucket_size_ns,
             top_groups_limit,
@@ -245,6 +253,8 @@ async fn main() -> Result<()> {
                     outcome,
                     updated_after_ns,
                     updated_before_ns,
+                    compare_updated_after_ns,
+                    compare_updated_before_ns,
                     group_by: group_by.into_iter().map(Into::into).collect(),
                     bucket_size_ns,
                     top_groups_limit,
@@ -345,6 +355,33 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     }
     for (bucket, count) in &result.stats.time_buckets {
         println!("stats_bucket_{bucket}={count}");
+    }
+    if let Some(comparison) = &result.comparison {
+        println!("comparison=true");
+        for (path, count) in &comparison.baseline_stats.path_counts {
+            println!("baseline_stats_path_{path}={count}");
+        }
+        for (outcome, count) in &comparison.baseline_stats.outcome_counts {
+            println!("baseline_stats_outcome_{outcome}={count}");
+        }
+        for (group, count) in &comparison.baseline_stats.grouped_counts {
+            println!("baseline_stats_group_{group}={count}");
+        }
+        for (bucket, count) in &comparison.baseline_stats.time_buckets {
+            println!("baseline_stats_bucket_{bucket}={count}");
+        }
+        for (path, delta) in &comparison.path_deltas {
+            println!("delta_path_{path}={delta}");
+        }
+        for (outcome, delta) in &comparison.outcome_deltas {
+            println!("delta_outcome_{outcome}={delta}");
+        }
+        for (group, delta) in &comparison.grouped_deltas {
+            println!("delta_group_{group}={delta}");
+        }
+        for (bucket, delta) in &comparison.time_bucket_deltas {
+            println!("delta_bucket_{bucket}={delta}");
+        }
     }
 }
 
