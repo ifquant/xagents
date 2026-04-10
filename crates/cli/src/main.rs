@@ -57,6 +57,10 @@ enum Commands {
         updated_before_ns: Option<u128>,
         #[arg(long, value_enum)]
         group_by: Vec<CliTraceGroupBy>,
+        #[arg(long)]
+        bucket_size_ns: Option<u128>,
+        #[arg(long)]
+        top_groups_limit: Option<usize>,
         #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
         sort: CliTraceSort,
         #[arg(long, default_value_t = 0)]
@@ -75,6 +79,10 @@ enum Commands {
         updated_before_ns: Option<u128>,
         #[arg(long, value_enum)]
         group_by: Vec<CliTraceGroupBy>,
+        #[arg(long)]
+        bucket_size_ns: Option<u128>,
+        #[arg(long)]
+        top_groups_limit: Option<usize>,
         #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
         sort: CliTraceSort,
         #[arg(long, default_value_t = 0)]
@@ -183,6 +191,8 @@ async fn main() -> Result<()> {
             updated_after_ns,
             updated_before_ns,
             group_by,
+            bucket_size_ns,
+            top_groups_limit,
             sort,
             offset,
             limit,
@@ -203,6 +213,8 @@ async fn main() -> Result<()> {
                     updated_after_ns,
                     updated_before_ns,
                     group_by: group_by.into_iter().map(Into::into).collect(),
+                    bucket_size_ns,
+                    top_groups_limit,
                     sort: sort.into(),
                     offset,
                     limit,
@@ -220,6 +232,8 @@ async fn main() -> Result<()> {
             updated_after_ns,
             updated_before_ns,
             group_by,
+            bucket_size_ns,
+            top_groups_limit,
             sort,
             offset,
             limit,
@@ -232,6 +246,8 @@ async fn main() -> Result<()> {
                     updated_after_ns,
                     updated_before_ns,
                     group_by: group_by.into_iter().map(Into::into).collect(),
+                    bucket_size_ns,
+                    top_groups_limit,
                     sort: sort.into(),
                     offset,
                     limit,
@@ -312,6 +328,12 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     println!("total={}", result.total);
     println!("offset={}", result.offset);
     println!("returned={}", result.returned);
+    if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
+        println!("stats_bucket_size_ns={bucket_size_ns}");
+    }
+    if let Some(top_groups_limit) = result.stats.top_groups_limit {
+        println!("stats_top_groups_limit={top_groups_limit}");
+    }
     for (path, count) in &result.stats.path_counts {
         println!("stats_path_{path}={count}");
     }
@@ -320,6 +342,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     }
     for (group, count) in &result.stats.grouped_counts {
         println!("stats_group_{group}={count}");
+    }
+    for (bucket, count) in &result.stats.time_buckets {
+        println!("stats_bucket_{bucket}={count}");
     }
 }
 

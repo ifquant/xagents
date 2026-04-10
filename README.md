@@ -360,6 +360,8 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `--updated-after-ns`
 - `--updated-before-ns`
 - `--group-by path|outcome|path-outcome`
+- `--bucket-size-ns`
+- `--top-groups-limit`
 
 其中 `trace-search` 会遍历 state 目录下所有已知 session，汇总匹配到的 trace summary，再按 query sort 返回分页结果。
 
@@ -392,6 +394,18 @@ xagents trace-search --group-by path-outcome
 - `outcome:<name>`
 - `path:<name>|outcome:<name>`
 
+如果你要做长期分析，可以进一步打开时间分桶和 top-N 聚合：
+
+```bash
+xagents trace-search --bucket-size-ns 60000000000 --group-by path-outcome
+xagents trace-search --group-by outcome --top-groups-limit 5
+```
+
+其中：
+
+- `--bucket-size-ns` 会把 `last_updated_at_ns` 按固定窗口切桶，并在 `stats.time_buckets` 中返回 `start-end` 形式的 bucket key
+- `--top-groups-limit` 会把 `path_counts`、`outcome_counts`、`grouped_counts`、`time_buckets` 都裁成按频次排序后的 top N
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -406,7 +420,7 @@ xagents trace-search --group-by path-outcome
 
 当前最合理的后续工作是：
 
-1. 把跨 session trace 查询继续推进成更完整的审计面，例如时间分桶、top-N 聚合和更强的 query DSL
+1. 把跨 session trace 查询继续推进成更完整的审计面，例如多维时间分桶、趋势比较和更强的 query DSL
 2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
 3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
 4. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由
