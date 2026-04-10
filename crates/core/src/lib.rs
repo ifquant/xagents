@@ -320,6 +320,11 @@ pub enum ExecutionEvent {
         instruction: String,
         reason: String,
     },
+    PlannerDecisionRecorded {
+        turn_index: u32,
+        request: String,
+        decision: PlanDecision,
+    },
     PlannerPromptPrepared {
         turn_index: u32,
         summary_present: bool,
@@ -389,6 +394,7 @@ impl ExecutionState {
             | ExecutionEvent::AgentSpawned { .. }
             | ExecutionEvent::TurnStarted { .. }
             | ExecutionEvent::CoordinatorPlanned { .. }
+            | ExecutionEvent::PlannerDecisionRecorded { .. }
             | ExecutionEvent::PlannerPromptPrepared { .. }
             | ExecutionEvent::ToolCallRequested { .. }
             | ExecutionEvent::ToolCallApproved { .. }

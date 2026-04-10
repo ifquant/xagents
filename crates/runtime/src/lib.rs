@@ -85,6 +85,7 @@ enum CoordinatorObservation {
 struct CoordinatorDecision {
     next_turn: PlannedTurn,
     reason: String,
+    planner_decision: Option<PlanDecision>,
 }
 
 #[async_trait]
@@ -556,7 +557,7 @@ impl AgentRuntime {
                     || turn.prompt.clone(),
                     |decision| Self::routed_prompt_from_decision(&turn.prompt, decision),
                 );
-                let reason = if let Some(decision) = routed {
+                let reason = if let Some(ref decision) = routed {
                     format!(
                         "route initial request via planner; path={:?}; confidence={:.2}; reason={}",
                         decision.path, decision.confidence, decision.reason
@@ -571,6 +572,7 @@ impl AgentRuntime {
                         resumed_active_event_count: None,
                     },
                     reason,
+                    planner_decision: routed,
                 })
             }
             CoordinatorObservation::ResumedInput {
@@ -592,7 +594,7 @@ impl AgentRuntime {
                     || turn.prompt.clone(),
                     |decision| Self::routed_prompt_from_decision(&turn.prompt, decision),
                 );
-                let reason = if let Some(decision) = routed {
+                let reason = if let Some(ref decision) = routed {
                     format!(
                         "route resumed request via planner; path={:?}; confidence={:.2}; summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}; reason={}",
                         decision.path, decision.confidence, decision.reason
@@ -609,6 +611,7 @@ impl AgentRuntime {
                         resumed_active_event_count: Some(*active_event_count),
                     },
                     reason,
+                    planner_decision: routed,
                 })
             }
             CoordinatorObservation::ToolSuccess {
@@ -630,6 +633,7 @@ impl AgentRuntime {
                             reason: format!(
                                 "inspect first search hit produced by `{originating_prompt}`"
                             ),
+                            planner_decision: None,
                         });
                     }
                 }
@@ -647,6 +651,7 @@ impl AgentRuntime {
                             prompt: originating_prompt.clone(),
                         },
                         reason: reason.clone(),
+                        planner_decision: None,
                     });
                 }
 
@@ -671,6 +676,7 @@ impl AgentRuntime {
                             prompt: originating_prompt.clone(),
                         },
                         reason: format!("review failure `{error_message}`"),
+                        planner_decision: None,
                     });
                 }
 
@@ -1220,6 +1226,18 @@ impl AgentRuntime {
                             )
                             .await?;
                             spawned_children += 1;
+                        }
+                        if let Some(planner_decision) = decision.planner_decision.clone() {
+                            self.persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::PlannerDecisionRecorded {
+                                    turn_index,
+                                    request: coordinator.prompt.clone(),
+                                    decision: planner_decision,
+                                },
+                            )
+                            .await?;
                         }
                         self.persist_event(
                             &session_id,
@@ -2234,6 +2252,13 @@ mod tests {
             .expect("resume");
         assert!(resumed.events.iter().any(|event| matches!(
             event,
+            ExecutionEvent::PlannerDecisionRecorded { request, decision, .. }
+                if request == "look up workspace layout"
+                    && decision.path == PlannedExecutionPath::Knowledge
+                    && decision.instruction.as_deref() == Some("knowledge:workspace layout")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "knowledge:workspace layout"
         )));
     }
@@ -2297,6 +2322,13 @@ mod tests {
             .resume_session(&initial.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { request, decision, .. }
+                if request == "run action plan_step"
+                    && decision.path == PlannedExecutionPath::Action
+                    && decision.instruction.as_deref() == Some("action:plan_step:{}")
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "action:plan_step:{}"
