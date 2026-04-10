@@ -162,6 +162,23 @@ pub struct ConversationTurn {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PlannedExecutionPath {
+    Tool,
+    Model,
+    Knowledge,
+    Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanDecision {
+    pub path: PlannedExecutionPath,
+    pub instruction: Option<String>,
+    pub reason: String,
+    pub confidence: f32,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfile {
     pub name: String,
     pub role_policy: Vec<AgentRole>,

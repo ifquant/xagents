@@ -10,8 +10,9 @@ use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, Message, MessageRole, SessionCompaction, SessionId, SessionSnapshot, TaskId,
-    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
+    ExecutionState, Message, MessageRole, PlanDecision, PlannedExecutionPath, SessionCompaction,
+    SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult,
+    WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -115,7 +116,7 @@ pub trait PlannerRouter: Send + Sync {
         planner_prompt: Option<&str>,
         profile: &AgentProfile,
         brains: Option<&BrainProviders>,
-    ) -> Option<String>;
+    ) -> Option<PlanDecision>;
 }
 
 type PlannerRouterFactory = fn() -> Arc<dyn PlannerRouter>;
@@ -287,7 +288,7 @@ impl PlannerRouter for HeuristicPlannerRouter {
         planner_prompt: Option<&str>,
         _profile: &AgentProfile,
         _brains: Option<&BrainProviders>,
-    ) -> Option<String> {
+    ) -> Option<PlanDecision> {
         if request.contains(':') {
             return None;
         }
@@ -301,7 +302,13 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let term = term.trim();
             if !term.is_empty() {
-                return Some(format!("search:{term}:."));
+                return Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some(format!("search:{term}:.")),
+                    "heuristic planner selected search tool",
+                    0.92,
+                    json!({ "tool_name": "search", "pattern": term, "path": "." }),
+                ));
             }
         }
 
@@ -311,14 +318,26 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let path = path.trim();
             if !path.is_empty() {
-                return Some(format!("fs:read:{path}"));
+                return Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some(format!("fs:read:{path}")),
+                    "heuristic planner selected filesystem read",
+                    0.9,
+                    json!({ "tool_name": "filesystem", "action": "read", "path": path }),
+                ));
             }
         }
 
         if let Some(path) = lower.strip_prefix("list ") {
             let path = path.trim();
             if !path.is_empty() {
-                return Some(format!("fs:list:{path}"));
+                return Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some(format!("fs:list:{path}")),
+                    "heuristic planner selected filesystem list",
+                    0.9,
+                    json!({ "tool_name": "filesystem", "action": "list", "path": path }),
+                ));
             }
         }
 
@@ -329,7 +348,13 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let query = query.trim();
             if !query.is_empty() {
-                return Some(format!("knowledge:{query}"));
+                return Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Knowledge,
+                    Some(format!("knowledge:{query}")),
+                    "heuristic planner selected knowledge path",
+                    0.88,
+                    json!({ "query": query }),
+                ));
             }
         }
 
@@ -340,7 +365,13 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let name = name.trim();
             if !name.is_empty() {
-                return Some(format!("action:{name}:{{}}"));
+                return Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Action,
+                    Some(format!("action:{name}:{{}}")),
+                    "heuristic planner selected action path",
+                    0.87,
+                    json!({ "action": name, "payload": {} }),
+                ));
             }
         }
 
@@ -352,7 +383,16 @@ impl PlannerRouter for HeuristicPlannerRouter {
                 .and_then(|prompt| AgentRuntime::planner_prompt_line(prompt, "last final output:"))
             {
                 let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
-                return Some(format!("shell:printf '{escaped}\\n'"));
+                return Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some(format!("shell:printf '{escaped}\\n'")),
+                    "heuristic planner selected shell replay",
+                    0.93,
+                    json!({
+                        "tool_name": "shell",
+                        "command": format!("printf '{escaped}\\n'")
+                    }),
+                ));
             }
         }
 
@@ -368,7 +408,7 @@ impl PlannerRouter for ModelBackedPlannerRouter {
         planner_prompt: Option<&str>,
         profile: &AgentProfile,
         brains: Option<&BrainProviders>,
-    ) -> Option<String> {
+    ) -> Option<PlanDecision> {
         if request.contains(':') {
             return None;
         }
@@ -395,11 +435,7 @@ impl PlannerRouter for ModelBackedPlannerRouter {
             },
         ];
         let completion = model_provider.complete(&messages, profile).await.ok()?;
-        let route = completion.strip_prefix("route:")?;
-        match route {
-            "none" | "model" => None,
-            routed => Some(routed.to_string()),
-        }
+        serde_json::from_str::<PlanDecision>(&completion).ok()
     }
 }
 
@@ -411,7 +447,7 @@ impl PlannerRouter for DisabledPlannerRouter {
         _planner_prompt: Option<&str>,
         _profile: &AgentProfile,
         _brains: Option<&BrainProviders>,
-    ) -> Option<String> {
+    ) -> Option<PlanDecision> {
         None
     }
 }
@@ -512,15 +548,21 @@ impl AgentRuntime {
         let resolved_brains = self.resolve_brains_for_profile(profile).ok();
         match &turn.observation {
             CoordinatorObservation::InitialInput => {
-                let routed_prompt = self
+                let routed = self
                     .planner_router
                     .route_request(&turn.prompt, None, profile, resolved_brains.as_ref())
-                    .await
-                    .unwrap_or_else(|| turn.prompt.clone());
-                let reason = if routed_prompt == turn.prompt {
-                    "dispatch initial worker turn".to_string()
+                    .await;
+                let routed_prompt = routed.as_ref().map_or_else(
+                    || turn.prompt.clone(),
+                    |decision| Self::routed_prompt_from_decision(&turn.prompt, decision),
+                );
+                let reason = if let Some(decision) = routed {
+                    format!(
+                        "route initial request via planner; path={:?}; confidence={:.2}; reason={}",
+                        decision.path, decision.confidence, decision.reason
+                    )
                 } else {
-                    "route initial request via planner".to_string()
+                    "dispatch initial worker turn".to_string()
                 };
                 Some(CoordinatorDecision {
                     next_turn: PlannedTurn::Worker {
@@ -537,7 +579,7 @@ impl AgentRuntime {
                 prior_turns_completed,
                 planner_prompt,
             } => {
-                let routed_prompt = self
+                let routed = self
                     .planner_router
                     .route_request(
                         &turn.prompt,
@@ -545,15 +587,19 @@ impl AgentRuntime {
                         profile,
                         resolved_brains.as_ref(),
                     )
-                    .await
-                    .unwrap_or_else(|| turn.prompt.clone());
-                let reason = if routed_prompt == turn.prompt {
+                    .await;
+                let routed_prompt = routed.as_ref().map_or_else(
+                    || turn.prompt.clone(),
+                    |decision| Self::routed_prompt_from_decision(&turn.prompt, decision),
+                );
+                let reason = if let Some(decision) = routed {
                     format!(
-                        "dispatch resumed worker turn with rebuilt planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                        "route resumed request via planner; path={:?}; confidence={:.2}; summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}; reason={}",
+                        decision.path, decision.confidence, decision.reason
                     )
                 } else {
                     format!(
-                        "route resumed request via planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                        "dispatch resumed worker turn with rebuilt planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
                     )
                 };
                 Some(CoordinatorDecision {
@@ -652,6 +698,29 @@ impl AgentRuntime {
             .find_map(|line| line.strip_prefix(prefix))
             .map(str::trim)
             .filter(|value| !value.is_empty() && *value != "none")
+    }
+
+    fn plan_decision(
+        path: PlannedExecutionPath,
+        instruction: Option<String>,
+        reason: impl Into<String>,
+        confidence: f32,
+        payload: serde_json::Value,
+    ) -> PlanDecision {
+        PlanDecision {
+            path,
+            instruction,
+            reason: reason.into(),
+            confidence,
+            payload,
+        }
+    }
+
+    fn routed_prompt_from_decision(request: &str, decision: &PlanDecision) -> String {
+        decision
+            .instruction
+            .clone()
+            .unwrap_or_else(|| request.to_string())
     }
 
     fn parse_tool_call(&self, input: &str, worker_id: AgentId) -> Option<ToolCall> {
@@ -1772,8 +1841,14 @@ mod tests {
             _planner_prompt: Option<&str>,
             _profile: &AgentProfile,
             _brains: Option<&BrainProviders>,
-        ) -> Option<String> {
-            Some(self.instruction.clone())
+        ) -> Option<PlanDecision> {
+            Some(AgentRuntime::plan_decision(
+                PlannedExecutionPath::Tool,
+                Some(self.instruction.clone()),
+                "test override planner route",
+                1.0,
+                json!({ "source": "test" }),
+            ))
         }
     }
 

@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use xagents_core::{AgentProfile, Message, MessageRole};
+use xagents_core::{AgentProfile, Message, MessageRole, PlanDecision, PlannedExecutionPath};
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
@@ -207,7 +207,13 @@ impl NullBrainProvider {
             .any(|binding| binding.starts_with("action."));
 
         if lower.contains(':') {
-            return "route:none".to_string();
+            return Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason: "request already uses an explicit execution prefix".to_string(),
+                confidence: 0.95,
+                payload: serde_json::json!({ "kind": "explicit-prefix" }),
+            });
         }
 
         if let Some(term) = lower
@@ -216,7 +222,17 @@ impl NullBrainProvider {
         {
             let term = term.trim();
             if has_search && !term.is_empty() {
-                return format!("route:search:{term}:.");
+                return Self::serialize_plan_decision(PlanDecision {
+                    path: PlannedExecutionPath::Tool,
+                    instruction: Some(format!("search:{term}:.")),
+                    reason: "planner selected search tool for lookup-style request".to_string(),
+                    confidence: 0.92,
+                    payload: serde_json::json!({
+                        "tool_name": "search",
+                        "pattern": term,
+                        "path": "."
+                    }),
+                });
             }
         }
 
@@ -226,14 +242,35 @@ impl NullBrainProvider {
         {
             let path = path.trim();
             if has_filesystem && !path.is_empty() {
-                return format!("route:fs:read:{path}");
+                return Self::serialize_plan_decision(PlanDecision {
+                    path: PlannedExecutionPath::Tool,
+                    instruction: Some(format!("fs:read:{path}")),
+                    reason: "planner selected filesystem read for file-open request".to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({
+                        "tool_name": "filesystem",
+                        "action": "read",
+                        "path": path
+                    }),
+                });
             }
         }
 
         if let Some(path) = lower.strip_prefix("list ") {
             let path = path.trim();
             if has_filesystem && !path.is_empty() {
-                return format!("route:fs:list:{path}");
+                return Self::serialize_plan_decision(PlanDecision {
+                    path: PlannedExecutionPath::Tool,
+                    instruction: Some(format!("fs:list:{path}")),
+                    reason: "planner selected filesystem list for directory listing request"
+                        .to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({
+                        "tool_name": "filesystem",
+                        "action": "list",
+                        "path": path
+                    }),
+                });
             }
         }
 
@@ -244,7 +281,14 @@ impl NullBrainProvider {
         {
             let query = query.trim();
             if has_knowledge && !query.is_empty() {
-                return format!("route:knowledge:{query}");
+                return Self::serialize_plan_decision(PlanDecision {
+                    path: PlannedExecutionPath::Knowledge,
+                    instruction: Some(format!("knowledge:{query}")),
+                    reason: "planner selected knowledge provider for research-style request"
+                        .to_string(),
+                    confidence: 0.88,
+                    payload: serde_json::json!({ "query": query }),
+                });
             }
         }
 
@@ -255,7 +299,14 @@ impl NullBrainProvider {
         {
             let name = name.trim();
             if has_action && !name.is_empty() {
-                return format!("route:action:{name}:{{}}");
+                return Self::serialize_plan_decision(PlanDecision {
+                    path: PlannedExecutionPath::Action,
+                    instruction: Some(format!("action:{name}:{{}}")),
+                    reason: "planner selected action provider for explicit action request"
+                        .to_string(),
+                    confidence: 0.87,
+                    payload: serde_json::json!({ "action": name, "payload": {} }),
+                });
             }
         }
 
@@ -271,19 +322,58 @@ impl NullBrainProvider {
                 .filter(|value| !value.is_empty() && *value != "none")
             {
                 let escaped = last_output.replace('\'', "'\"'\"'");
-                return format!("route:shell:printf '{escaped}\\n'");
+                return Self::serialize_plan_decision(PlanDecision {
+                    path: PlannedExecutionPath::Tool,
+                    instruction: Some(format!("shell:printf '{escaped}\\n'")),
+                    reason: "planner selected shell replay for repeat-last-output request"
+                        .to_string(),
+                    confidence: 0.93,
+                    payload: serde_json::json!({
+                        "tool_name": "shell",
+                        "command": format!("printf '{escaped}\\n'")
+                    }),
+                });
             }
         }
 
         if has_model {
-            "route:model".to_string()
+            Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason: "planner kept request on model path".to_string(),
+                confidence: 0.6,
+                payload: serde_json::json!({ "fallback": "model" }),
+            })
         } else if has_knowledge {
-            format!("route:knowledge:{request}")
+            Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Knowledge,
+                instruction: Some(format!("knowledge:{request}")),
+                reason: "planner fell back to knowledge path because no model binding is available"
+                    .to_string(),
+                confidence: 0.45,
+                payload: serde_json::json!({ "query": request }),
+            })
         } else if profile.result_schema == "application/json" && has_action {
-            "route:action:default:{}".to_string()
+            Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Action,
+                instruction: Some("action:default:{}".to_string()),
+                reason: "planner fell back to action path for json-oriented profile".to_string(),
+                confidence: 0.35,
+                payload: serde_json::json!({ "action": "default", "payload": {} }),
+            })
         } else {
-            "route:none".to_string()
+            Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason: "planner produced no rewrite and left the request unchanged".to_string(),
+                confidence: 0.2,
+                payload: serde_json::json!({ "fallback": "unchanged" }),
+            })
         }
+    }
+
+    fn serialize_plan_decision(decision: PlanDecision) -> String {
+        serde_json::to_string(&decision).expect("plan decision should serialize")
     }
 }
 

@@ -33,6 +33,7 @@
 - explicit knowledge/action worker paths backed by brain bindings
 - heuristic planner routing for knowledge/action natural-language requests
 - async profile-aware/model-backed planner routing
+- structured `PlanDecision` planner contract
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -272,7 +273,15 @@ worker 当前对 profile binding 的消费方式是：
 - `result_schema`
 - resumed planner prompt
 
-然后再通过绑定到 profile 的 `model provider` 决定是否改写为 tool / knowledge / action path，或者保留 model path。
+然后再通过绑定到 profile 的 `model provider` 生成结构化 `PlanDecision`，决定是否改写为 tool / knowledge / action path，或者保留 model path。
+
+当前 `PlanDecision` 至少包含：
+
+- `path`
+- `instruction`
+- `reason`
+- `confidence`
+- `payload`
 
 ## 推荐阅读顺序
 
