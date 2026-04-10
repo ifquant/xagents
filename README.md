@@ -19,6 +19,7 @@
 - turn 级事件和多轮 turn loop 边界
 - coordinator-driven turn planning
 - compaction hook 与 compaction artifact 落盘
+- active history window 恢复边界
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -155,8 +156,9 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `resume(session_id)` 回放和恢复
 - snapshot 会记录 `turns_completed`
 - snapshot 会记录 `last_compaction_seq`
+- `resume` 会同时返回完整事件流和 compaction 后的 `active_events`
 
-当前默认 compaction hook 还是轻量实现：当 turn 数达到阈值时，生成一个简单 summary，作为后续 summarize / compact 的正式插点。
+当前默认 compaction hook 已经升级成一个轻量 history window 策略：当 turn 数达到阈值时，生成 summary，并只保留最近一段 events 作为 active history。
 
 ### `brains`
 
@@ -215,5 +217,5 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 当前最合理的后续工作是：
 
 1. 把当前规则驱动 compaction hook 升级为真正的 summarize / history trimming 策略
-2. 再补 model-driven turn planning，而不是急着堆 brain adapters
+2. 定义 compact 后如何重建 planner / worker 可消费上下文
 3. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

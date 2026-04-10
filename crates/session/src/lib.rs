@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 pub struct SessionRecord {
     pub session_id: SessionId,
     pub events: Vec<ExecutionEvent>,
+    pub active_events: Vec<ExecutionEvent>,
     pub latest_snapshot: Option<SessionSnapshot>,
     pub latest_compaction: Option<SessionCompaction>,
 }
@@ -132,7 +133,10 @@ impl SessionStore for FileSessionStore {
             match latest {
                 Some(path) => {
                     let data = fs::read_to_string(path).await?;
-                    Some(serde_json::from_str(&data).context("invalid compaction")?)
+                    Some(
+                        serde_json::from_str::<SessionCompaction>(&data)
+                            .context("invalid compaction")?,
+                    )
                 }
                 None => None,
             }
@@ -140,9 +144,17 @@ impl SessionStore for FileSessionStore {
             None
         };
 
+        let active_events = if let Some(compaction) = &latest_compaction {
+            let start = compaction.active_events_from_seq.saturating_sub(1) as usize;
+            events.iter().skip(start).cloned().collect()
+        } else {
+            events.clone()
+        };
+
         Ok(SessionRecord {
             session_id: session_id.clone(),
             events,
+            active_events,
             latest_snapshot,
             latest_compaction,
         })
@@ -184,6 +196,7 @@ mod tests {
                 session_id: session_id.clone(),
                 seq: 1,
                 source_event_count: 1,
+                active_events_from_seq: 1,
                 turns_compacted: 1,
                 summary: "summary".to_string(),
             })
@@ -192,6 +205,7 @@ mod tests {
 
         let resumed = store.resume(&session_id).await.expect("resume");
         assert_eq!(resumed.events.len(), 1);
+        assert_eq!(resumed.active_events.len(), 1);
         assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 1);
         assert_eq!(
             resumed.latest_compaction.expect("compaction").summary,

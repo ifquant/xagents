@@ -71,7 +71,13 @@ pub trait CompactionHook: Send + Sync {
         events: &[ExecutionEvent],
         turns_completed: u32,
         final_output: &str,
-    ) -> Result<Option<String>>;
+    ) -> Result<Option<CompactionPlan>>;
+}
+
+#[derive(Clone, Debug)]
+pub struct CompactionPlan {
+    pub active_events_from_seq: u64,
+    pub summary: String,
 }
 
 #[derive(Default)]
@@ -87,38 +93,51 @@ impl CompactionHook for NoopCompactionHook {
         _events: &[ExecutionEvent],
         _turns_completed: u32,
         _final_output: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<CompactionPlan>> {
         Ok(None)
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct EventSummaryCompactionHook {
+pub struct HistoryWindowCompactionHook {
     min_turns: u32,
+    retain_recent_events: usize,
 }
 
-impl EventSummaryCompactionHook {
+impl HistoryWindowCompactionHook {
     #[must_use]
-    pub fn new(min_turns: u32) -> Self {
-        Self { min_turns }
+    pub fn new(min_turns: u32, retain_recent_events: usize) -> Self {
+        Self {
+            min_turns,
+            retain_recent_events,
+        }
     }
 }
 
 #[async_trait]
-impl CompactionHook for EventSummaryCompactionHook {
+impl CompactionHook for HistoryWindowCompactionHook {
     async fn compact(
         &self,
         events: &[ExecutionEvent],
         turns_completed: u32,
         final_output: &str,
-    ) -> Result<Option<String>> {
-        if turns_completed < self.min_turns {
+    ) -> Result<Option<CompactionPlan>> {
+        if turns_completed < self.min_turns || events.len() <= self.retain_recent_events {
             return Ok(None);
         }
 
-        let tool_calls = events
+        let split_index = events.len().saturating_sub(self.retain_recent_events);
+        if split_index == 0 {
+            return Ok(None);
+        }
+        let compacted_slice = &events[..split_index];
+        let tool_calls = compacted_slice
             .iter()
             .filter(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. }))
+            .count();
+        let merged_messages = compacted_slice
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::MessageMerged { .. }))
             .count();
         let preview = final_output.lines().next().unwrap_or_default().trim();
         let preview = if preview.len() > 80 {
@@ -126,9 +145,14 @@ impl CompactionHook for EventSummaryCompactionHook {
         } else {
             preview.to_string()
         };
-        Ok(Some(format!(
-            "compacted {turns_completed} turns across {tool_calls} tool completions; final output preview: {preview}"
-        )))
+        Ok(Some(CompactionPlan {
+            active_events_from_seq: split_index as u64 + 1,
+            summary: format!(
+                "compacted {} events across {turns_completed} turns; kept last {} pre-compaction events active; older window had {tool_calls} tool completions and {merged_messages} merged messages; final output preview: {preview}",
+                compacted_slice.len(),
+                self.retain_recent_events
+            ),
+        }))
     }
 }
 
@@ -895,7 +919,7 @@ impl AgentRuntime {
         events.push(session_completed);
 
         let mut last_compaction_seq = None;
-        if let Some(summary) = self
+        if let Some(plan) = self
             .compaction_hook
             .compact(events, turns_completed, &final_output)
             .await?
@@ -912,14 +936,15 @@ impl AgentRuntime {
                 session_id: session_id.clone(),
                 seq: request_seq,
                 source_event_count: events.len() as u64,
+                active_events_from_seq: plan.active_events_from_seq,
                 turns_compacted: turns_completed,
-                summary: summary.clone(),
+                summary: plan.summary.clone(),
             };
             self.session_store.write_compaction(&compaction).await?;
 
             let completed = ExecutionEvent::CompactionCompleted {
                 upto_seq: compaction.source_event_count,
-                summary,
+                summary: plan.summary,
             };
             self.session_store.append(session_id, &completed).await?;
             events.push(completed);
@@ -981,7 +1006,7 @@ mod tests {
             Arc::new(StaticPermissionGate),
             dir.path(),
         )
-        .with_compaction_hook(Arc::new(EventSummaryCompactionHook::new(4)))
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(4, 6)))
     }
 
     #[tokio::test]
@@ -998,6 +1023,7 @@ mod tests {
 
         let resumed = runtime.resume_session(&handle.session_id).await.expect("resume");
         assert!(resumed.events.len() >= 4);
+        assert_eq!(resumed.active_events.len(), resumed.events.len());
         assert!(resumed.latest_snapshot.is_some());
         assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 2);
         assert!(resumed.latest_compaction.is_none());
@@ -1120,6 +1146,16 @@ mod tests {
         let snapshot = resumed.latest_snapshot.expect("snapshot");
         assert_eq!(snapshot.last_compaction_seq, resumed.latest_compaction.as_ref().map(|c| c.seq));
         assert!(snapshot.turns_completed >= 4);
+        assert!(resumed.active_events.len() < resumed.events.len());
+        assert_eq!(
+            resumed.active_events.len() as u64,
+            resumed.events.len() as u64 + 1
+                - resumed
+                    .latest_compaction
+                    .as_ref()
+                    .expect("compaction")
+                    .active_events_from_seq
+        );
         assert!(resumed
             .latest_compaction
             .expect("compaction")

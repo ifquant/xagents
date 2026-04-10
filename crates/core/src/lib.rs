@@ -398,6 +398,7 @@ pub struct SessionCompaction {
     pub session_id: SessionId,
     pub seq: u64,
     pub source_event_count: u64,
+    pub active_events_from_seq: u64,
     pub turns_compacted: u32,
     pub summary: String,
 }
