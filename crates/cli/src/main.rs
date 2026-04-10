@@ -1,8 +1,8 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::sync::Arc;
-use xagents_core::{AgentProfile, PlanningTraceId, SessionId};
+use xagents_core::{AgentProfile, PlannedExecutionPath, PlanningTraceId, SessionId};
 use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -43,8 +43,29 @@ enum Commands {
     Trace {
         session_id: String,
         trace_id: Option<String>,
+        #[arg(long)]
+        path: Option<TracePathFilter>,
+        #[arg(long)]
+        outcome: Option<String>,
+        #[arg(long, value_enum, default_value_t = TraceSort::Recent)]
+        sort: TraceSort,
     },
     Schema,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum TracePathFilter {
+    Tool,
+    Model,
+    Knowledge,
+    Action,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum TraceSort {
+    Recent,
+    Events,
+    TraceId,
 }
 
 #[tokio::main]
@@ -118,6 +139,9 @@ async fn main() -> Result<()> {
         Commands::Trace {
             session_id,
             trace_id,
+            path,
+            outcome,
+            sort,
         } => {
             let runtime = build_runtime(&cli.state_dir)?;
             let session_id = SessionId(session_id);
@@ -129,7 +153,12 @@ async fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("trace {} not found", trace_id.0))?;
                 print_trace(&trace)?;
             } else {
-                let traces = record.planning_trace_summaries();
+                let traces = filter_and_sort_trace_summaries(
+                    record.planning_trace_summaries(),
+                    path.map(Into::into),
+                    outcome.as_deref(),
+                    sort,
+                );
                 println!("session_id={}", record.session_id.0);
                 println!("traces={}", traces.len());
                 for trace in traces {
@@ -192,4 +221,44 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
         println!("trace_outcome={outcome}");
     }
     println!("trace_events={}", trace.event_count);
+}
+
+fn filter_and_sort_trace_summaries(
+    mut traces: Vec<PlanningTraceSummary>,
+    path: Option<PlannedExecutionPath>,
+    outcome: Option<&str>,
+    sort: TraceSort,
+) -> Vec<PlanningTraceSummary> {
+    traces.retain(|trace| {
+        let path_matches = path
+            .as_ref()
+            .is_none_or(|expected| trace.path.as_ref() == Some(expected));
+        let outcome_matches =
+            outcome.is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
+        path_matches && outcome_matches
+    });
+
+    match sort {
+        TraceSort::Recent => traces.reverse(),
+        TraceSort::Events => traces.sort_by(|left, right| {
+            right
+                .event_count
+                .cmp(&left.event_count)
+                .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
+        }),
+        TraceSort::TraceId => traces.sort_by(|left, right| left.trace_id.0.cmp(&right.trace_id.0)),
+    }
+
+    traces
+}
+
+impl From<TracePathFilter> for PlannedExecutionPath {
+    fn from(value: TracePathFilter) -> Self {
+        match value {
+            TracePathFilter::Tool => PlannedExecutionPath::Tool,
+            TracePathFilter::Model => PlannedExecutionPath::Model,
+            TracePathFilter::Knowledge => PlannedExecutionPath::Knowledge,
+            TracePathFilter::Action => PlannedExecutionPath::Action,
+        }
+    }
 }

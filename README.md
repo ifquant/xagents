@@ -331,6 +331,22 @@ worker 当前对 profile binding 的消费方式是：
 
 这样 `xagents trace <session-id>` 不需要每次都先全量扫描事件流才能列出有用摘要；如果旧 session 还没有这个索引文件，`session` crate 仍然会回退到事件流重建 summary，保持兼容。
 
+`xagents trace` 现在还支持直接基于这个索引做最小筛选和排序：
+
+```bash
+xagents trace <session-id> --path knowledge
+xagents trace <session-id> --outcome message_merged
+xagents trace <session-id> --sort recent
+xagents trace <session-id> --sort events
+```
+
+其中：
+
+- `--path` 支持 `tool | model | knowledge | action`
+- `--outcome` 目前按 summary 中的原始 outcome 字符串过滤
+- `--sort recent` 会按索引里的最近活跃顺序倒序展示
+- `--sort events` 会按 trace 事件数从高到低排序
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -345,7 +361,7 @@ worker 当前对 profile binding 的消费方式是：
 
 当前最合理的后续工作是：
 
-1. 把 trace summary 索引继续推进成可过滤/排序的二级索引，而不是只做最小列表缓存
+1. 把 trace summary 索引继续推进成更完整的查询视图，例如分页、多字段过滤和跨 session 检索
 2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
 3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
 4. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由

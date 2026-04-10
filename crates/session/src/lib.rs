@@ -123,10 +123,7 @@ impl SessionRecord {
     #[must_use]
     pub fn planning_trace_summaries(&self) -> Vec<PlanningTraceSummary> {
         if self.planning_trace_summaries.is_empty() {
-            self.planning_traces()
-                .into_iter()
-                .map(|trace| PlanningTraceSummary::from_trace(&trace))
-                .collect()
+            rebuild_trace_summaries_from_events(&self.events)
         } else {
             self.planning_trace_summaries.clone()
         }
@@ -279,11 +276,13 @@ impl FileSessionStore {
             .await?
             .unwrap_or_default();
 
-        if let Some(summary) = summaries
-            .iter_mut()
-            .find(|summary| summary.trace_id == trace_id)
+        if let Some(index) = summaries
+            .iter()
+            .position(|summary| summary.trace_id == trace_id)
         {
+            let mut summary = summaries.remove(index);
             summary.apply_event(event);
+            summaries.push(summary);
         } else {
             let mut summary = PlanningTraceSummary {
                 trace_id,
@@ -418,15 +417,7 @@ impl SessionStore for FileSessionStore {
             if let Some(summaries) = self.load_trace_summary_index(session_id).await? {
                 summaries
             } else {
-                SessionRecord {
-                    session_id: session_id.clone(),
-                    events: events.clone(),
-                    active_events: active_events.clone(),
-                    latest_snapshot: latest_snapshot.clone(),
-                    latest_compaction: latest_compaction.clone(),
-                    planning_trace_summaries: Vec::new(),
-                }
-                .planning_trace_summaries()
+                rebuild_trace_summaries_from_events(&events)
             };
 
         Ok(SessionRecord {
@@ -438,6 +429,38 @@ impl SessionStore for FileSessionStore {
             planning_trace_summaries,
         })
     }
+}
+
+fn rebuild_trace_summaries_from_events(events: &[ExecutionEvent]) -> Vec<PlanningTraceSummary> {
+    let mut summaries = Vec::new();
+
+    for event in events {
+        let Some(trace_id) = planning_trace_id_for_event(event) else {
+            continue;
+        };
+
+        if let Some(index) = summaries
+            .iter()
+            .position(|summary: &PlanningTraceSummary| summary.trace_id == trace_id)
+        {
+            let mut summary = summaries.remove(index);
+            summary.apply_event(event);
+            summaries.push(summary);
+        } else {
+            let mut summary = PlanningTraceSummary {
+                trace_id,
+                request: None,
+                path: None,
+                instruction: None,
+                outcome: None,
+                event_count: 0,
+            };
+            summary.apply_event(event);
+            summaries.push(summary);
+        }
+    }
+
+    summaries
 }
 
 #[cfg(test)]
@@ -659,5 +682,53 @@ mod tests {
         assert_eq!(summaries[0].trace_id, trace_id);
         assert_eq!(summaries[0].event_count, 2);
         assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
+    }
+
+    #[test]
+    fn planning_trace_summaries_follow_recent_activity_order() {
+        let first_trace = PlanningTraceId::new();
+        let second_trace = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: first_trace.clone(),
+                    turn_index: 1,
+                    request: "first".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:first".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    },
+                },
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: second_trace.clone(),
+                    turn_index: 2,
+                    request: "second".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Action,
+                        instruction: Some("action:second:{}".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    },
+                },
+                ExecutionEvent::MessageMerged {
+                    trace_id: Some(first_trace.clone()),
+                    content: "first result".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let summaries = record.planning_trace_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].trace_id, second_trace);
+        assert_eq!(summaries[1].trace_id, first_trace);
     }
 }
