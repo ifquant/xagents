@@ -2,12 +2,12 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
-use xagents_core::{AgentProfile, SessionId};
+use xagents_core::{AgentProfile, PlanningTraceId, SessionId};
 use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
-use xagents_session::FileSessionStore;
+use xagents_session::{FileSessionStore, PlanningTraceRecord};
 use xagents_tools::BasicToolExecutor;
 
 #[derive(Parser)]
@@ -39,6 +39,10 @@ enum Commands {
     },
     Resume {
         session_id: String,
+    },
+    Trace {
+        session_id: String,
+        trace_id: Option<String>,
     },
     Schema,
 }
@@ -111,6 +115,29 @@ async fn main() -> Result<()> {
                 println!("context_summary={summary}");
             }
         }
+        Commands::Trace {
+            session_id,
+            trace_id,
+        } => {
+            let runtime = build_runtime(&cli.state_dir)?;
+            let session_id = SessionId(session_id);
+            let record = runtime.resume_session(&session_id).await?;
+            if let Some(trace_id) = trace_id {
+                let trace_id = PlanningTraceId(trace_id);
+                let trace = record
+                    .planning_trace(&trace_id)
+                    .ok_or_else(|| anyhow::anyhow!("trace {} not found", trace_id.0))?;
+                print_trace(&trace)?;
+            } else {
+                let traces = record.planning_traces();
+                println!("session_id={}", record.session_id.0);
+                println!("traces={}", traces.len());
+                for trace in traces {
+                    println!("trace_id={}", trace.trace_id.0);
+                    println!("trace_events={}", trace.events.len());
+                }
+            }
+        }
         Commands::Schema => {
             let bundle = export_schema_bundle();
             println!("{}", serde_json::to_string_pretty(&bundle)?);
@@ -140,4 +167,13 @@ fn build_runtime_for_profile(state_dir: &PathBuf, profile: &AgentProfile) -> Res
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {
     let path = AgentProfile::path_in(profiles_dir, profile_name);
     AgentProfile::load_from_path(path)
+}
+
+fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
+    println!("trace_id={}", trace.trace_id.0);
+    println!("events={}", trace.events.len());
+    for (index, event) in trace.events.iter().enumerate() {
+        println!("event[{index}]={}", serde_json::to_string(event)?);
+    }
+    Ok(())
 }

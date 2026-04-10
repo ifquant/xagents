@@ -1,9 +1,12 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use xagents_core::{ExecutionEvent, SessionCompaction, SessionId, SessionSnapshot};
+use xagents_core::{
+    ExecutionEvent, PlanningTraceId, SessionCompaction, SessionId, SessionSnapshot,
+};
 
 #[derive(Clone, Debug)]
 pub struct SessionRecord {
@@ -21,6 +24,12 @@ pub struct ResumedContext {
     pub active_events: Vec<ExecutionEvent>,
     pub turns_completed: u32,
     pub final_output: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanningTraceRecord {
+    pub trace_id: PlanningTraceId,
+    pub events: Vec<ExecutionEvent>,
 }
 
 impl ResumedContext {
@@ -67,6 +76,51 @@ impl SessionRecord {
             turns_completed,
             final_output,
         }
+    }
+
+    #[must_use]
+    pub fn planning_traces(&self) -> Vec<PlanningTraceRecord> {
+        let mut traces: BTreeMap<String, Vec<ExecutionEvent>> = BTreeMap::new();
+
+        for event in &self.events {
+            if let Some(trace_id) = planning_trace_id_for_event(event) {
+                traces
+                    .entry(trace_id.0.clone())
+                    .or_default()
+                    .push(event.clone());
+            }
+        }
+
+        traces
+            .into_iter()
+            .map(|(trace_id, events)| PlanningTraceRecord {
+                trace_id: PlanningTraceId(trace_id),
+                events,
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn planning_trace(&self, trace_id: &PlanningTraceId) -> Option<PlanningTraceRecord> {
+        self.planning_traces()
+            .into_iter()
+            .find(|trace| trace.trace_id == *trace_id)
+    }
+}
+
+fn planning_trace_id_for_event(event: &ExecutionEvent) -> Option<PlanningTraceId> {
+    match event {
+        ExecutionEvent::CoordinatorPlanned { trace_id, .. }
+        | ExecutionEvent::ToolCallRequested { trace_id, .. }
+        | ExecutionEvent::ToolCallApproved { trace_id, .. }
+        | ExecutionEvent::ToolCallDenied { trace_id, .. }
+        | ExecutionEvent::ToolCallStarted { trace_id, .. }
+        | ExecutionEvent::ToolCallStdoutChunk { trace_id, .. }
+        | ExecutionEvent::ToolCallCompleted { trace_id, .. }
+        | ExecutionEvent::ToolCallFailed { trace_id, .. }
+        | ExecutionEvent::MessageMerged { trace_id, .. } => trace_id.clone(),
+        ExecutionEvent::PlannerDecisionRecorded { trace_id, .. } => Some(trace_id.clone()),
+        _ => None,
     }
 }
 
@@ -288,5 +342,46 @@ mod tests {
                 .planner_prompt_for("next step")
                 .contains("new request: next step")
         );
+    }
+
+    #[test]
+    fn session_record_groups_events_by_planning_trace() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: trace_id.clone(),
+                    turn_index: 1,
+                    request: "look up docs".to_string(),
+                    decision: xagents_core::PlanDecision {
+                        path: xagents_core::PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    },
+                },
+                ExecutionEvent::CoordinatorPlanned {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 1,
+                    next_actor: xagents_core::AgentRole::Worker,
+                    instruction: "knowledge:docs".to_string(),
+                    reason: "test".to_string(),
+                },
+                ExecutionEvent::MessageMerged {
+                    trace_id: Some(trace_id.clone()),
+                    content: "knowledge placeholder".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        assert_eq!(trace.events.len(), 3);
     }
 }

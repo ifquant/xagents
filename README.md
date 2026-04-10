@@ -36,6 +36,7 @@
 - structured `PlanDecision` planner contract
 - planner decision events in the execution log
 - planning trace ids across planner and execution events
+- session-level planning trace replay API and CLI view
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -102,6 +103,18 @@ cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 
 ```bash
 cargo run -p xagents-cli -- resume <session-id>
+```
+
+查看某个 session 下的 planning traces：
+
+```bash
+cargo run -p xagents-cli -- trace <session-id>
+```
+
+查看某条 planning trace 的完整事件链：
+
+```bash
+cargo run -p xagents-cli -- trace <session-id> <trace-id>
 ```
 
 基于已有 session 继续执行：
