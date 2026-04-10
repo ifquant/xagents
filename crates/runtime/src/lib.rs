@@ -37,6 +37,19 @@ enum PlannedTurn {
     },
 }
 
+enum WorkerExecution {
+    Tool(ToolCall),
+    Model,
+    Knowledge {
+        query: String,
+    },
+    Action {
+        name: String,
+        payload: serde_json::Value,
+    },
+    PlaceholderTool(ToolCall),
+}
+
 #[derive(Clone, Debug)]
 struct CoordinatorTurn {
     prompt: String,
@@ -584,6 +597,15 @@ impl AgentRuntime {
         }
     }
 
+    fn parse_action_payload(raw: &str) -> serde_json::Value {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(trimmed).unwrap_or_else(|_| json!(trimmed))
+        }
+    }
+
     fn fallback_placeholder_tool_call(
         &self,
         input: &str,
@@ -634,6 +656,126 @@ impl AgentRuntime {
 
     fn resolve_brains_for_profile(&self, profile: &AgentProfile) -> Result<BrainProviders> {
         self.brain_registry.resolve_for_profile(profile)
+    }
+
+    fn resolve_worker_execution(
+        &self,
+        profile: &AgentProfile,
+        worker_prompt: &str,
+        worker_id: AgentId,
+        resumed_planner_prompt: Option<&str>,
+        resumed_active_event_count: Option<usize>,
+        brains: Option<&BrainProviders>,
+    ) -> Result<WorkerExecution> {
+        if let Some(tool_call) = self.parse_tool_call(worker_prompt, worker_id.clone()) {
+            return Ok(WorkerExecution::Tool(tool_call));
+        }
+
+        if let Some(query) = worker_prompt.strip_prefix("knowledge:") {
+            let query = query.trim();
+            if query.is_empty() {
+                return Err(anyhow!("knowledge prompt requires a non-empty query"));
+            }
+            if brains.is_some_and(|providers| !providers.knowledge.is_empty()) {
+                return Ok(WorkerExecution::Knowledge {
+                    query: query.to_string(),
+                });
+            }
+            return Err(anyhow!(
+                "profile `{}` does not provide a knowledge binding",
+                profile.name
+            ));
+        }
+
+        if let Some(rest) = worker_prompt.strip_prefix("action:") {
+            let mut parts = rest.splitn(2, ':');
+            let name = parts.next().unwrap_or_default().trim();
+            if name.is_empty() {
+                return Err(anyhow!("action prompt requires a non-empty action name"));
+            }
+            if brains.is_some_and(|providers| !providers.action.is_empty()) {
+                return Ok(WorkerExecution::Action {
+                    name: name.to_string(),
+                    payload: Self::parse_action_payload(parts.next().unwrap_or_default()),
+                });
+            }
+            return Err(anyhow!(
+                "profile `{}` does not provide an action binding",
+                profile.name
+            ));
+        }
+
+        if brains
+            .and_then(|providers| providers.model.as_ref())
+            .is_some()
+        {
+            return Ok(WorkerExecution::Model);
+        }
+
+        Ok(WorkerExecution::PlaceholderTool(
+            self.fallback_placeholder_tool_call(
+                worker_prompt,
+                worker_id,
+                resumed_planner_prompt,
+                resumed_active_event_count,
+            ),
+        ))
+    }
+
+    async fn execute_brain_call(
+        &self,
+        execution: &WorkerExecution,
+        profile: &AgentProfile,
+        brains: &BrainProviders,
+        worker_prompt: &str,
+        resumed_planner_prompt: Option<&str>,
+        resumed_active_event_count: Option<usize>,
+    ) -> Result<String> {
+        match execution {
+            WorkerExecution::Model => {
+                let messages = Self::worker_messages(
+                    worker_prompt,
+                    resumed_planner_prompt,
+                    resumed_active_event_count,
+                );
+                let model_provider = brains.model.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "profile `{}` does not provide a model binding",
+                        profile.name
+                    )
+                })?;
+                model_provider.complete(&messages, profile).await
+            }
+            WorkerExecution::Knowledge { query } => {
+                let provider = brains.knowledge.first().ok_or_else(|| {
+                    anyhow!(
+                        "profile `{}` does not provide a knowledge binding",
+                        profile.name
+                    )
+                })?;
+                let value = provider.retrieve(query, profile).await?;
+                Ok(match value {
+                    serde_json::Value::String(content) => content,
+                    other => serde_json::to_string_pretty(&other)?,
+                })
+            }
+            WorkerExecution::Action { name, payload } => {
+                let provider = brains.action.first().ok_or_else(|| {
+                    anyhow!(
+                        "profile `{}` does not provide an action binding",
+                        profile.name
+                    )
+                })?;
+                let value = provider.invoke(name, payload.clone(), profile).await?;
+                Ok(match value {
+                    serde_json::Value::String(content) => content,
+                    other => serde_json::to_string_pretty(&other)?,
+                })
+            }
+            WorkerExecution::Tool(_) | WorkerExecution::PlaceholderTool(_) => Err(anyhow!(
+                "brain execution requested for non-brain worker path"
+            )),
+        }
     }
 
     #[instrument(skip(self, profile))]
@@ -1018,28 +1160,36 @@ impl AgentRuntime {
                 )
                 .await?;
             }
-            let tool_call = self.parse_tool_call(&worker_prompt, worker_id.clone());
-            let resolved_brains = if tool_call.is_none() {
+            let parsed_tool_call = self.parse_tool_call(&worker_prompt, worker_id.clone());
+            let resolved_brains = if parsed_tool_call.is_none() {
                 Some(self.resolve_brains_for_profile(&profile)?)
             } else {
                 None
             };
-            if tool_call.is_none()
-                && resolved_brains
-                    .as_ref()
-                    .and_then(|brains| brains.model.as_ref())
-                    .is_some()
-            {
-                let messages = Self::worker_messages(
+            let worker_execution = self.resolve_worker_execution(
+                &profile,
+                &worker_prompt,
+                worker_id.clone(),
+                resumed_planner_prompt,
+                resumed_active_event_count,
+                resolved_brains.as_ref(),
+            )?;
+            if matches!(
+                worker_execution,
+                WorkerExecution::Model
+                    | WorkerExecution::Knowledge { .. }
+                    | WorkerExecution::Action { .. }
+            ) {
+                let completion = self.execute_brain_call(
+                    &worker_execution,
+                    &profile,
+                    resolved_brains
+                        .as_ref()
+                        .expect("brains should be resolved when no tool call is present"),
                     &worker_prompt,
                     resumed_planner_prompt,
                     resumed_active_event_count,
                 );
-                let model_provider = resolved_brains
-                    .expect("brains should be resolved when no tool call is present")
-                    .model
-                    .expect("model provider should be present");
-                let completion = model_provider.complete(&messages, &profile);
                 let completion_result =
                     timeout(Duration::from_secs(profile.timeout_secs), completion).await;
                 let mut should_continue = false;
@@ -1073,11 +1223,11 @@ impl AgentRuntime {
                         false
                     }
                     Ok(Err(error)) => {
-                        final_output = format!("model provider failed: {error}");
+                        final_output = format!("brain execution failed: {error}");
                         true
                     }
                     Err(_) => {
-                        final_output = "model provider timed out".to_string();
+                        final_output = "brain execution timed out".to_string();
                         true
                     }
                 };
@@ -1120,9 +1270,9 @@ impl AgentRuntime {
                         turn_index,
                         actor: AgentRole::Worker,
                         outcome: if failed {
-                            "model_failed".to_string()
+                            "brain_failed".to_string()
                         } else {
-                            "model_completed".to_string()
+                            "brain_completed".to_string()
                         },
                         continue_to_next: should_continue,
                     },
@@ -1135,14 +1285,14 @@ impl AgentRuntime {
                 }
                 continue;
             }
-            let tool_call = tool_call.unwrap_or_else(|| {
-                self.fallback_placeholder_tool_call(
-                    &worker_prompt,
-                    worker_id.clone(),
-                    resumed_planner_prompt,
-                    resumed_active_event_count,
-                )
-            });
+            let tool_call = match worker_execution {
+                WorkerExecution::Tool(tool_call) | WorkerExecution::PlaceholderTool(tool_call) => {
+                    tool_call
+                }
+                WorkerExecution::Model
+                | WorkerExecution::Knowledge { .. }
+                | WorkerExecution::Action { .. } => unreachable!(),
+            };
             self.persist_event(
                 &session_id,
                 &mut events,
@@ -1861,6 +2011,68 @@ mod tests {
             event,
             ExecutionEvent::MessageMerged { content } if content.contains("summarize the current workspace")
         )));
+    }
+
+    #[tokio::test]
+    async fn knowledge_prompt_uses_bound_knowledge_provider() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("knowledge.placeholder".to_string());
+
+        let handle = runtime
+            .start_task("knowledge:workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(
+            handle.final_output.trim(),
+            "knowledge placeholder for workspace layout"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_prompt_uses_bound_action_provider() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("action.placeholder".to_string());
+
+        let handle = runtime
+            .start_task(
+                "action:plan_step:{\"step\":\"inspect\"}".to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+
+        assert!(handle.final_output.contains("\"action\": \"plan_step\""));
+        assert!(handle.final_output.contains("\"step\": \"inspect\""));
+        assert!(handle.final_output.contains("\"status\": \"placeholder\""));
+    }
+
+    #[tokio::test]
+    async fn explicit_knowledge_prompt_fails_without_knowledge_binding() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let error = runtime
+            .start_task(
+                "knowledge:workspace layout".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect_err("knowledge prompt should fail without binding");
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not provide a knowledge binding")
+        );
     }
 
     #[tokio::test]

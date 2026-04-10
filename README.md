@@ -30,6 +30,7 @@
 - planner router binding registry
 - profile capability registry
 - natural-language worker path backed by model provider binding
+- explicit knowledge/action worker paths backed by brain bindings
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -191,7 +192,11 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `ActionProvider`
 - `BrainRegistry`
 
-当前内置 binding 仍然只是 placeholder，但 runtime 已经会在非工具前缀输入时优先解析 `model` binding，并调用 provider，而不是一律回退到 shell placeholder。
+当前内置 binding 仍然只是 placeholder，但 runtime 已经会消费三类 binding：
+
+- 非工具前缀输入优先走 `model` binding
+- `knowledge:<query>` 走 `knowledge` binding
+- `action:<name>:<json>` 走 `action` binding
 
 ## Profile 装配
 
@@ -248,6 +253,8 @@ worker 当前对 profile binding 的消费方式是：
 
 - 工具前缀输入走 tool path
 - 非工具前缀输入优先走 model provider path
+- `knowledge:<query>` 显式走 knowledge provider path
+- `action:<name>:<json>` 显式走 action provider path
 - 只有 profile 没有 model binding 时，才回退到 placeholder tool path
 
 ## 推荐阅读顺序
@@ -266,6 +273,6 @@ worker 当前对 profile binding 的消费方式是：
 
 1. 在 `planner_router_binding` 之上接入更真实的 profile-aware 或 model-backed router/provider
 2. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
-3. 把 knowledge / action binding 也接进 runtime 的正式执行链路，而不是只停留在装配层
+3. 给 knowledge / action path 补上更真实的 planner/coordinator 消费方式，而不是只靠显式前缀触发
 4. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 5. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI
