@@ -2,7 +2,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use xagents_core::{AgentProfile, SessionId};
 use xagents_protocol::export_schema_bundle;
-use xagents_runtime::{AgentRuntime, HistoryWindowCompactionHook, StaticPermissionGate};
+use xagents_runtime::{
+    AgentRuntime, HistoryWindowCompactionHook, PlannerRouterRegistry, StaticPermissionGate,
+};
 use xagents_session::FileSessionStore;
 use xagents_tools::BasicToolExecutor;
 use std::path::PathBuf;
@@ -124,8 +126,9 @@ fn build_runtime(state_dir: &PathBuf) -> Result<AgentRuntime> {
 }
 
 fn build_runtime_for_profile(state_dir: &PathBuf, profile: &AgentProfile) -> Result<AgentRuntime> {
+    let registry = PlannerRouterRegistry::with_builtins();
     Ok(build_runtime(state_dir)?
-        .with_planner_router(AgentRuntime::planner_router_for_profile(profile)))
+        .with_planner_router(AgentRuntime::planner_router_for_profile(profile, &registry)?))
 }
 
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {

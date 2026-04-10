@@ -27,6 +27,7 @@
 - resumed coordinator routing heuristic
 - planner router extension point
 - profile-based planner router selection
+- planner router binding registry
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -220,12 +221,12 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 当前任务是否允许派生 worker
 - 失败后是否需要 critic 介入
 - 一个任务最多允许产生多少个子 agent
-- resumed coordinator 默认使用哪种 `planner_router`
+- resumed coordinator 默认使用哪种 `planner_router_binding`
 
 当前内置 router 选择有：
 
-- `Heuristic`
-- `Disabled`
+- `heuristic`
+- `disabled`
 
 ## 推荐阅读顺序
 
@@ -241,6 +242,6 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 当前最合理的后续工作是：
 
-1. 把 `planner_router` 从当前两档配置升级为更真实的 profile-aware 或 model-backed planner 绑定
+1. 在 `planner_router_binding` 之上接入更真实的 profile-aware 或 model-backed router/provider
 2. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 3. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

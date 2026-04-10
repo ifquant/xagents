@@ -166,19 +166,13 @@ pub struct AgentProfile {
     pub name: String,
     pub role_policy: Vec<AgentRole>,
     pub sub_agent_policy: SubAgentPolicy,
-    pub planner_router: PlannerRouterKind,
+    pub planner_router_binding: String,
     pub tool_allowlist: Vec<String>,
     pub brain_bindings: Vec<String>,
     pub budget: ExecutionBudget,
     pub timeout_secs: u64,
     pub result_schema: String,
     pub permission_policy: PermissionPolicy,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum PlannerRouterKind {
-    Disabled,
-    Heuristic,
 }
 
 impl AgentProfile {
@@ -188,7 +182,7 @@ impl AgentProfile {
             name: "coding-default".to_string(),
             role_policy: vec![AgentRole::Coordinator, AgentRole::Worker, AgentRole::Critic],
             sub_agent_policy: SubAgentPolicy::default(),
-            planner_router: PlannerRouterKind::Heuristic,
+            planner_router_binding: "heuristic".to_string(),
             tool_allowlist: vec![
                 "shell".to_string(),
                 "filesystem".to_string(),
@@ -219,7 +213,7 @@ impl AgentProfile {
                 critic_review_mode: CriticReviewMode::Never,
                 max_children_per_task: 0,
             },
-            planner_router: PlannerRouterKind::Disabled,
+            planner_router_binding: "disabled".to_string(),
             tool_allowlist: Vec::new(),
             brain_bindings: vec!["knowledge.placeholder".to_string()],
             budget: ExecutionBudget::default(),

@@ -1,14 +1,15 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, PlannerRouterKind, SessionCompaction, SessionId, SessionSnapshot, TaskId,
-    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
+    ExecutionState, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
@@ -99,6 +100,8 @@ pub trait PlannerRouter: Send + Sync {
     ) -> Option<String>;
 }
 
+type PlannerRouterFactory = fn() -> Arc<dyn PlannerRouter>;
+
 #[derive(Default)]
 pub struct StaticPermissionGate;
 
@@ -107,6 +110,33 @@ pub struct HeuristicPlannerRouter;
 
 #[derive(Default)]
 pub struct DisabledPlannerRouter;
+
+#[derive(Clone, Default)]
+pub struct PlannerRouterRegistry {
+    factories: HashMap<String, PlannerRouterFactory>,
+}
+
+impl PlannerRouterRegistry {
+    #[must_use]
+    pub fn with_builtins() -> Self {
+        let mut registry = Self::default();
+        registry.register("heuristic", || Arc::new(HeuristicPlannerRouter));
+        registry.register("disabled", || Arc::new(DisabledPlannerRouter));
+        registry
+    }
+
+    pub fn register(&mut self, name: &str, factory: PlannerRouterFactory) {
+        self.factories.insert(name.to_string(), factory);
+    }
+
+    pub fn resolve(&self, binding: &str) -> Result<Arc<dyn PlannerRouter>> {
+        let factory = self
+            .factories
+            .get(binding)
+            .ok_or_else(|| anyhow!("unknown planner router binding `{binding}`"))?;
+        Ok(factory())
+    }
+}
 
 #[derive(Default)]
 pub struct NoopCompactionHook;
@@ -302,11 +332,11 @@ impl AgentRuntime {
     }
 
     #[must_use]
-    pub fn planner_router_for_profile(profile: &AgentProfile) -> Arc<dyn PlannerRouter> {
-        match profile.planner_router {
-            PlannerRouterKind::Disabled => Arc::new(DisabledPlannerRouter),
-            PlannerRouterKind::Heuristic => Arc::new(HeuristicPlannerRouter),
-        }
+    pub fn planner_router_for_profile(
+        profile: &AgentProfile,
+        registry: &PlannerRouterRegistry,
+    ) -> Result<Arc<dyn PlannerRouter>> {
+        registry.resolve(&profile.planner_router_binding)
     }
 
     #[must_use]
@@ -1647,11 +1677,14 @@ mod tests {
     async fn disabled_profile_router_skips_resumed_heuristic_routing() {
         let dir = tempdir().expect("tempdir");
         let mut disabled_router_profile = AgentProfile::coding_default();
-        disabled_router_profile.planner_router = PlannerRouterKind::Disabled;
+        disabled_router_profile.planner_router_binding = "disabled".to_string();
+        let registry = PlannerRouterRegistry::with_builtins();
         let runtime = runtime_for(&dir)
             .with_planner_router(AgentRuntime::planner_router_for_profile(
                 &disabled_router_profile,
-            ));
+                &registry,
+            )
+            .expect("resolve planner router"));
         let initial = runtime
             .start_task(
                 "shell:printf 'first run\\n'".to_string(),
@@ -1681,5 +1714,13 @@ mod tests {
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "repeat last output"
         )));
+    }
+
+    #[test]
+    fn planner_router_registry_resolves_builtin_binding() {
+        let registry = PlannerRouterRegistry::with_builtins();
+        assert!(registry.resolve("heuristic").is_ok());
+        assert!(registry.resolve("disabled").is_ok());
+        assert!(registry.resolve("missing").is_err());
     }
 }
