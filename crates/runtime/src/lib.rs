@@ -728,21 +728,50 @@ impl AgentRuntime {
                     CriticReviewMode::Always => true,
                 };
 
-                if should_spawn_critic
-                    && Self::can_spawn_child(profile, 0)
-                    && Self::can_spawn_more_children(profile, spawned_children)
-                {
-                    return Some(CoordinatorDecision {
-                        next_turn: PlannedTurn::Critic {
-                            prompt: observation.originating_request.clone(),
-                        },
-                        reason: format!("review failure `{}`", observation.error_message),
-                        planner_decision: None,
-                        planning_trace_id: None,
-                    });
+                if should_spawn_critic {
+                    if Self::can_spawn_child(profile, 0)
+                        && Self::can_spawn_more_children(profile, spawned_children)
+                    {
+                        return Some(CoordinatorDecision {
+                            next_turn: PlannedTurn::Critic {
+                                prompt: observation.originating_request.clone(),
+                            },
+                            reason: format!("review failure `{}`", observation.error_message),
+                            planner_decision: None,
+                            planning_trace_id: None,
+                        });
+                    }
+                    return None;
                 }
 
-                None
+                let failure_request = serde_json::to_string(observation).ok()?;
+                let routed = self
+                    .planner_router
+                    .route_request(&failure_request, None, profile, resolved_brains.as_ref())
+                    .await;
+                routed.and_then(|decision| {
+                    let routed_prompt =
+                        Self::routed_prompt_from_decision(&failure_request, &decision);
+                    if routed_prompt == observation.originating_request {
+                        return None;
+                    }
+                    let planning_trace_id = PlanningTraceId::new();
+                    Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Worker {
+                            prompt: routed_prompt.clone(),
+                            source_request: routed_prompt.clone(),
+                            resumed_planner_prompt: None,
+                            resumed_active_event_count: None,
+                            planning_trace_id: Some(planning_trace_id.clone()),
+                        },
+                        reason: format!(
+                            "replan after {} failure; confidence={:.2}; reason={}",
+                            observation.failure_kind, decision.confidence, decision.reason
+                        ),
+                        planner_decision: Some(decision),
+                        planning_trace_id: Some(planning_trace_id),
+                    })
+                })
             }
             CoordinatorObservation::BrainSuccess {
                 originating_prompt,
@@ -2308,6 +2337,21 @@ mod tests {
                     1.0,
                     json!({ "source": "brain-success" }),
                 ))
+            } else if serde_json::from_str::<ToolFailureObservation>(request)
+                .ok()
+                .is_some_and(|obs| {
+                    obs.failure_kind == "tool"
+                        && obs.originating_request == "shell:false"
+                        && obs.error_message.contains("tool execution failed")
+                })
+            {
+                Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'tool failure recovery\\n'".to_string()),
+                    "test failure replanning route",
+                    1.0,
+                    json!({ "source": "tool-failure" }),
+                ))
             } else {
                 None
             }
@@ -3072,6 +3116,33 @@ mod tests {
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. }
                 if instruction == "shell:printf 'follow-up tool\\n'"
+        )));
+    }
+
+    #[tokio::test]
+    async fn tool_failure_can_trigger_replanning_when_critic_is_disabled() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = AgentProfile::coding_default();
+        profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
+
+        let handle = runtime
+            .start_task("shell:false".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "tool failure recovery");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'tool failure recovery\\n'"
+                    && reason.contains("replan after tool failure")
         )));
     }
 
