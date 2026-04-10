@@ -490,6 +490,8 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 当 profile 不要求 `critic` 审查时，runtime 现在也会尝试把 `ToolFailureObservation` 重新交给 planner 做一次 failure-aware follow-up，而不是默认直接停在失败分支。
 
+同样地，当 profile 要求 review，但 `critic` 因为 child budget / depth 约束无法参与时，`ReviewObservation` 现在也会回落到 planner follow-up，而不是被静默丢掉。
+
 这一步又补了一层更保守的停止策略：
 
 - worker 会同时保留 `prompt` 和 `source_request`
