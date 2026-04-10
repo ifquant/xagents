@@ -252,16 +252,28 @@ impl AgentRuntime {
                 active_event_count,
                 prior_turns_completed,
                 planner_prompt,
-            } => Some(CoordinatorDecision {
-                next_turn: PlannedTurn::Worker {
-                    prompt: turn.prompt.clone(),
-                    resumed_planner_prompt: Some(planner_prompt.clone()),
-                    resumed_active_event_count: Some(*active_event_count),
-                },
-                reason: format!(
-                    "dispatch resumed worker turn with rebuilt planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
-                ),
-            }),
+            } => {
+                let routed_prompt = self
+                    .plan_resumed_worker_prompt(&turn.prompt, planner_prompt)
+                    .unwrap_or_else(|| turn.prompt.clone());
+                let reason = if routed_prompt == turn.prompt {
+                    format!(
+                        "dispatch resumed worker turn with rebuilt planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                    )
+                } else {
+                    format!(
+                        "route resumed request via planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                    )
+                };
+                Some(CoordinatorDecision {
+                    next_turn: PlannedTurn::Worker {
+                        prompt: routed_prompt,
+                        resumed_planner_prompt: Some(planner_prompt.clone()),
+                        resumed_active_event_count: Some(*active_event_count),
+                    },
+                    reason,
+                })
+            }
             CoordinatorObservation::ToolSuccess {
                 originating_prompt,
                 tool_name,
@@ -341,6 +353,62 @@ impl AgentRuntime {
 
     fn shell_escape_single_quoted(input: &str) -> String {
         input.replace('\'', "'\"'\"'")
+    }
+
+    fn planner_prompt_line<'a>(planner_prompt: &'a str, prefix: &str) -> Option<&'a str> {
+        planner_prompt
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "none")
+    }
+
+    fn plan_resumed_worker_prompt(&self, request: &str, planner_prompt: &str) -> Option<String> {
+        if request.contains(':') {
+            return None;
+        }
+
+        let normalized = request.trim();
+        let lower = normalized.to_ascii_lowercase();
+
+        if let Some(term) = lower
+            .strip_prefix("search for ")
+            .or_else(|| lower.strip_prefix("find "))
+        {
+            let term = term.trim();
+            if !term.is_empty() {
+                return Some(format!("search:{term}:."));
+            }
+        }
+
+        if let Some(path) = lower
+            .strip_prefix("read ")
+            .or_else(|| lower.strip_prefix("open "))
+        {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(format!("fs:read:{path}"));
+            }
+        }
+
+        if let Some(path) = lower.strip_prefix("list ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                return Some(format!("fs:list:{path}"));
+            }
+        }
+
+        if matches!(
+            lower.as_str(),
+            "repeat last output" | "show last output" | "what was the last output"
+        ) {
+            if let Some(last_output) = Self::planner_prompt_line(planner_prompt, "last final output:") {
+                let escaped = Self::shell_escape_single_quoted(last_output);
+                return Some(format!("shell:printf '{escaped}\\n'"));
+            }
+        }
+
+        None
     }
 
     fn build_tool_call(
@@ -1430,6 +1498,40 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerPromptPrepared { preview, .. } if preview == "resumed planner prompt"
+        )));
+    }
+
+    #[tokio::test]
+    async fn resumed_plain_text_request_can_route_to_last_output_tool_plan() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let initial = runtime
+            .start_task(
+                "shell:printf 'first run\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        let continued = runtime
+            .continue_session(
+                initial.session_id.clone(),
+                "repeat last output".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert_eq!(continued.final_output.trim(), "first run");
+
+        let resumed = runtime
+            .resume_session(&initial.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction.starts_with("shell:printf 'first run")
         )));
     }
 }
