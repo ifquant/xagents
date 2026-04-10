@@ -271,6 +271,12 @@ pub enum ExecutionEvent {
     SessionResumed {
         session_id: SessionId,
     },
+    ContextWindowRestored {
+        active_events_from_seq: u64,
+        active_event_count: u32,
+        summary_present: bool,
+        turns_completed: u32,
+    },
     AgentSpawned {
         agent_id: AgentId,
         role: AgentRole,
@@ -352,6 +358,8 @@ impl ExecutionState {
     pub fn transition(&self, event: &ExecutionEvent) -> Self {
         match event {
             ExecutionEvent::SessionStarted { .. }
+            | ExecutionEvent::SessionResumed { .. }
+            | ExecutionEvent::ContextWindowRestored { .. }
             | ExecutionEvent::AgentSpawned { .. }
             | ExecutionEvent::TurnStarted { .. }
             | ExecutionEvent::CoordinatorPlanned { .. }
@@ -375,7 +383,6 @@ impl ExecutionState {
             | ExecutionEvent::BudgetExhausted { .. } => Self::Failed,
             ExecutionEvent::SessionCompleted { .. } => Self::Completed,
             ExecutionEvent::SessionTimedOut => Self::TimedOut,
-            ExecutionEvent::SessionResumed { .. } => Self::Running,
             ExecutionEvent::ToolCallCompleted { .. } => Self::Running,
         }
     }

@@ -21,6 +21,7 @@
 - compaction hook 与 compaction artifact 落盘
 - active history window 恢复边界
 - resumed context 重建接口
+- session continue 执行入口
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -89,6 +90,12 @@ cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 cargo run -p xagents-cli -- resume <session-id>
 ```
 
+基于已有 session 继续执行：
+
+```bash
+cargo run -p xagents-cli -- continue <session-id> "shell:printf 'next turn\n'"
+```
+
 导出 schema：
 
 ```bash
@@ -155,6 +162,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 周期性 snapshot
 - compaction artifact 独立落盘
 - `resume(session_id)` 回放和恢复
+- `continue_session(session_id, input, profile)` 会在同一 session 上继续追加执行
 - snapshot 会记录 `turns_completed`
 - snapshot 会记录 `last_compaction_seq`
 - `resume` 会同时返回完整事件流和 compaction 后的 `active_events`
@@ -218,6 +226,6 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 当前最合理的后续工作是：
 
-1. 把 `resume_context` 真正接进 coordinator / planner 的下一轮执行入口
+1. 让 coordinator 在 resumed turn 中真正消费 `context_summary` 和 active window，而不是只记录恢复边界
 2. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 3. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

@@ -38,6 +38,11 @@ struct CoordinatorTurn {
 #[derive(Clone, Debug)]
 enum CoordinatorObservation {
     InitialInput,
+    ResumedInput {
+        summary_present: bool,
+        active_event_count: usize,
+        prior_turns_completed: u32,
+    },
     ToolSuccess {
         originating_prompt: String,
         tool_name: String,
@@ -235,6 +240,18 @@ impl AgentRuntime {
                 },
                 reason: "dispatch initial worker turn".to_string(),
             }),
+            CoordinatorObservation::ResumedInput {
+                summary_present,
+                active_event_count,
+                prior_turns_completed,
+            } => Some(CoordinatorDecision {
+                next_turn: PlannedTurn::Worker {
+                    prompt: turn.prompt.clone(),
+                },
+                reason: format!(
+                    "dispatch resumed worker turn with summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                ),
+            }),
             CoordinatorObservation::ToolSuccess {
                 originating_prompt,
                 tool_name,
@@ -356,28 +373,105 @@ impl AgentRuntime {
     pub async fn start_task(&self, input: String, profile: AgentProfile) -> Result<SessionHandle> {
         let session_id = SessionId::new();
         let task_id = TaskId::new();
+        self
+            .run_session(
+                session_id,
+                task_id,
+                input,
+                profile,
+                Vec::new(),
+                None,
+                0,
+            )
+            .await
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn continue_session(
+        &self,
+        session_id: SessionId,
+        input: String,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
+        let record = self.session_store.resume(&session_id).await?;
+        let context = record.resumed_context();
+        let task_id = record
+            .latest_snapshot
+            .as_ref()
+            .map_or_else(TaskId::new, |snapshot| snapshot.task_id.clone());
+        self.run_session(
+            session_id,
+            task_id,
+            input,
+            profile,
+            record.events,
+            Some(context.clone()),
+            context.turns_completed,
+        )
+        .await
+    }
+
+    async fn run_session(
+        &self,
+        session_id: SessionId,
+        task_id: TaskId,
+        input: String,
+        profile: AgentProfile,
+        mut events: Vec<ExecutionEvent>,
+        resumed_context: Option<ResumedContext>,
+        initial_turns_completed: u32,
+    ) -> Result<SessionHandle> {
         let coordinator_id = AgentId::new();
         let worker_id = AgentId::new();
-        let mut events = Vec::new();
         let mut spawned_children = 0_u8;
         let mut tool_calls_used = 0_u32;
-        let mut turns_completed = 0_u32;
+        let mut turns_completed = initial_turns_completed;
+        let initial_observation = if let Some(context) = &resumed_context {
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::SessionResumed {
+                        session_id: session_id.clone(),
+                    },
+                )
+                .await?;
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::ContextWindowRestored {
+                        active_events_from_seq: context.active_window_start_seq,
+                        active_event_count: context.active_events.len() as u32,
+                        summary_present: context.summary.is_some(),
+                        turns_completed: context.turns_completed,
+                    },
+                )
+                .await?;
+            CoordinatorObservation::ResumedInput {
+                summary_present: context.summary.is_some(),
+                active_event_count: context.active_events.len(),
+                prior_turns_completed: context.turns_completed,
+            }
+        } else {
+            self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::SessionStarted {
+                        session_id: session_id.clone(),
+                        task_id: task_id.clone(),
+                        input: input.clone(),
+                    },
+                )
+                .await?;
+            CoordinatorObservation::InitialInput
+        };
         let mut turn_queue = VecDeque::from([PlannedTurn::Coordinator(CoordinatorTurn {
             prompt: input.clone(),
-            observation: CoordinatorObservation::InitialInput,
+            observation: initial_observation,
         })]);
 
-        self
-            .persist_event(
-                &session_id,
-                &mut events,
-                ExecutionEvent::SessionStarted {
-                    session_id: session_id.clone(),
-                    task_id: task_id.clone(),
-                    input: input.clone(),
-                },
-            )
-            .await?;
         self
             .persist_event(
                 &session_id,
@@ -1183,5 +1277,49 @@ mod tests {
             .as_deref()
             .expect("summary")
             .contains("pre-compaction events active"));
+    }
+
+    #[tokio::test]
+    async fn continue_session_reuses_context_and_turn_counter() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let first = runtime
+            .start_task(
+                "shell:printf 'first run\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start first task");
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "shell:printf 'second run\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert_eq!(second.session_id, first.session_id);
+        assert_eq!(second.final_output.trim(), "second run");
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionResumed { .. }
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ContextWindowRestored {
+                summary_present,
+                turns_completed,
+                ..
+            } if !summary_present && *turns_completed == 2
+        )));
+        let snapshot = resumed.latest_snapshot.expect("snapshot");
+        assert!(snapshot.turns_completed >= 4);
     }
 }

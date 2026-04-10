@@ -29,6 +29,12 @@ enum Commands {
         profile: String,
         input: String,
     },
+    Continue {
+        session_id: String,
+        #[arg(long, default_value = "coding-default")]
+        profile: String,
+        input: String,
+    },
     Resume {
         session_id: String,
     },
@@ -50,6 +56,20 @@ async fn main() -> Result<()> {
             let runtime = build_runtime(&cli.state_dir)?;
             let profile = load_profile(&cli.profiles_dir, &profile)?;
             let handle = runtime.start_task(input, profile).await?;
+            println!("session_id={}", handle.session_id.0);
+            println!("state={:?}", handle.state);
+            println!("{}", handle.final_output);
+        }
+        Commands::Continue {
+            session_id,
+            profile,
+            input,
+        } => {
+            let runtime = build_runtime(&cli.state_dir)?;
+            let profile = load_profile(&cli.profiles_dir, &profile)?;
+            let handle = runtime
+                .continue_session(SessionId(session_id), input, profile)
+                .await?;
             println!("session_id={}", handle.session_id.0);
             println!("state={:?}", handle.state);
             println!("{}", handle.final_output);
