@@ -316,6 +316,21 @@ worker 当前对 profile binding 的消费方式是：
 - `ToolCallRequested` / `ToolCallStarted` / `ToolCallCompleted` / `ToolCallFailed`
 - `MessageMerged`
 
+`session` 层现在还会在写入事件时同步维护一个按 session 落盘的 trace summary 索引：
+
+- `trace-summaries/<session-id>.json`
+
+这个索引目前只保存最小浏览信息：
+
+- `trace_id`
+- `request`
+- `path`
+- `instruction`
+- `outcome`
+- `event_count`
+
+这样 `xagents trace <session-id>` 不需要每次都先全量扫描事件流才能列出有用摘要；如果旧 session 还没有这个索引文件，`session` crate 仍然会回退到事件流重建 summary，保持兼容。
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -330,8 +345,8 @@ worker 当前对 profile binding 的消费方式是：
 
 当前最合理的后续工作是：
 
-1. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
-2. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
-3. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由
-4. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
-5. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI
+1. 把 trace summary 索引继续推进成可过滤/排序的二级索引，而不是只做最小列表缓存
+2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
+3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
+4. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由
+5. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略

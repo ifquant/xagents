@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::fs;
@@ -16,6 +17,7 @@ pub struct SessionRecord {
     pub active_events: Vec<ExecutionEvent>,
     pub latest_snapshot: Option<SessionSnapshot>,
     pub latest_compaction: Option<SessionCompaction>,
+    pub planning_trace_summaries: Vec<PlanningTraceSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -33,7 +35,7 @@ pub struct PlanningTraceRecord {
     pub events: Vec<ExecutionEvent>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlanningTraceSummary {
     pub trace_id: PlanningTraceId,
     pub request: Option<String>,
@@ -120,71 +122,73 @@ impl SessionRecord {
 
     #[must_use]
     pub fn planning_trace_summaries(&self) -> Vec<PlanningTraceSummary> {
-        self.planning_traces()
-            .into_iter()
-            .map(|trace| PlanningTraceSummary::from_trace(&trace))
-            .collect()
+        if self.planning_trace_summaries.is_empty() {
+            self.planning_traces()
+                .into_iter()
+                .map(|trace| PlanningTraceSummary::from_trace(&trace))
+                .collect()
+        } else {
+            self.planning_trace_summaries.clone()
+        }
     }
 }
 
 impl PlanningTraceSummary {
     #[must_use]
     pub fn from_trace(trace: &PlanningTraceRecord) -> Self {
-        let mut request = None;
-        let mut path = None;
-        let mut instruction = None;
-        let mut outcome = None;
+        let mut summary = Self {
+            trace_id: trace.trace_id.clone(),
+            request: None,
+            path: None,
+            instruction: None,
+            outcome: None,
+            event_count: 0,
+        };
 
         for event in &trace.events {
-            match event {
-                ExecutionEvent::PlannerDecisionRecorded {
-                    request: trace_request,
-                    decision,
-                    ..
-                } => {
-                    if request.is_none() {
-                        request = Some(trace_request.clone());
-                    }
-                    if path.is_none() {
-                        path = Some(decision.path.clone());
-                    }
-                    if instruction.is_none() {
-                        instruction = decision.instruction.clone();
-                    }
-                }
-                ExecutionEvent::CoordinatorPlanned {
-                    instruction: planned_instruction,
-                    ..
-                } => {
-                    if instruction.is_none() {
-                        instruction = Some(planned_instruction.clone());
-                    }
-                }
-                ExecutionEvent::ToolCallCompleted { .. } => {
-                    outcome = Some("tool_completed".to_string());
-                }
-                ExecutionEvent::ToolCallFailed { .. } => {
-                    outcome = Some("tool_failed".to_string());
-                }
-                ExecutionEvent::ToolCallDenied { .. } => {
-                    outcome = Some("tool_denied".to_string());
-                }
-                ExecutionEvent::MessageMerged { .. } => {
-                    if outcome.is_none() {
-                        outcome = Some("message_merged".to_string());
-                    }
-                }
-                _ => {}
-            }
+            summary.apply_event(event);
         }
 
-        Self {
-            trace_id: trace.trace_id.clone(),
-            request,
-            path,
-            instruction,
-            outcome,
-            event_count: trace.events.len(),
+        summary
+    }
+
+    fn apply_event(&mut self, event: &ExecutionEvent) {
+        self.event_count += 1;
+
+        match event {
+            ExecutionEvent::PlannerDecisionRecorded {
+                request, decision, ..
+            } => {
+                if self.request.is_none() {
+                    self.request = Some(request.clone());
+                }
+                if self.path.is_none() {
+                    self.path = Some(decision.path.clone());
+                }
+                if self.instruction.is_none() {
+                    self.instruction = decision.instruction.clone();
+                }
+            }
+            ExecutionEvent::CoordinatorPlanned { instruction, .. } => {
+                if self.instruction.is_none() {
+                    self.instruction = Some(instruction.clone());
+                }
+            }
+            ExecutionEvent::ToolCallCompleted { .. } => {
+                self.outcome = Some("tool_completed".to_string());
+            }
+            ExecutionEvent::ToolCallFailed { .. } => {
+                self.outcome = Some("tool_failed".to_string());
+            }
+            ExecutionEvent::ToolCallDenied { .. } => {
+                self.outcome = Some("tool_denied".to_string());
+            }
+            ExecutionEvent::MessageMerged { .. } => {
+                if self.outcome.is_none() {
+                    self.outcome = Some("message_merged".to_string());
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -240,6 +244,65 @@ impl FileSessionStore {
         self.base_dir.join("compactions").join(&session_id.0)
     }
 
+    fn trace_summaries_path(&self, session_id: &SessionId) -> PathBuf {
+        self.base_dir
+            .join("trace-summaries")
+            .join(format!("{}.json", session_id.0))
+    }
+
+    async fn load_trace_summary_index(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<PlanningTraceSummary>>> {
+        let path = self.trace_summaries_path(session_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+
+        let data = fs::read_to_string(&path).await?;
+        let summaries = serde_json::from_str(&data).context("invalid trace summary index")?;
+        Ok(Some(summaries))
+    }
+
+    async fn update_trace_summary_index(
+        &self,
+        session_id: &SessionId,
+        event: &ExecutionEvent,
+    ) -> Result<()> {
+        let Some(trace_id) = planning_trace_id_for_event(event) else {
+            return Ok(());
+        };
+
+        let path = self.trace_summaries_path(session_id);
+        let mut summaries = self
+            .load_trace_summary_index(session_id)
+            .await?
+            .unwrap_or_default();
+
+        if let Some(summary) = summaries
+            .iter_mut()
+            .find(|summary| summary.trace_id == trace_id)
+        {
+            summary.apply_event(event);
+        } else {
+            let mut summary = PlanningTraceSummary {
+                trace_id,
+                request: None,
+                path: None,
+                instruction: None,
+                outcome: None,
+                event_count: 0,
+            };
+            summary.apply_event(event);
+            summaries.push(summary);
+        }
+
+        Self::ensure_parent(&path).await?;
+        let data = serde_json::to_vec_pretty(&summaries)?;
+        fs::write(path, data).await?;
+        Ok(())
+    }
+
     async fn ensure_parent(path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
@@ -261,6 +324,7 @@ impl SessionStore for FileSessionStore {
         let line = serde_json::to_string(event)?;
         file.write_all(line.as_bytes()).await?;
         file.write_all(b"\n").await?;
+        self.update_trace_summary_index(session_id, event).await?;
         Ok(())
     }
 
@@ -350,12 +414,28 @@ impl SessionStore for FileSessionStore {
             events.clone()
         };
 
+        let planning_trace_summaries =
+            if let Some(summaries) = self.load_trace_summary_index(session_id).await? {
+                summaries
+            } else {
+                SessionRecord {
+                    session_id: session_id.clone(),
+                    events: events.clone(),
+                    active_events: active_events.clone(),
+                    latest_snapshot: latest_snapshot.clone(),
+                    latest_compaction: latest_compaction.clone(),
+                    planning_trace_summaries: Vec::new(),
+                }
+                .planning_trace_summaries()
+            };
+
         Ok(SessionRecord {
             session_id: session_id.clone(),
             events,
             active_events,
             latest_snapshot,
             latest_compaction,
+            planning_trace_summaries,
         })
     }
 }
@@ -364,7 +444,7 @@ impl SessionStore for FileSessionStore {
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    use xagents_core::{ExecutionState, TaskId};
+    use xagents_core::{AgentRole, ExecutionState, PlanDecision, TaskId};
 
     #[tokio::test]
     async fn append_and_resume_round_trip() {
@@ -418,6 +498,7 @@ mod tests {
         assert_eq!(context.active_events.len(), 1);
         assert_eq!(context.turns_completed, 1);
         assert_eq!(context.summary.as_deref(), Some("summary"));
+        assert!(resumed.planning_trace_summaries.is_empty());
         assert!(
             context
                 .planner_prompt_for("next step")
@@ -458,6 +539,7 @@ mod tests {
             active_events: Vec::new(),
             latest_snapshot: None,
             latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
         };
 
         let trace = record
@@ -473,6 +555,109 @@ mod tests {
             Some(xagents_core::PlannedExecutionPath::Knowledge)
         );
         assert_eq!(summaries[0].instruction.as_deref(), Some("knowledge:docs"));
+        assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
+    }
+
+    #[tokio::test]
+    async fn append_persists_trace_summary_index() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let trace_id = PlanningTraceId::new();
+
+        let events = [
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id: trace_id.clone(),
+                turn_index: 1,
+                request: "look up docs".to_string(),
+                decision: PlanDecision {
+                    path: PlannedExecutionPath::Knowledge,
+                    instruction: Some("knowledge:docs".to_string()),
+                    reason: "test".to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({}),
+                },
+            },
+            ExecutionEvent::CoordinatorPlanned {
+                trace_id: Some(trace_id.clone()),
+                turn_index: 1,
+                next_actor: AgentRole::Worker,
+                instruction: "knowledge:docs".to_string(),
+                reason: "test".to_string(),
+            },
+            ExecutionEvent::MessageMerged {
+                trace_id: Some(trace_id.clone()),
+                content: "knowledge placeholder".to_string(),
+            },
+        ];
+
+        for event in &events {
+            store.append(&session_id, event).await.expect("append");
+        }
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.planning_trace_summaries.len(), 1);
+        let summary = &resumed.planning_trace_summaries[0];
+        assert_eq!(summary.trace_id, trace_id);
+        assert_eq!(summary.request.as_deref(), Some("look up docs"));
+        assert_eq!(summary.path, Some(PlannedExecutionPath::Knowledge));
+        assert_eq!(summary.instruction.as_deref(), Some("knowledge:docs"));
+        assert_eq!(summary.outcome.as_deref(), Some("message_merged"));
+        assert_eq!(summary.event_count, 3);
+    }
+
+    #[tokio::test]
+    async fn resume_falls_back_when_trace_summary_index_is_missing() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: session_id.clone(),
+            events: vec![
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: trace_id.clone(),
+                    turn_index: 1,
+                    request: "look up docs".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    },
+                },
+                ExecutionEvent::MessageMerged {
+                    trace_id: Some(trace_id.clone()),
+                    content: "knowledge placeholder".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let events_path = store.events_path(&session_id);
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("ensure parent");
+        let lines = record
+            .events
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("serialize events")
+            .join("\n");
+        fs::write(&events_path, format!("{lines}\n"))
+            .await
+            .expect("write events");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        let summaries = resumed.planning_trace_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].trace_id, trace_id);
+        assert_eq!(summaries[0].event_count, 2);
         assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
     }
 }
