@@ -314,6 +314,28 @@ impl PlannerRouter for HeuristicPlannerRouter {
             }
         }
 
+        if let Some(query) = lower
+            .strip_prefix("look up ")
+            .or_else(|| lower.strip_prefix("research "))
+            .or_else(|| lower.strip_prefix("recall "))
+        {
+            let query = query.trim();
+            if !query.is_empty() {
+                return Some(format!("knowledge:{query}"));
+            }
+        }
+
+        if let Some(name) = lower
+            .strip_prefix("run action ")
+            .or_else(|| lower.strip_prefix("invoke action "))
+            .or_else(|| lower.strip_prefix("trigger action "))
+        {
+            let name = name.trim();
+            if !name.is_empty() {
+                return Some(format!("action:{name}:{{}}"));
+            }
+        }
+
         if matches!(
             lower.as_str(),
             "repeat last output" | "show last output" | "what was the last output"
@@ -435,14 +457,25 @@ impl AgentRuntime {
         spawned_children: u8,
     ) -> Option<CoordinatorDecision> {
         match &turn.observation {
-            CoordinatorObservation::InitialInput => Some(CoordinatorDecision {
-                next_turn: PlannedTurn::Worker {
-                    prompt: turn.prompt.clone(),
-                    resumed_planner_prompt: None,
-                    resumed_active_event_count: None,
-                },
-                reason: "dispatch initial worker turn".to_string(),
-            }),
+            CoordinatorObservation::InitialInput => {
+                let routed_prompt = self
+                    .planner_router
+                    .route_resumed_request(&turn.prompt, "", profile)
+                    .unwrap_or_else(|| turn.prompt.clone());
+                let reason = if routed_prompt == turn.prompt {
+                    "dispatch initial worker turn".to_string()
+                } else {
+                    "route initial request via planner heuristics".to_string()
+                };
+                Some(CoordinatorDecision {
+                    next_turn: PlannedTurn::Worker {
+                        prompt: routed_prompt,
+                        resumed_planner_prompt: None,
+                        resumed_active_event_count: None,
+                    },
+                    reason,
+                })
+            }
             CoordinatorObservation::ResumedInput {
                 summary_present,
                 active_event_count,
@@ -2034,6 +2067,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initial_natural_language_can_route_to_knowledge_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("knowledge.placeholder".to_string());
+
+        let handle = runtime
+            .start_task("look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(
+            handle.final_output.trim(),
+            "knowledge placeholder for workspace layout"
+        );
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "knowledge:workspace layout"
+        )));
+    }
+
+    #[tokio::test]
     async fn action_prompt_uses_bound_action_provider() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -2053,6 +2115,49 @@ mod tests {
         assert!(handle.final_output.contains("\"action\": \"plan_step\""));
         assert!(handle.final_output.contains("\"step\": \"inspect\""));
         assert!(handle.final_output.contains("\"status\": \"placeholder\""));
+    }
+
+    #[tokio::test]
+    async fn resumed_natural_language_can_route_to_action_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("action.placeholder".to_string());
+
+        let initial = runtime
+            .start_task(
+                "shell:printf 'first run\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        let continued = runtime
+            .continue_session(
+                initial.session_id.clone(),
+                "run action plan_step".to_string(),
+                profile,
+            )
+            .await
+            .expect("continue task");
+
+        assert!(continued.final_output.contains("\"action\": \"plan_step\""));
+        assert!(
+            continued
+                .final_output
+                .contains("\"status\": \"placeholder\"")
+        );
+
+        let resumed = runtime
+            .resume_session(&initial.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "action:plan_step:{}"
+        )));
     }
 
     #[tokio::test]

@@ -31,6 +31,7 @@
 - profile capability registry
 - natural-language worker path backed by model provider binding
 - explicit knowledge/action worker paths backed by brain bindings
+- heuristic planner routing for knowledge/action natural-language requests
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -257,6 +258,11 @@ worker 当前对 profile binding 的消费方式是：
 - `action:<name>:<json>` 显式走 action provider path
 - 只有 profile 没有 model binding 时，才回退到 placeholder tool path
 
+当前 heuristic planner 也已经能把一部分自然语言请求改写成这些显式路径：
+
+- `look up ...` / `research ...` / `recall ...` -> `knowledge:...`
+- `run action ...` / `invoke action ...` / `trigger action ...` -> `action:...:{}`
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -273,6 +279,6 @@ worker 当前对 profile binding 的消费方式是：
 
 1. 在 `planner_router_binding` 之上接入更真实的 profile-aware 或 model-backed router/provider
 2. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
-3. 给 knowledge / action path 补上更真实的 planner/coordinator 消费方式，而不是只靠显式前缀触发
+3. 把当前 heuristic planner 升级成更真实的 profile-aware 或 model-backed planner，而不是只靠规则改写
 4. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 5. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI
