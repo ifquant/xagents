@@ -80,6 +80,11 @@ enum CoordinatorObservation {
         originating_prompt: String,
         error_message: String,
     },
+    BrainSuccess {
+        originating_prompt: String,
+        result_kind: &'static str,
+        content: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -647,7 +652,34 @@ impl AgentRuntime {
                         });
                     }
                 }
-                None
+                let replan_request =
+                    Self::replan_request_from_tool_result(originating_prompt, tool_name, result);
+                let routed = self
+                    .planner_router
+                    .route_request(&replan_request, None, profile, resolved_brains.as_ref())
+                    .await;
+                routed.and_then(|decision| {
+                    let routed_prompt =
+                        Self::routed_prompt_from_decision(&replan_request, &decision);
+                    if routed_prompt == *originating_prompt {
+                        return None;
+                    }
+                    let planning_trace_id = PlanningTraceId::new();
+                    Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Worker {
+                            prompt: routed_prompt,
+                            resumed_planner_prompt: None,
+                            resumed_active_event_count: None,
+                            planning_trace_id: Some(planning_trace_id.clone()),
+                        },
+                        reason: format!(
+                            "replan after successful tool `{tool_name}`; confidence={:.2}; reason={}",
+                            decision.confidence, decision.reason
+                        ),
+                        planner_decision: Some(decision),
+                        planning_trace_id: Some(planning_trace_id),
+                    })
+                })
             }
             CoordinatorObservation::ReviewRequest {
                 originating_prompt,
@@ -694,6 +726,43 @@ impl AgentRuntime {
 
                 None
             }
+            CoordinatorObservation::BrainSuccess {
+                originating_prompt,
+                result_kind,
+                content,
+            } => {
+                let replan_request = Self::replan_request_from_brain_result(
+                    originating_prompt,
+                    result_kind,
+                    content,
+                );
+                let routed = self
+                    .planner_router
+                    .route_request(&replan_request, None, profile, resolved_brains.as_ref())
+                    .await;
+                routed.and_then(|decision| {
+                    let routed_prompt =
+                        Self::routed_prompt_from_decision(&replan_request, &decision);
+                    if routed_prompt == *originating_prompt {
+                        return None;
+                    }
+                    let planning_trace_id = PlanningTraceId::new();
+                    Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Worker {
+                            prompt: routed_prompt,
+                            resumed_planner_prompt: None,
+                            resumed_active_event_count: None,
+                            planning_trace_id: Some(planning_trace_id.clone()),
+                        },
+                        reason: format!(
+                            "replan after successful {result_kind} result; confidence={:.2}; reason={}",
+                            decision.confidence, decision.reason
+                        ),
+                        planner_decision: Some(decision),
+                        planning_trace_id: Some(planning_trace_id),
+                    })
+                })
+            }
         }
     }
 
@@ -739,6 +808,46 @@ impl AgentRuntime {
             .instruction
             .clone()
             .unwrap_or_else(|| request.to_string())
+    }
+
+    fn summarize_result_output(result: &ToolResult) -> String {
+        result
+            .output
+            .get("stdout")
+            .and_then(|value| value.as_str())
+            .or_else(|| {
+                result
+                    .output
+                    .get("content")
+                    .and_then(|value| value.as_str())
+            })
+            .or_else(|| result.output.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| result.output.to_string())
+    }
+
+    fn replan_request_from_tool_result(
+        originating_prompt: &str,
+        tool_name: &str,
+        result: &ToolResult,
+    ) -> String {
+        let output = Self::summarize_result_output(result);
+        format!(
+            "continue after tool result\noriginal request: {originating_prompt}\ntool: {tool_name}\nresult: {output}"
+        )
+    }
+
+    fn replan_request_from_brain_result(
+        originating_prompt: &str,
+        result_kind: &str,
+        content: &str,
+    ) -> String {
+        format!(
+            "continue after {result_kind} result\noriginal request: {originating_prompt}\nresult: {}",
+            content.trim()
+        )
     }
 
     fn parse_tool_call(&self, input: &str, worker_id: AgentId) -> Option<ToolCall> {
@@ -1415,17 +1524,54 @@ impl AgentRuntime {
                             )
                             .await?;
                         final_output = content;
-                        if matches!(
-                            profile.sub_agent_policy.critic_review_mode,
-                            CriticReviewMode::Always
-                        ) && Self::can_spawn_child(&profile, 0)
+                        let result_kind = match &worker_execution {
+                            WorkerExecution::Knowledge { .. } => "knowledge",
+                            WorkerExecution::Action { .. } => "action",
+                            WorkerExecution::Model => "model",
+                            WorkerExecution::Tool(_) | WorkerExecution::PlaceholderTool(_) => {
+                                unreachable!()
+                            }
+                        };
+                        if !matches!(worker_execution, WorkerExecution::Model) {
+                            let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::BrainSuccess {
+                                    originating_prompt: worker_prompt.clone(),
+                                    result_kind,
+                                    content: final_output.clone(),
+                                },
+                            });
+                            if self
+                                .plan_next_turn(
+                                    match &next_coord_turn {
+                                        PlannedTurn::Coordinator(coordinator) => coordinator,
+                                        PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
+                                            unreachable!()
+                                        }
+                                    },
+                                    &profile,
+                                    spawned_children,
+                                )
+                                .await
+                                .is_some()
+                            {
+                                turn_queue.push_back(next_coord_turn);
+                                should_continue = true;
+                            }
+                        }
+                        if !should_continue
+                            && matches!(
+                                profile.sub_agent_policy.critic_review_mode,
+                                CriticReviewMode::Always
+                            )
+                            && Self::can_spawn_child(&profile, 0)
                             && Self::can_spawn_more_children(&profile, spawned_children)
                         {
                             turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
                                 prompt: worker_prompt.clone(),
                                 observation: CoordinatorObservation::ReviewRequest {
                                     originating_prompt: worker_prompt.clone(),
-                                    reason: "review successful model turn".to_string(),
+                                    reason: format!("review successful {result_kind} turn"),
                                 },
                             }));
                             should_continue = true;
@@ -1878,6 +2024,7 @@ fn merge_result(input: &str, tool_result: &xagents_core::ToolResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tempfile::tempdir;
     use xagents_core::ExecutionState;
     use xagents_session::FileSessionStore;
@@ -1885,6 +2032,11 @@ mod tests {
 
     struct FixedPlannerRouter {
         instruction: String,
+    }
+
+    #[derive(Default)]
+    struct ReplanningTestRouter {
+        requests: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -1903,6 +2055,42 @@ mod tests {
                 1.0,
                 json!({ "source": "test" }),
             ))
+        }
+    }
+
+    #[async_trait]
+    impl PlannerRouter for ReplanningTestRouter {
+        async fn route_request(
+            &self,
+            request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
+        ) -> Option<PlanDecision> {
+            self.requests
+                .lock()
+                .expect("lock requests")
+                .push(request.to_string());
+
+            if request.contains("original request: shell:printf 'initial tool\\n'") {
+                Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'follow-up tool\\n'".to_string()),
+                    "test tool replanning route",
+                    1.0,
+                    json!({ "source": "tool-success" }),
+                ))
+            } else if request.starts_with("continue after knowledge result") {
+                Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'knowledge follow-up\\n'".to_string()),
+                    "test brain replanning route",
+                    1.0,
+                    json!({ "source": "brain-success" }),
+                ))
+            } else {
+                None
+            }
         }
     }
 
@@ -2615,5 +2803,60 @@ mod tests {
                 .to_string()
                 .contains("unknown planner router binding `planner.missing`")
         );
+    }
+
+    #[tokio::test]
+    async fn tool_success_can_trigger_replanning_follow_up_turn() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'initial tool\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "follow-up tool");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf 'follow-up tool\\n'"
+        )));
+    }
+
+    #[tokio::test]
+    async fn knowledge_success_can_trigger_replanning_follow_up_turn() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("knowledge.placeholder".to_string());
+
+        let handle = runtime
+            .start_task("knowledge:workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "knowledge follow-up");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf 'knowledge follow-up\\n'"
+        )));
     }
 }

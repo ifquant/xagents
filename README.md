@@ -448,8 +448,29 @@ xagents trace-search \
 
 当前最合理的后续工作是：
 
-1. 把跨 session trace 查询继续推进成更完整的审计面，例如自动窗口对齐、趋势比率和更强的 query DSL
+1. 继续把 coordinator/worker 回合闭环往 Claude Code 风格收紧，例如多步 replan、停止条件和恢复策略
 2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
 3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
-4. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由
-5. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
+4. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
+5. 之后再考虑把分析查询能力挂到单独 endpoint，而不是继续占 runtime 主线
+
+## Coordinator Loop
+
+当前 runtime 已经不再只做“单次 planner 路由 -> 单次 worker 执行 -> 结束”。
+
+对于成功的外部执行结果：
+
+- tool success
+- knowledge success
+- action success
+
+coordinator 现在会读取结果摘要，再决定是否安排下一次 worker turn。这样执行链更接近 Claude Code 风格的：
+
+- plan
+- execute
+- observe
+- replan
+
+而不是“工具一跑完就直接收尾”。
+
+默认实现里，显式 `model` 成功仍然视为当前回合的自然收束点；外部能力结果才会默认触发继续规划。这是为了先把“工具/外脑观察后继续推进”的主链补齐，同时避免 model-only 回合无条件自旋。
