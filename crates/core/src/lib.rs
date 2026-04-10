@@ -330,6 +330,14 @@ pub enum ExecutionEvent {
     MessageMerged {
         content: String,
     },
+    CompactionRequested {
+        upto_seq: u64,
+        reason: String,
+    },
+    CompactionCompleted {
+        upto_seq: u64,
+        summary: String,
+    },
     SessionSnapshotted {
         seq: u64,
     },
@@ -351,7 +359,9 @@ impl ExecutionState {
             | ExecutionEvent::ToolCallApproved { .. }
             | ExecutionEvent::ToolCallStarted { .. }
             | ExecutionEvent::ToolCallStdoutChunk { .. }
-            | ExecutionEvent::MessageMerged { .. } => match event {
+            | ExecutionEvent::MessageMerged { .. }
+            | ExecutionEvent::CompactionRequested { .. }
+            | ExecutionEvent::CompactionCompleted { .. } => match event {
                 ExecutionEvent::ToolCallRequested { .. } => Self::WaitingForApproval,
                 ExecutionEvent::ToolCallStarted { .. } => Self::RunningTool,
                 _ => Self::Running,
@@ -377,9 +387,19 @@ pub struct SessionSnapshot {
     pub task_id: TaskId,
     pub seq: u64,
     pub turns_completed: u32,
+    pub last_compaction_seq: Option<u64>,
     pub state: ExecutionState,
     pub final_output: Option<String>,
     pub events_written: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionCompaction {
+    pub session_id: SessionId,
+    pub seq: u64,
+    pub source_event_count: u64,
+    pub turns_compacted: u32,
+    pub summary: String,
 }
 
 #[cfg(test)]

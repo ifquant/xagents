@@ -18,6 +18,7 @@
 - `Coordinator -> Worker -> Tool -> Merge -> Session Persist` 最小闭环
 - turn 级事件和多轮 turn loop 边界
 - coordinator-driven turn planning
+- compaction hook 与 compaction artifact 落盘
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -26,7 +27,7 @@
 当前还没有做的部分：
 
 - 真正的 sub-agent 扩张策略
-- compact / summarize
+- 真正的 summarize / context compaction 策略
 - 真实 model / knowledge / action brain adapters
 - daemon / RPC
 - 完整 TUI / Claude Code 风格命令兼容
@@ -97,6 +98,7 @@ cargo run -p xagents-cli -- schema
 ```text
 .xagents-state/
 ├── events/<session-id>.jsonl
+├── compactions/<session-id>/<seq>.json
 └── snapshots/<session-id>/<seq>.json
 ```
 
@@ -149,8 +151,12 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 - append-only JSONL event log
 - 周期性 snapshot
+- compaction artifact 独立落盘
 - `resume(session_id)` 回放和恢复
 - snapshot 会记录 `turns_completed`
+- snapshot 会记录 `last_compaction_seq`
+
+当前默认 compaction hook 还是轻量实现：当 turn 数达到阈值时，生成一个简单 summary，作为后续 summarize / compact 的正式插点。
 
 ### `brains`
 
@@ -208,6 +214,6 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 当前最合理的后续工作是：
 
-1. 先继续把 turn generation 更贴近 Claude Code，而不是急着扩 brain
-2. 补 compaction / summarize hook，让长会话边界稳定
+1. 把当前规则驱动 compaction hook 升级为真正的 summarize / history trimming 策略
+2. 再补 model-driven turn planning，而不是急着堆 brain adapters
 3. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

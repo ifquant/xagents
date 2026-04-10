@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use xagents_core::{AgentProfile, SessionId};
 use xagents_protocol::export_schema_bundle;
-use xagents_runtime::{AgentRuntime, StaticPermissionGate};
+use xagents_runtime::{AgentRuntime, EventSummaryCompactionHook, StaticPermissionGate};
 use xagents_session::FileSessionStore;
 use xagents_tools::BasicToolExecutor;
 use std::path::PathBuf;
@@ -62,9 +62,15 @@ async fn main() -> Result<()> {
             if let Some(snapshot) = record.latest_snapshot {
                 println!("snapshot_state={:?}", snapshot.state);
                 println!("turns_completed={}", snapshot.turns_completed);
+                if let Some(seq) = snapshot.last_compaction_seq {
+                    println!("last_compaction_seq={seq}");
+                }
                 if let Some(output) = snapshot.final_output {
                     println!("{output}");
                 }
+            }
+            if let Some(compaction) = record.latest_compaction {
+                println!("compaction_summary={}", compaction.summary);
             }
         }
         Commands::Schema => {
@@ -83,7 +89,8 @@ fn build_runtime(state_dir: &PathBuf) -> Result<AgentRuntime> {
         Arc::new(BasicToolExecutor),
         Arc::new(StaticPermissionGate),
         working_dir,
-    ))
+    )
+    .with_compaction_hook(Arc::new(EventSummaryCompactionHook::new(4))))
 }
 
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {

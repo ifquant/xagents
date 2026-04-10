@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use xagents_core::{ExecutionEvent, SessionId, SessionSnapshot};
+use xagents_core::{ExecutionEvent, SessionCompaction, SessionId, SessionSnapshot};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -10,12 +10,14 @@ pub struct SessionRecord {
     pub session_id: SessionId,
     pub events: Vec<ExecutionEvent>,
     pub latest_snapshot: Option<SessionSnapshot>,
+    pub latest_compaction: Option<SessionCompaction>,
 }
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn append(&self, session_id: &SessionId, event: &ExecutionEvent) -> Result<()>;
     async fn snapshot(&self, snapshot: &SessionSnapshot) -> Result<()>;
+    async fn write_compaction(&self, compaction: &SessionCompaction) -> Result<()>;
     async fn resume(&self, session_id: &SessionId) -> Result<SessionRecord>;
 }
 
@@ -38,6 +40,10 @@ impl FileSessionStore {
 
     fn snapshots_dir(&self, session_id: &SessionId) -> PathBuf {
         self.base_dir.join("snapshots").join(&session_id.0)
+    }
+
+    fn compactions_dir(&self, session_id: &SessionId) -> PathBuf {
+        self.base_dir.join("compactions").join(&session_id.0)
     }
 
     async fn ensure_parent(path: &Path) -> Result<()> {
@@ -73,6 +79,15 @@ impl SessionStore for FileSessionStore {
         Ok(())
     }
 
+    async fn write_compaction(&self, compaction: &SessionCompaction) -> Result<()> {
+        let dir = self.compactions_dir(&compaction.session_id);
+        fs::create_dir_all(&dir).await?;
+        let path = dir.join(format!("{:020}.json", compaction.seq));
+        let data = serde_json::to_vec_pretty(compaction)?;
+        fs::write(path, data).await?;
+        Ok(())
+    }
+
     async fn resume(&self, session_id: &SessionId) -> Result<SessionRecord> {
         let events_path = self.events_path(session_id);
         let mut events = Vec::new();
@@ -104,10 +119,32 @@ impl SessionStore for FileSessionStore {
             None
         };
 
+        let compaction_dir = self.compactions_dir(session_id);
+        let latest_compaction = if compaction_dir.exists() {
+            let mut dir = fs::read_dir(&compaction_dir).await?;
+            let mut latest: Option<PathBuf> = None;
+            while let Some(entry) = dir.next_entry().await? {
+                let path = entry.path();
+                if latest.as_ref().is_none_or(|current| path.file_name() > current.file_name()) {
+                    latest = Some(path);
+                }
+            }
+            match latest {
+                Some(path) => {
+                    let data = fs::read_to_string(path).await?;
+                    Some(serde_json::from_str(&data).context("invalid compaction")?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         Ok(SessionRecord {
             session_id: session_id.clone(),
             events,
             latest_snapshot,
+            latest_compaction,
         })
     }
 }
@@ -135,15 +172,30 @@ mod tests {
                 task_id: TaskId::new(),
                 seq: 1,
                 turns_completed: 1,
+                last_compaction_seq: Some(1),
                 state: ExecutionState::Running,
                 final_output: None,
                 events_written: 1,
             })
             .await
             .expect("snapshot");
+        store
+            .write_compaction(&SessionCompaction {
+                session_id: session_id.clone(),
+                seq: 1,
+                source_event_count: 1,
+                turns_compacted: 1,
+                summary: "summary".to_string(),
+            })
+            .await
+            .expect("compaction");
 
         let resumed = store.resume(&session_id).await.expect("resume");
         assert_eq!(resumed.events.len(), 1);
         assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 1);
+        assert_eq!(
+            resumed.latest_compaction.expect("compaction").summary,
+            "summary"
+        );
     }
 }

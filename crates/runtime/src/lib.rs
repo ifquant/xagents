@@ -2,8 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolResult, WorkerSpawnStrategy,
+    ExecutionState, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -64,8 +64,73 @@ pub trait PermissionGate: Send + Sync {
     async fn evaluate(&self, tool_call: &ToolCall, profile: &AgentProfile) -> ApprovalDecision;
 }
 
+#[async_trait]
+pub trait CompactionHook: Send + Sync {
+    async fn compact(
+        &self,
+        events: &[ExecutionEvent],
+        turns_completed: u32,
+        final_output: &str,
+    ) -> Result<Option<String>>;
+}
+
 #[derive(Default)]
 pub struct StaticPermissionGate;
+
+#[derive(Default)]
+pub struct NoopCompactionHook;
+
+#[async_trait]
+impl CompactionHook for NoopCompactionHook {
+    async fn compact(
+        &self,
+        _events: &[ExecutionEvent],
+        _turns_completed: u32,
+        _final_output: &str,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EventSummaryCompactionHook {
+    min_turns: u32,
+}
+
+impl EventSummaryCompactionHook {
+    #[must_use]
+    pub fn new(min_turns: u32) -> Self {
+        Self { min_turns }
+    }
+}
+
+#[async_trait]
+impl CompactionHook for EventSummaryCompactionHook {
+    async fn compact(
+        &self,
+        events: &[ExecutionEvent],
+        turns_completed: u32,
+        final_output: &str,
+    ) -> Result<Option<String>> {
+        if turns_completed < self.min_turns {
+            return Ok(None);
+        }
+
+        let tool_calls = events
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. }))
+            .count();
+        let preview = final_output.lines().next().unwrap_or_default().trim();
+        let preview = if preview.len() > 80 {
+            format!("{}...", &preview[..80])
+        } else {
+            preview.to_string()
+        };
+        Ok(Some(format!(
+            "compacted {turns_completed} turns across {tool_calls} tool completions; final output preview: {preview}"
+        )))
+    }
+}
 
 #[async_trait]
 impl PermissionGate for StaticPermissionGate {
@@ -86,6 +151,7 @@ pub struct AgentRuntime {
     session_store: Arc<dyn SessionStore>,
     tool_executor: Arc<dyn ToolExecutor>,
     permission_gate: Arc<dyn PermissionGate>,
+    compaction_hook: Arc<dyn CompactionHook>,
     working_dir: PathBuf,
 }
 
@@ -101,8 +167,15 @@ impl AgentRuntime {
             session_store,
             tool_executor,
             permission_gate,
+            compaction_hook: Arc::new(NoopCompactionHook),
             working_dir: working_dir.into(),
         }
+    }
+
+    #[must_use]
+    pub fn with_compaction_hook(mut self, compaction_hook: Arc<dyn CompactionHook>) -> Self {
+        self.compaction_hook = compaction_hook;
+        self
     }
 
     #[must_use]
@@ -312,7 +385,7 @@ impl AgentRuntime {
             self.finalize_session(
                 &session_id,
                 &task_id,
-                &events,
+                &mut events,
                 Self::terminal_state(state.clone()),
                 final_output.clone(),
                 turns_completed,
@@ -349,7 +422,7 @@ impl AgentRuntime {
             self.finalize_session(
                 &session_id,
                 &task_id,
-                &events,
+                &mut events,
                 Self::terminal_state(state.clone()),
                 final_output.clone(),
                 turns_completed,
@@ -389,7 +462,7 @@ impl AgentRuntime {
             self.finalize_session(
                 &session_id,
                 &task_id,
-                &events,
+                &mut events,
                 Self::terminal_state(state.clone()),
                 final_output.clone(),
                 turns_completed,
@@ -792,7 +865,7 @@ impl AgentRuntime {
         self.finalize_session(
             &session_id,
             &task_id,
-            &events,
+            &mut events,
             terminal_state.clone(),
             final_output.clone(),
             turns_completed,
@@ -810,38 +883,65 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
         task_id: &TaskId,
-        events: &[ExecutionEvent],
+        events: &mut Vec<ExecutionEvent>,
         state: ExecutionState,
         final_output: String,
         turns_completed: u32,
     ) -> Result<()> {
-        self.session_store
-            .append(
-                session_id,
-                &ExecutionEvent::SessionCompleted {
-                    final_output: final_output.clone(),
-                },
-            )
-            .await?;
+        let session_completed = ExecutionEvent::SessionCompleted {
+            final_output: final_output.clone(),
+        };
+        self.session_store.append(session_id, &session_completed).await?;
+        events.push(session_completed);
+
+        let mut last_compaction_seq = None;
+        if let Some(summary) = self
+            .compaction_hook
+            .compact(events, turns_completed, &final_output)
+            .await?
+        {
+            let request_seq = events.len() as u64 + 1;
+            let requested = ExecutionEvent::CompactionRequested {
+                upto_seq: request_seq - 1,
+                reason: "finalize session compaction checkpoint".to_string(),
+            };
+            self.session_store.append(session_id, &requested).await?;
+            events.push(requested);
+
+            let compaction = SessionCompaction {
+                session_id: session_id.clone(),
+                seq: request_seq,
+                source_event_count: events.len() as u64,
+                turns_compacted: turns_completed,
+                summary: summary.clone(),
+            };
+            self.session_store.write_compaction(&compaction).await?;
+
+            let completed = ExecutionEvent::CompactionCompleted {
+                upto_seq: compaction.source_event_count,
+                summary,
+            };
+            self.session_store.append(session_id, &completed).await?;
+            events.push(completed);
+            last_compaction_seq = Some(compaction.seq);
+        }
+
+        let snapshot_seq = events.len() as u64 + 1;
         self.session_store
             .snapshot(&SessionSnapshot {
                 session_id: session_id.clone(),
                 task_id: task_id.clone(),
-                seq: events.len() as u64 + 1,
+                seq: snapshot_seq,
                 turns_completed,
+                last_compaction_seq,
                 state,
                 final_output: Some(final_output),
-                events_written: events.len() as u64 + 1,
+                events_written: snapshot_seq,
             })
             .await?;
-        self.session_store
-            .append(
-                session_id,
-                &ExecutionEvent::SessionSnapshotted {
-                    seq: events.len() as u64 + 1,
-                },
-            )
-            .await?;
+        let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
+        self.session_store.append(session_id, &snapshotted).await?;
+        events.push(snapshotted);
         Ok(())
     }
 
@@ -881,6 +981,7 @@ mod tests {
             Arc::new(StaticPermissionGate),
             dir.path(),
         )
+        .with_compaction_hook(Arc::new(EventSummaryCompactionHook::new(4)))
     }
 
     #[tokio::test]
@@ -899,6 +1000,7 @@ mod tests {
         assert!(resumed.events.len() >= 4);
         assert!(resumed.latest_snapshot.is_some());
         assert_eq!(resumed.latest_snapshot.expect("snapshot").turns_completed, 2);
+        assert!(resumed.latest_compaction.is_none());
     }
 
     #[tokio::test]
@@ -1016,6 +1118,12 @@ mod tests {
             ExecutionEvent::CoordinatorPlanned { next_actor, .. } if *next_actor == AgentRole::Worker
         )));
         let snapshot = resumed.latest_snapshot.expect("snapshot");
+        assert_eq!(snapshot.last_compaction_seq, resumed.latest_compaction.as_ref().map(|c| c.seq));
         assert!(snapshot.turns_completed >= 4);
+        assert!(resumed
+            .latest_compaction
+            .expect("compaction")
+            .summary
+            .contains("compacted"));
     }
 }
