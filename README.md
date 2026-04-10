@@ -37,6 +37,7 @@
 - planner decision events in the execution log
 - planning trace ids across planner and execution events
 - session-level planning trace replay API and CLI view
+- planning trace summaries for fast listing
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -116,6 +117,14 @@ cargo run -p xagents-cli -- trace <session-id>
 ```bash
 cargo run -p xagents-cli -- trace <session-id> <trace-id>
 ```
+
+默认 trace 列表现在会先展示 summary 头部信息，例如：
+
+- `trace_request`
+- `trace_path`
+- `trace_instruction`
+- `trace_outcome`
+- `trace_events`
 
 基于已有 session 继续执行：
 

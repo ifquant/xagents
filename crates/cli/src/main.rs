@@ -7,7 +7,7 @@ use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
-use xagents_session::{FileSessionStore, PlanningTraceRecord};
+use xagents_session::{FileSessionStore, PlanningTraceRecord, PlanningTraceSummary};
 use xagents_tools::BasicToolExecutor;
 
 #[derive(Parser)]
@@ -129,12 +129,11 @@ async fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("trace {} not found", trace_id.0))?;
                 print_trace(&trace)?;
             } else {
-                let traces = record.planning_traces();
+                let traces = record.planning_trace_summaries();
                 println!("session_id={}", record.session_id.0);
                 println!("traces={}", traces.len());
                 for trace in traces {
-                    println!("trace_id={}", trace.trace_id.0);
-                    println!("trace_events={}", trace.events.len());
+                    print_trace_summary(&trace);
                 }
             }
         }
@@ -176,4 +175,21 @@ fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
         println!("event[{index}]={}", serde_json::to_string(event)?);
     }
     Ok(())
+}
+
+fn print_trace_summary(trace: &PlanningTraceSummary) {
+    println!("trace_id={}", trace.trace_id.0);
+    if let Some(request) = &trace.request {
+        println!("trace_request={request}");
+    }
+    if let Some(path) = &trace.path {
+        println!("trace_path={path:?}");
+    }
+    if let Some(instruction) = &trace.instruction {
+        println!("trace_instruction={instruction}");
+    }
+    if let Some(outcome) = &trace.outcome {
+        println!("trace_outcome={outcome}");
+    }
+    println!("trace_events={}", trace.event_count);
 }

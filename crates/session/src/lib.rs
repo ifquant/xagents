@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
-    ExecutionEvent, PlanningTraceId, SessionCompaction, SessionId, SessionSnapshot,
+    ExecutionEvent, PlannedExecutionPath, PlanningTraceId, SessionCompaction, SessionId,
+    SessionSnapshot,
 };
 
 #[derive(Clone, Debug)]
@@ -30,6 +31,16 @@ pub struct ResumedContext {
 pub struct PlanningTraceRecord {
     pub trace_id: PlanningTraceId,
     pub events: Vec<ExecutionEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanningTraceSummary {
+    pub trace_id: PlanningTraceId,
+    pub request: Option<String>,
+    pub path: Option<PlannedExecutionPath>,
+    pub instruction: Option<String>,
+    pub outcome: Option<String>,
+    pub event_count: usize,
 }
 
 impl ResumedContext {
@@ -105,6 +116,76 @@ impl SessionRecord {
         self.planning_traces()
             .into_iter()
             .find(|trace| trace.trace_id == *trace_id)
+    }
+
+    #[must_use]
+    pub fn planning_trace_summaries(&self) -> Vec<PlanningTraceSummary> {
+        self.planning_traces()
+            .into_iter()
+            .map(|trace| PlanningTraceSummary::from_trace(&trace))
+            .collect()
+    }
+}
+
+impl PlanningTraceSummary {
+    #[must_use]
+    pub fn from_trace(trace: &PlanningTraceRecord) -> Self {
+        let mut request = None;
+        let mut path = None;
+        let mut instruction = None;
+        let mut outcome = None;
+
+        for event in &trace.events {
+            match event {
+                ExecutionEvent::PlannerDecisionRecorded {
+                    request: trace_request,
+                    decision,
+                    ..
+                } => {
+                    if request.is_none() {
+                        request = Some(trace_request.clone());
+                    }
+                    if path.is_none() {
+                        path = Some(decision.path.clone());
+                    }
+                    if instruction.is_none() {
+                        instruction = decision.instruction.clone();
+                    }
+                }
+                ExecutionEvent::CoordinatorPlanned {
+                    instruction: planned_instruction,
+                    ..
+                } => {
+                    if instruction.is_none() {
+                        instruction = Some(planned_instruction.clone());
+                    }
+                }
+                ExecutionEvent::ToolCallCompleted { .. } => {
+                    outcome = Some("tool_completed".to_string());
+                }
+                ExecutionEvent::ToolCallFailed { .. } => {
+                    outcome = Some("tool_failed".to_string());
+                }
+                ExecutionEvent::ToolCallDenied { .. } => {
+                    outcome = Some("tool_denied".to_string());
+                }
+                ExecutionEvent::MessageMerged { .. } => {
+                    if outcome.is_none() {
+                        outcome = Some("message_merged".to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            trace_id: trace.trace_id.clone(),
+            request,
+            path,
+            instruction,
+            outcome,
+            event_count: trace.events.len(),
+        }
     }
 }
 
@@ -383,5 +464,15 @@ mod tests {
             .planning_trace(&trace_id)
             .expect("trace should exist");
         assert_eq!(trace.events.len(), 3);
+        let summaries = record.planning_trace_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].trace_id, trace_id);
+        assert_eq!(summaries[0].request.as_deref(), Some("look up docs"));
+        assert_eq!(
+            summaries[0].path,
+            Some(xagents_core::PlannedExecutionPath::Knowledge)
+        );
+        assert_eq!(summaries[0].instruction.as_deref(), Some("knowledge:docs"));
+        assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
     }
 }
