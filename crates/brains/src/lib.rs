@@ -1,8 +1,9 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
-use xagents_core::{AgentProfile, Message};
+use std::sync::Arc;
+use xagents_core::{AgentProfile, Message, MessageRole};
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
@@ -26,36 +27,108 @@ pub enum BrainBindingKind {
     Action,
 }
 
+type ModelProviderFactory = fn() -> Arc<dyn ModelProvider>;
+type KnowledgeProviderFactory = fn() -> Arc<dyn KnowledgeProvider>;
+type ActionProviderFactory = fn() -> Arc<dyn ActionProvider>;
+
+#[derive(Default)]
+pub struct BrainProviders {
+    pub model: Option<Arc<dyn ModelProvider>>,
+    pub knowledge: Vec<Arc<dyn KnowledgeProvider>>,
+    pub action: Vec<Arc<dyn ActionProvider>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BrainRegistry {
-    bindings: HashMap<String, BrainBindingKind>,
+    model_factories: HashMap<String, ModelProviderFactory>,
+    knowledge_factories: HashMap<String, KnowledgeProviderFactory>,
+    action_factories: HashMap<String, ActionProviderFactory>,
 }
 
 impl BrainRegistry {
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut registry = Self::default();
-        registry.register("model.stub", BrainBindingKind::Model);
-        registry.register("knowledge.placeholder", BrainBindingKind::Knowledge);
-        registry.register("action.placeholder", BrainBindingKind::Action);
+        registry.register_model("model.stub", || Arc::new(NullBrainProvider));
+        registry.register_knowledge("knowledge.placeholder", || Arc::new(NullBrainProvider));
+        registry.register_action("action.placeholder", || Arc::new(NullBrainProvider));
         registry
     }
 
-    pub fn register(&mut self, binding: &str, kind: BrainBindingKind) {
-        self.bindings.insert(binding.to_string(), kind);
+    pub fn register_model(&mut self, binding: &str, factory: ModelProviderFactory) {
+        self.model_factories.insert(binding.to_string(), factory);
+    }
+
+    pub fn register_knowledge(&mut self, binding: &str, factory: KnowledgeProviderFactory) {
+        self.knowledge_factories
+            .insert(binding.to_string(), factory);
+    }
+
+    pub fn register_action(&mut self, binding: &str, factory: ActionProviderFactory) {
+        self.action_factories.insert(binding.to_string(), factory);
     }
 
     #[must_use]
     pub fn resolve(&self, binding: &str) -> Option<BrainBindingKind> {
-        self.bindings.get(binding).copied()
+        if self.model_factories.contains_key(binding) {
+            Some(BrainBindingKind::Model)
+        } else if self.knowledge_factories.contains_key(binding) {
+            Some(BrainBindingKind::Knowledge)
+        } else if self.action_factories.contains_key(binding) {
+            Some(BrainBindingKind::Action)
+        } else {
+            None
+        }
     }
 
     pub fn validate_bindings(&self, bindings: &[String]) -> Result<()> {
         for binding in bindings {
             self.resolve(binding)
-                .ok_or_else(|| anyhow::anyhow!("unknown brain binding `{binding}`"))?;
+                .ok_or_else(|| anyhow!("unknown brain binding `{binding}`"))?;
         }
         Ok(())
+    }
+
+    pub fn resolve_bindings(&self, bindings: &[String]) -> Result<BrainProviders> {
+        self.validate_bindings(bindings)?;
+        let mut providers = BrainProviders::default();
+
+        for binding in bindings {
+            match self.resolve(binding).expect("binding validated above") {
+                BrainBindingKind::Model => {
+                    if providers.model.is_some() {
+                        return Err(anyhow!(
+                            "multiple model bindings are not supported yet; got duplicate model binding `{binding}`"
+                        ));
+                    }
+                    let factory = self
+                        .model_factories
+                        .get(binding)
+                        .expect("model binding should have a factory");
+                    providers.model = Some(factory());
+                }
+                BrainBindingKind::Knowledge => {
+                    let factory = self
+                        .knowledge_factories
+                        .get(binding)
+                        .expect("knowledge binding should have a factory");
+                    providers.knowledge.push(factory());
+                }
+                BrainBindingKind::Action => {
+                    let factory = self
+                        .action_factories
+                        .get(binding)
+                        .expect("action binding should have a factory");
+                    providers.action.push(factory());
+                }
+            }
+        }
+
+        Ok(providers)
+    }
+
+    pub fn resolve_for_profile(&self, profile: &AgentProfile) -> Result<BrainProviders> {
+        self.resolve_bindings(&profile.brain_bindings)
     }
 }
 
@@ -64,8 +137,24 @@ pub struct NullBrainProvider;
 
 #[async_trait]
 impl ModelProvider for NullBrainProvider {
-    async fn complete(&self, _messages: &[Message], profile: &AgentProfile) -> Result<String> {
-        Ok(format!("model provider placeholder for {}", profile.name))
+    async fn complete(&self, messages: &[Message], profile: &AgentProfile) -> Result<String> {
+        let last_user_message = messages
+            .iter()
+            .rev()
+            .find(|message| matches!(message.role, MessageRole::User))
+            .map(|message| message.content.as_str())
+            .unwrap_or("none");
+        let planner_context = messages
+            .iter()
+            .rev()
+            .find(|message| matches!(message.role, MessageRole::System))
+            .map(|message| message.content.as_str())
+            .unwrap_or("none");
+
+        Ok(format!(
+            "model provider placeholder for {} | planner: {} | request: {}",
+            profile.name, planner_context, last_user_message
+        ))
     }
 }
 
@@ -90,6 +179,7 @@ impl ActionProvider for NullBrainProvider {
 #[cfg(test)]
 mod tests {
     use super::{BrainBindingKind, BrainRegistry};
+    use xagents_core::AgentProfile;
 
     #[test]
     fn builtin_brain_registry_resolves_bindings() {
@@ -126,6 +216,33 @@ mod tests {
             registry
                 .validate_bindings(&["missing".to_string()])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn builtin_brain_registry_resolves_provider_instances_for_profile() {
+        let registry = BrainRegistry::with_builtins();
+        let providers = registry
+            .resolve_for_profile(&AgentProfile::coding_default())
+            .expect("coding profile should resolve providers");
+
+        assert!(providers.model.is_some());
+        assert!(providers.knowledge.is_empty());
+        assert!(providers.action.is_empty());
+    }
+
+    #[test]
+    fn brain_registry_rejects_multiple_model_bindings() {
+        let registry = BrainRegistry::with_builtins();
+
+        let error = registry
+            .resolve_bindings(&["model.stub".to_string(), "model.stub".to_string()])
+            .err()
+            .expect("duplicate model bindings should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("multiple model bindings are not supported yet")
         );
     }
 }

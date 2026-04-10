@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
-use xagents_brains::BrainRegistry;
+use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
+    ExecutionState, Message, MessageRole, SessionCompaction, SessionId, SessionSnapshot, TaskId,
+    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -334,6 +334,7 @@ pub struct AgentRuntime {
     permission_gate: Arc<dyn PermissionGate>,
     compaction_hook: Arc<dyn CompactionHook>,
     planner_router: Arc<dyn PlannerRouter>,
+    brain_registry: BrainRegistry,
     working_dir: PathBuf,
 }
 
@@ -351,6 +352,7 @@ impl AgentRuntime {
             permission_gate,
             compaction_hook: Arc::new(NoopCompactionHook),
             planner_router: Arc::new(HeuristicPlannerRouter),
+            brain_registry: BrainRegistry::with_builtins(),
             working_dir: working_dir.into(),
         }
     }
@@ -364,6 +366,12 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_planner_router(mut self, planner_router: Arc<dyn PlannerRouter>) -> Self {
         self.planner_router = planner_router;
+        self
+    }
+
+    #[must_use]
+    pub fn with_brain_registry(mut self, brain_registry: BrainRegistry) -> Self {
+        self.brain_registry = brain_registry;
         self
     }
 
@@ -539,63 +547,93 @@ impl AgentRuntime {
             .filter(|value| !value.is_empty() && *value != "none")
     }
 
-    fn build_tool_call(
+    fn parse_tool_call(&self, input: &str, worker_id: AgentId) -> Option<ToolCall> {
+        if let Some(rest) = input.strip_prefix("search:") {
+            let mut parts = rest.splitn(2, ':');
+            let pattern = parts.next().unwrap_or_default();
+            let path = parts.next().unwrap_or(".");
+            Some(ToolCall {
+                id: ToolCallId::new(),
+                tool_name: "search".to_string(),
+                arguments: json!({ "pattern": pattern, "path": path }),
+                requested_by: worker_id,
+            })
+        } else if let Some(path) = input.strip_prefix("fs:read:") {
+            Some(ToolCall {
+                id: ToolCallId::new(),
+                tool_name: "filesystem".to_string(),
+                arguments: json!({ "action": "read", "path": path }),
+                requested_by: worker_id,
+            })
+        } else if let Some(path) = input.strip_prefix("fs:list:") {
+            Some(ToolCall {
+                id: ToolCallId::new(),
+                tool_name: "filesystem".to_string(),
+                arguments: json!({ "action": "list", "path": path }),
+                requested_by: worker_id,
+            })
+        } else if let Some(command) = input.strip_prefix("shell:") {
+            Some(ToolCall {
+                id: ToolCallId::new(),
+                tool_name: "shell".to_string(),
+                arguments: json!({ "command": command }),
+                requested_by: worker_id,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn fallback_placeholder_tool_call(
         &self,
         input: &str,
         worker_id: AgentId,
         resumed_planner_prompt: Option<&str>,
         resumed_active_event_count: Option<usize>,
     ) -> ToolCall {
-        if let Some(rest) = input.strip_prefix("search:") {
-            let mut parts = rest.splitn(2, ':');
-            let pattern = parts.next().unwrap_or_default();
-            let path = parts.next().unwrap_or(".");
-            ToolCall {
-                id: ToolCallId::new(),
-                tool_name: "search".to_string(),
-                arguments: json!({ "pattern": pattern, "path": path }),
-                requested_by: worker_id,
-            }
-        } else if let Some(path) = input.strip_prefix("fs:read:") {
-            ToolCall {
-                id: ToolCallId::new(),
-                tool_name: "filesystem".to_string(),
-                arguments: json!({ "action": "read", "path": path }),
-                requested_by: worker_id,
-            }
-        } else if let Some(path) = input.strip_prefix("fs:list:") {
-            ToolCall {
-                id: ToolCallId::new(),
-                tool_name: "filesystem".to_string(),
-                arguments: json!({ "action": "list", "path": path }),
-                requested_by: worker_id,
-            }
-        } else if let Some(command) = input.strip_prefix("shell:") {
-            ToolCall {
-                id: ToolCallId::new(),
-                tool_name: "shell".to_string(),
-                arguments: json!({ "command": command }),
-                requested_by: worker_id,
-            }
+        let command = if let Some(planner_prompt) = resumed_planner_prompt {
+            let escaped_planner_prompt = Self::shell_escape_single_quoted(planner_prompt);
+            let escaped_input = Self::shell_escape_single_quoted(input);
+            let active_events = resumed_active_event_count.unwrap_or(0);
+            format!(
+                "printf 'planner prompt: {}\\nactive events: {}\\nrequest: {}\\n'",
+                escaped_planner_prompt, active_events, escaped_input
+            )
         } else {
-            let command = if let Some(planner_prompt) = resumed_planner_prompt {
-                let escaped_planner_prompt = Self::shell_escape_single_quoted(planner_prompt);
-                let escaped_input = Self::shell_escape_single_quoted(input);
-                let active_events = resumed_active_event_count.unwrap_or(0);
-                format!(
-                    "printf 'planner prompt: {}\\nactive events: {}\\nrequest: {}\\n'",
-                    escaped_planner_prompt, active_events, escaped_input
-                )
-            } else {
-                "printf 'runtime placeholder task executed\\n'".to_string()
-            };
-            ToolCall {
-                id: ToolCallId::new(),
-                tool_name: "shell".to_string(),
-                arguments: json!({ "command": command }),
-                requested_by: worker_id,
-            }
+            "printf 'runtime placeholder task executed\\n'".to_string()
+        };
+        ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": command }),
+            requested_by: worker_id,
         }
+    }
+
+    fn worker_messages(
+        worker_prompt: &str,
+        resumed_planner_prompt: Option<&str>,
+        resumed_active_event_count: Option<usize>,
+    ) -> Vec<Message> {
+        let mut messages = Vec::new();
+        if let Some(planner_prompt) = resumed_planner_prompt {
+            let active_events = resumed_active_event_count.unwrap_or(0);
+            messages.push(Message {
+                role: MessageRole::System,
+                content: format!(
+                    "resumed planner prompt\nactive events: {active_events}\n{planner_prompt}"
+                ),
+            });
+        }
+        messages.push(Message {
+            role: MessageRole::User,
+            content: worker_prompt.to_string(),
+        });
+        messages
+    }
+
+    fn resolve_brains_for_profile(&self, profile: &AgentProfile) -> Result<BrainProviders> {
+        self.brain_registry.resolve_for_profile(profile)
     }
 
     #[instrument(skip(self, profile))]
@@ -980,12 +1018,131 @@ impl AgentRuntime {
                 )
                 .await?;
             }
-            let tool_call = self.build_tool_call(
-                &worker_prompt,
-                worker_id.clone(),
-                resumed_planner_prompt,
-                resumed_active_event_count,
-            );
+            let tool_call = self.parse_tool_call(&worker_prompt, worker_id.clone());
+            let resolved_brains = if tool_call.is_none() {
+                Some(self.resolve_brains_for_profile(&profile)?)
+            } else {
+                None
+            };
+            if tool_call.is_none()
+                && resolved_brains
+                    .as_ref()
+                    .and_then(|brains| brains.model.as_ref())
+                    .is_some()
+            {
+                let messages = Self::worker_messages(
+                    &worker_prompt,
+                    resumed_planner_prompt,
+                    resumed_active_event_count,
+                );
+                let model_provider = resolved_brains
+                    .expect("brains should be resolved when no tool call is present")
+                    .model
+                    .expect("model provider should be present");
+                let completion = model_provider.complete(&messages, &profile);
+                let completion_result =
+                    timeout(Duration::from_secs(profile.timeout_secs), completion).await;
+                let mut should_continue = false;
+                let failed = match completion_result {
+                    Ok(Ok(content)) => {
+                        last_state = self
+                            .persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::MessageMerged {
+                                    content: content.clone(),
+                                },
+                            )
+                            .await?;
+                        final_output = content;
+                        if matches!(
+                            profile.sub_agent_policy.critic_review_mode,
+                            CriticReviewMode::Always
+                        ) && Self::can_spawn_child(&profile, 0)
+                            && Self::can_spawn_more_children(&profile, spawned_children)
+                        {
+                            turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::ReviewRequest {
+                                    originating_prompt: worker_prompt.clone(),
+                                    reason: "review successful model turn".to_string(),
+                                },
+                            }));
+                            should_continue = true;
+                        }
+                        false
+                    }
+                    Ok(Err(error)) => {
+                        final_output = format!("model provider failed: {error}");
+                        true
+                    }
+                    Err(_) => {
+                        final_output = "model provider timed out".to_string();
+                        true
+                    }
+                };
+                if failed
+                    && matches!(
+                        profile.sub_agent_policy.critic_review_mode,
+                        CriticReviewMode::OnFailure | CriticReviewMode::Always
+                    )
+                    && Self::can_spawn_child(&profile, 0)
+                    && Self::can_spawn_more_children(&profile, spawned_children)
+                {
+                    let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                        prompt: worker_prompt.clone(),
+                        observation: CoordinatorObservation::ToolFailure {
+                            originating_prompt: worker_prompt.clone(),
+                            error_message: final_output.clone(),
+                        },
+                    });
+                    if self
+                        .plan_next_turn(
+                            match &next_coord_turn {
+                                PlannedTurn::Coordinator(coordinator) => coordinator,
+                                PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
+                                    unreachable!()
+                                }
+                            },
+                            &profile,
+                            spawned_children,
+                        )
+                        .is_some()
+                    {
+                        turn_queue.push_back(next_coord_turn);
+                        should_continue = true;
+                    }
+                }
+                self.persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::TurnCompleted {
+                        turn_index,
+                        actor: AgentRole::Worker,
+                        outcome: if failed {
+                            "model_failed".to_string()
+                        } else {
+                            "model_completed".to_string()
+                        },
+                        continue_to_next: should_continue,
+                    },
+                )
+                .await?;
+                turns_completed += 1;
+                if failed && !should_continue {
+                    last_state = ExecutionState::Failed;
+                    break;
+                }
+                continue;
+            }
+            let tool_call = tool_call.unwrap_or_else(|| {
+                self.fallback_placeholder_tool_call(
+                    &worker_prompt,
+                    worker_id.clone(),
+                    resumed_planner_prompt,
+                    resumed_active_event_count,
+                )
+            });
             self.persist_event(
                 &session_id,
                 &mut events,
@@ -1649,7 +1806,11 @@ mod tests {
             .await
             .expect("continue task");
 
-        assert!(continued.final_output.contains("planner prompt:"));
+        assert!(
+            continued
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
         assert!(continued.final_output.contains("active events:"));
         assert!(
             continued
@@ -1665,6 +1826,40 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerPromptPrepared { preview, .. } if preview == "resumed planner prompt"
+        )));
+    }
+
+    #[tokio::test]
+    async fn natural_language_worker_turn_uses_model_provider_binding() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task(
+                "summarize the current workspace".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        assert!(
+            handle
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
+        assert!(
+            handle
+                .final_output
+                .contains("request: summarize the current workspace")
+        );
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content } if content.contains("summarize the current workspace")
         )));
     }
 
@@ -1772,7 +1967,11 @@ mod tests {
             .await
             .expect("continue task");
 
-        assert!(continued.final_output.contains("planner prompt:"));
+        assert!(
+            continued
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
         assert!(
             continued
                 .final_output
