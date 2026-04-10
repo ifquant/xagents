@@ -35,7 +35,7 @@ pub struct PlanningTraceRecord {
     pub events: Vec<ExecutionEvent>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanningTraceSummary {
     pub trace_id: PlanningTraceId,
     pub request: Option<String>,
@@ -43,6 +43,45 @@ pub struct PlanningTraceSummary {
     pub instruction: Option<String>,
     pub outcome: Option<String>,
     pub event_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanningTraceSort {
+    Recent,
+    Events,
+    TraceId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanningTraceQuery {
+    pub path: Option<PlannedExecutionPath>,
+    pub outcome: Option<String>,
+    pub sort: PlanningTraceSort,
+    pub offset: usize,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanningTraceQueryResult {
+    pub total: usize,
+    pub offset: usize,
+    pub returned: usize,
+    pub traces: Vec<PlanningTraceSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTraceSummary {
+    pub session_id: SessionId,
+    pub trace: PlanningTraceSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalPlanningTraceQueryResult {
+    pub total_sessions: usize,
+    pub total: usize,
+    pub offset: usize,
+    pub returned: usize,
+    pub traces: Vec<SessionTraceSummary>,
 }
 
 impl ResumedContext {
@@ -127,6 +166,14 @@ impl SessionRecord {
         } else {
             self.planning_trace_summaries.clone()
         }
+    }
+
+    #[must_use]
+    pub fn query_planning_trace_summaries(
+        &self,
+        query: &PlanningTraceQuery,
+    ) -> PlanningTraceQueryResult {
+        query_trace_summaries(self.planning_trace_summaries(), query)
     }
 }
 
@@ -308,6 +355,74 @@ impl FileSessionStore {
         }
         Ok(())
     }
+
+    pub async fn list_session_ids(&self) -> Result<Vec<SessionId>> {
+        let mut session_ids = BTreeMap::<String, SessionId>::new();
+
+        let events_dir = self.base_dir.join("events");
+        if events_dir.exists() {
+            let mut dir = fs::read_dir(&events_dir).await?;
+            while let Some(entry) = dir.next_entry().await? {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                    session_ids.insert(stem.to_string(), SessionId(stem.to_string()));
+                }
+            }
+        }
+
+        let summaries_dir = self.base_dir.join("trace-summaries");
+        if summaries_dir.exists() {
+            let mut dir = fs::read_dir(&summaries_dir).await?;
+            while let Some(entry) = dir.next_entry().await? {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                    session_ids.insert(stem.to_string(), SessionId(stem.to_string()));
+                }
+            }
+        }
+
+        let mut session_ids: Vec<_> = session_ids.into_values().collect();
+        session_ids.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(session_ids)
+    }
+
+    pub async fn search_planning_trace_summaries(
+        &self,
+        query: &PlanningTraceQuery,
+    ) -> Result<GlobalPlanningTraceQueryResult> {
+        let session_ids = self.list_session_ids().await?;
+        let total_sessions = session_ids.len();
+        let mut traces = Vec::new();
+
+        for session_id in &session_ids {
+            let record = self.resume(session_id).await?;
+            let result = record.query_planning_trace_summaries(query);
+            traces.extend(result.traces.into_iter().map(|trace| SessionTraceSummary {
+                session_id: session_id.clone(),
+                trace,
+            }));
+        }
+
+        sort_global_trace_summaries(&mut traces, &query.sort);
+
+        let total = traces.len();
+        let traces = paginate(traces, query.offset, query.limit);
+        let returned = traces.len();
+
+        Ok(GlobalPlanningTraceQueryResult {
+            total_sessions,
+            total,
+            offset: query.offset,
+            returned,
+            traces,
+        })
+    }
 }
 
 #[async_trait]
@@ -461,6 +576,86 @@ fn rebuild_trace_summaries_from_events(events: &[ExecutionEvent]) -> Vec<Plannin
     }
 
     summaries
+}
+
+fn query_trace_summaries(
+    mut traces: Vec<PlanningTraceSummary>,
+    query: &PlanningTraceQuery,
+) -> PlanningTraceQueryResult {
+    traces.retain(|trace| {
+        let path_matches = query
+            .path
+            .as_ref()
+            .is_none_or(|expected| trace.path.as_ref() == Some(expected));
+        let outcome_matches = query
+            .outcome
+            .as_deref()
+            .is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
+        path_matches && outcome_matches
+    });
+
+    sort_trace_summaries(&mut traces, &query.sort);
+
+    let total = traces.len();
+    let traces = paginate(traces, query.offset, query.limit);
+    let returned = traces.len();
+
+    PlanningTraceQueryResult {
+        total,
+        offset: query.offset,
+        returned,
+        traces,
+    }
+}
+
+fn sort_trace_summaries(traces: &mut [PlanningTraceSummary], sort: &PlanningTraceSort) {
+    match sort {
+        PlanningTraceSort::Recent => traces.reverse(),
+        PlanningTraceSort::Events => traces.sort_by(|left, right| {
+            right
+                .event_count
+                .cmp(&left.event_count)
+                .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
+        }),
+        PlanningTraceSort::TraceId => {
+            traces.sort_by(|left, right| left.trace_id.0.cmp(&right.trace_id.0))
+        }
+    }
+}
+
+fn sort_global_trace_summaries(traces: &mut [SessionTraceSummary], sort: &PlanningTraceSort) {
+    match sort {
+        PlanningTraceSort::Recent => traces.sort_by(|left, right| {
+            right
+                .session_id
+                .0
+                .cmp(&left.session_id.0)
+                .then_with(|| right.trace.trace_id.0.cmp(&left.trace.trace_id.0))
+        }),
+        PlanningTraceSort::Events => traces.sort_by(|left, right| {
+            right
+                .trace
+                .event_count
+                .cmp(&left.trace.event_count)
+                .then_with(|| right.session_id.0.cmp(&left.session_id.0))
+                .then_with(|| left.trace.trace_id.0.cmp(&right.trace.trace_id.0))
+        }),
+        PlanningTraceSort::TraceId => traces.sort_by(|left, right| {
+            left.trace
+                .trace_id
+                .0
+                .cmp(&right.trace.trace_id.0)
+                .then_with(|| left.session_id.0.cmp(&right.session_id.0))
+        }),
+    }
+}
+
+fn paginate<T>(items: Vec<T>, offset: usize, limit: Option<usize>) -> Vec<T> {
+    let iter = items.into_iter().skip(offset);
+    match limit {
+        Some(limit) => iter.take(limit).collect(),
+        None => iter.collect(),
+    }
 }
 
 #[cfg(test)]
@@ -730,5 +925,129 @@ mod tests {
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].trace_id, second_trace);
         assert_eq!(summaries[1].trace_id, first_trace);
+    }
+
+    #[test]
+    fn session_trace_query_filters_and_paginates() {
+        let first_trace = PlanningTraceId("trace-001".to_string());
+        let second_trace = PlanningTraceId("trace-002".to_string());
+        let third_trace = PlanningTraceId("trace-003".to_string());
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: first_trace,
+                    request: Some("first".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    event_count: 2,
+                },
+                PlanningTraceSummary {
+                    trace_id: second_trace,
+                    request: Some("second".to_string()),
+                    path: Some(PlannedExecutionPath::Action),
+                    instruction: None,
+                    outcome: Some("tool_failed".to_string()),
+                    event_count: 5,
+                },
+                PlanningTraceSummary {
+                    trace_id: third_trace,
+                    request: Some("third".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    event_count: 3,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: Some(PlannedExecutionPath::Knowledge),
+            outcome: Some("message_merged".to_string()),
+            sort: PlanningTraceSort::Events,
+            offset: 0,
+            limit: Some(1),
+        });
+
+        assert_eq!(result.total, 2);
+        assert_eq!(result.returned, 1);
+        assert_eq!(result.traces[0].trace_id.0, "trace-003");
+    }
+
+    #[tokio::test]
+    async fn file_session_store_can_search_across_sessions() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let first_session = SessionId("session-a".to_string());
+        let second_session = SessionId("session-b".to_string());
+        let first_trace = PlanningTraceId("trace-a".to_string());
+        let second_trace = PlanningTraceId("trace-b".to_string());
+
+        for event in [
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id: first_trace.clone(),
+                turn_index: 1,
+                request: "look up docs".to_string(),
+                decision: PlanDecision {
+                    path: PlannedExecutionPath::Knowledge,
+                    instruction: Some("knowledge:docs".to_string()),
+                    reason: "test".to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({}),
+                },
+            },
+            ExecutionEvent::MessageMerged {
+                trace_id: Some(first_trace),
+                content: "knowledge result".to_string(),
+            },
+        ] {
+            store.append(&first_session, &event).await.expect("append");
+        }
+
+        for event in [
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id: second_trace.clone(),
+                turn_index: 1,
+                request: "run action".to_string(),
+                decision: PlanDecision {
+                    path: PlannedExecutionPath::Action,
+                    instruction: Some("action:run:{}".to_string()),
+                    reason: "test".to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({}),
+                },
+            },
+            ExecutionEvent::MessageMerged {
+                trace_id: Some(second_trace),
+                content: "action result".to_string(),
+            },
+        ] {
+            store.append(&second_session, &event).await.expect("append");
+        }
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: Some(PlannedExecutionPath::Knowledge),
+                outcome: Some("message_merged".to_string()),
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(result.total_sessions, 2);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.returned, 1);
+        assert_eq!(result.traces[0].session_id, first_session);
+        assert_eq!(
+            result.traces[0].trace.path,
+            Some(PlannedExecutionPath::Knowledge)
+        );
     }
 }

@@ -7,7 +7,10 @@ use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
-use xagents_session::{FileSessionStore, PlanningTraceRecord, PlanningTraceSummary};
+use xagents_session::{
+    FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceQuery, PlanningTraceQueryResult,
+    PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary, SessionTraceSummary,
+};
 use xagents_tools::BasicToolExecutor;
 
 #[derive(Parser)]
@@ -47,8 +50,24 @@ enum Commands {
         path: Option<TracePathFilter>,
         #[arg(long)]
         outcome: Option<String>,
-        #[arg(long, value_enum, default_value_t = TraceSort::Recent)]
-        sort: TraceSort,
+        #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
+        sort: CliTraceSort,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    TraceSearch {
+        #[arg(long)]
+        path: Option<TracePathFilter>,
+        #[arg(long)]
+        outcome: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
+        sort: CliTraceSort,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        limit: Option<usize>,
     },
     Schema,
 }
@@ -62,7 +81,7 @@ enum TracePathFilter {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
-enum TraceSort {
+enum CliTraceSort {
     Recent,
     Events,
     TraceId,
@@ -142,6 +161,8 @@ async fn main() -> Result<()> {
             path,
             outcome,
             sort,
+            offset,
+            limit,
         } => {
             let runtime = build_runtime(&cli.state_dir)?;
             let session_id = SessionId(session_id);
@@ -153,17 +174,40 @@ async fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("trace {} not found", trace_id.0))?;
                 print_trace(&trace)?;
             } else {
-                let traces = filter_and_sort_trace_summaries(
-                    record.planning_trace_summaries(),
-                    path.map(Into::into),
-                    outcome.as_deref(),
-                    sort,
-                );
+                let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+                    path: path.map(Into::into),
+                    outcome,
+                    sort: sort.into(),
+                    offset,
+                    limit,
+                });
                 println!("session_id={}", record.session_id.0);
-                println!("traces={}", traces.len());
-                for trace in traces {
+                print_trace_query_result(&result);
+                for trace in result.traces {
                     print_trace_summary(&trace);
                 }
+            }
+        }
+        Commands::TraceSearch {
+            path,
+            outcome,
+            sort,
+            offset,
+            limit,
+        } => {
+            let store = FileSessionStore::new(&cli.state_dir);
+            let result = store
+                .search_planning_trace_summaries(&PlanningTraceQuery {
+                    path: path.map(Into::into),
+                    outcome,
+                    sort: sort.into(),
+                    offset,
+                    limit,
+                })
+                .await?;
+            print_global_trace_query_result(&result);
+            for trace in result.traces {
+                print_session_trace_summary(&trace);
             }
         }
         Commands::Schema => {
@@ -223,33 +267,22 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     println!("trace_events={}", trace.event_count);
 }
 
-fn filter_and_sort_trace_summaries(
-    mut traces: Vec<PlanningTraceSummary>,
-    path: Option<PlannedExecutionPath>,
-    outcome: Option<&str>,
-    sort: TraceSort,
-) -> Vec<PlanningTraceSummary> {
-    traces.retain(|trace| {
-        let path_matches = path
-            .as_ref()
-            .is_none_or(|expected| trace.path.as_ref() == Some(expected));
-        let outcome_matches =
-            outcome.is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
-        path_matches && outcome_matches
-    });
+fn print_trace_query_result(result: &PlanningTraceQueryResult) {
+    println!("total={}", result.total);
+    println!("offset={}", result.offset);
+    println!("returned={}", result.returned);
+}
 
-    match sort {
-        TraceSort::Recent => traces.reverse(),
-        TraceSort::Events => traces.sort_by(|left, right| {
-            right
-                .event_count
-                .cmp(&left.event_count)
-                .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
-        }),
-        TraceSort::TraceId => traces.sort_by(|left, right| left.trace_id.0.cmp(&right.trace_id.0)),
-    }
+fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
+    println!("sessions={}", result.total_sessions);
+    println!("total={}", result.total);
+    println!("offset={}", result.offset);
+    println!("returned={}", result.returned);
+}
 
-    traces
+fn print_session_trace_summary(trace: &SessionTraceSummary) {
+    println!("session_id={}", trace.session_id.0);
+    print_trace_summary(&trace.trace);
 }
 
 impl From<TracePathFilter> for PlannedExecutionPath {
@@ -259,6 +292,16 @@ impl From<TracePathFilter> for PlannedExecutionPath {
             TracePathFilter::Model => PlannedExecutionPath::Model,
             TracePathFilter::Knowledge => PlannedExecutionPath::Knowledge,
             TracePathFilter::Action => PlannedExecutionPath::Action,
+        }
+    }
+}
+
+impl From<CliTraceSort> for PlanningTraceSort {
+    fn from(value: CliTraceSort) -> Self {
+        match value {
+            CliTraceSort::Recent => PlanningTraceSort::Recent,
+            CliTraceSort::Events => PlanningTraceSort::Events,
+            CliTraceSort::TraceId => PlanningTraceSort::TraceId,
         }
     }
 }

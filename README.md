@@ -347,6 +347,19 @@ xagents trace <session-id> --sort events
 - `--sort recent` 会按索引里的最近活跃顺序倒序展示
 - `--sort events` 会按 trace 事件数从高到低排序
 
+同一套查询边界现在也已经固化到 `session` crate 的 query API 里，并暴露了一个最小跨 session 搜索入口：
+
+```bash
+xagents trace-search --path knowledge --outcome message_merged --sort recent --limit 20
+```
+
+当前 `trace` / `trace-search` 都支持：
+
+- `--offset`
+- `--limit`
+
+其中 `trace-search` 会遍历 state 目录下所有已知 session，汇总匹配到的 trace summary，再按 query sort 返回分页结果。
+
 ## 推荐阅读顺序
 
 如果你要继续推进这个仓库，建议先读：
@@ -361,7 +374,7 @@ xagents trace <session-id> --sort events
 
 当前最合理的后续工作是：
 
-1. 把 trace summary 索引继续推进成更完整的查询视图，例如分页、多字段过滤和跨 session 检索
+1. 把跨 session trace 查询继续推进成更完整的索引面，例如组合过滤、统计聚合和更稳的全局 recent 语义
 2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
 3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
 4. 让 coordinator 能基于 knowledge/action 结果继续规划，而不是只做单跳路由
