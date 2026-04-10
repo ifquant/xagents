@@ -185,6 +185,14 @@ pub struct ModelFollowUpDirective {
     pub summary: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalObservationRequest {
+    pub kind: String,
+    pub originating_request: String,
+    pub tool_name: Option<String>,
+    pub result_summary: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfile {
     pub name: String,
@@ -528,5 +536,19 @@ mod tests {
         let json = serde_json::to_string(&directive).expect("serialize");
         let decoded: ModelFollowUpDirective = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, directive);
+    }
+
+    #[test]
+    fn external_observation_request_round_trips() {
+        let request = ExternalObservationRequest {
+            kind: "tool".to_string(),
+            originating_request: "summarize workspace".to_string(),
+            tool_name: Some("shell".to_string()),
+            result_summary: "listed files".to_string(),
+        };
+
+        let json = serde_json::to_string(&request).expect("serialize");
+        let decoded: ExternalObservationRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, request);
     }
 }

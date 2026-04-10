@@ -3,7 +3,10 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-use xagents_core::{AgentProfile, Message, MessageRole, PlanDecision, PlannedExecutionPath};
+use xagents_core::{
+    AgentProfile, ExternalObservationRequest, Message, MessageRole, PlanDecision,
+    PlannedExecutionPath,
+};
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
@@ -207,7 +210,10 @@ impl NullBrainProvider {
             .iter()
             .any(|binding| binding.starts_with("action."));
 
-        if lower.starts_with("continue after ") && has_model {
+        if (lower.starts_with("continue after ")
+            || serde_json::from_str::<ExternalObservationRequest>(normalized).is_ok())
+            && has_model
+        {
             if let Some(original) =
                 Self::replan_original_request(normalized).filter(|original| original.contains(':'))
             {
@@ -398,19 +404,26 @@ impl NullBrainProvider {
         serde_json::to_string(&decision).expect("plan decision should serialize")
     }
 
-    fn replan_original_request(request: &str) -> Option<&str> {
+    fn replan_original_request(request: &str) -> Option<String> {
+        if let Ok(observation) = serde_json::from_str::<ExternalObservationRequest>(request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
             .map(str::trim)
             .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BrainBindingKind, BrainRegistry};
-    use xagents_core::AgentProfile;
+    use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
+    use xagents_core::{AgentProfile, ExternalObservationRequest, PlannedExecutionPath};
 
     #[test]
     fn builtin_brain_registry_resolves_bindings() {
@@ -475,5 +488,25 @@ mod tests {
                 .to_string()
                 .contains("multiple model bindings are not supported yet")
         );
+    }
+
+    #[test]
+    fn planner_route_understands_structured_external_observation() {
+        let decision =
+            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
+                "planner router mode: model-backed",
+                &serde_json::to_string(&ExternalObservationRequest {
+                    kind: "tool".to_string(),
+                    originating_request: "summarize workspace".to_string(),
+                    tool_name: Some("shell".to_string()),
+                    result_summary: "listed files".to_string(),
+                })
+                .expect("serialize observation"),
+                &AgentProfile::coding_default(),
+            ))
+            .expect("decode plan decision");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
     }
 }

@@ -10,9 +10,10 @@ use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, Message, MessageRole, ModelFollowUpDirective, PlanDecision,
-    PlannedExecutionPath, PlanningTraceId, SessionCompaction, SessionId, SessionSnapshot, TaskId,
-    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
+    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
+    PlanDecision, PlannedExecutionPath, PlanningTraceId, SessionCompaction, SessionId,
+    SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult,
+    WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -304,7 +305,7 @@ impl PlannerRouter for HeuristicPlannerRouter {
         _brains: Option<&BrainProviders>,
     ) -> Option<PlanDecision> {
         let normalized = request.trim();
-        if normalized.starts_with("continue after ") {
+        if AgentRuntime::is_external_result_follow_up(normalized) {
             if AgentRuntime::replan_original_request(normalized)
                 .is_some_and(|original| original.contains(':'))
             {
@@ -438,7 +439,7 @@ impl PlannerRouter for ModelBackedPlannerRouter {
         profile: &AgentProfile,
         brains: Option<&BrainProviders>,
     ) -> Option<PlanDecision> {
-        if request.contains(':') && !request.trim().starts_with("continue after ") {
+        if request.contains(':') && !AgentRuntime::is_external_result_follow_up(request.trim()) {
             return None;
         }
 
@@ -895,9 +896,15 @@ impl AgentRuntime {
         result: &ToolResult,
     ) -> String {
         let output = Self::summarize_result_output(result);
-        format!(
+        serde_json::to_string(&ExternalObservationRequest {
+            kind: "tool".to_string(),
+            originating_request: originating_prompt.to_string(),
+            tool_name: Some(tool_name.to_string()),
+            result_summary: output.clone(),
+        })
+        .unwrap_or_else(|_| format!(
             "continue after tool result\noriginal request: {originating_prompt}\ntool: {tool_name}\nresult: {output}"
-        )
+        ))
     }
 
     fn replan_request_from_brain_result(
@@ -905,22 +912,37 @@ impl AgentRuntime {
         result_kind: &str,
         content: &str,
     ) -> String {
-        format!(
+        serde_json::to_string(&ExternalObservationRequest {
+            kind: result_kind.to_string(),
+            originating_request: originating_prompt.to_string(),
+            tool_name: None,
+            result_summary: content.trim().to_string(),
+        })
+        .unwrap_or_else(|_| format!(
             "continue after {result_kind} result\noriginal request: {originating_prompt}\nresult: {}",
             content.trim()
-        )
+        ))
     }
 
-    fn replan_original_request(replan_request: &str) -> Option<&str> {
+    fn replan_original_request(replan_request: &str) -> Option<String> {
+        if let Ok(observation) = serde_json::from_str::<ExternalObservationRequest>(replan_request)
+        {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         replan_request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
             .map(str::trim)
             .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
     }
 
     fn is_external_result_follow_up(request: &str) -> bool {
         request.trim().starts_with("continue after ")
+            || serde_json::from_str::<ExternalObservationRequest>(request).is_ok()
     }
 
     fn parse_model_follow_up_directive(content: &str) -> Option<ModelFollowUpDirective> {
@@ -2185,7 +2207,7 @@ mod tests {
                 .find(|message| matches!(message.role, MessageRole::User))
                 .map(|message| message.content.as_str())
                 .unwrap_or_default();
-            if request.starts_with("continue after ") {
+            if AgentRuntime::is_external_result_follow_up(request) {
                 Ok(serde_json::to_string(&ModelFollowUpDirective {
                     next_instruction: "shell:printf 'model follow-up\\n'".to_string(),
                     summary: Some("observed tool output".to_string()),
@@ -2230,7 +2252,9 @@ mod tests {
                 .expect("lock requests")
                 .push(request.to_string());
 
-            if request.contains("original request: shell:printf 'initial tool\\n'") {
+            if AgentRuntime::replan_original_request(request).as_deref()
+                == Some("shell:printf 'initial tool\\n'")
+            {
                 Some(AgentRuntime::plan_decision(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'follow-up tool\\n'".to_string()),
@@ -2238,7 +2262,10 @@ mod tests {
                     1.0,
                     json!({ "source": "tool-success" }),
                 ))
-            } else if request.starts_with("continue after knowledge result") {
+            } else if serde_json::from_str::<ExternalObservationRequest>(request)
+                .ok()
+                .is_some_and(|obs| obs.kind == "knowledge")
+            {
                 Some(AgentRuntime::plan_decision(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'knowledge follow-up\\n'".to_string()),
@@ -2629,10 +2656,11 @@ mod tests {
                 .final_output
                 .contains("model provider placeholder for coding-default")
         );
+        assert!(handle.final_output.contains("\"kind\":\"knowledge\""));
         assert!(
             handle
                 .final_output
-                .contains("continue after knowledge result")
+                .contains("\"originating_request\":\"look up workspace layout\"")
         );
 
         let resumed = runtime
@@ -2727,11 +2755,16 @@ mod tests {
             .await
             .expect("continue task");
 
-        assert!(continued.final_output.contains("\"action\": \"plan_step\""));
         assert!(
             continued
                 .final_output
-                .contains("\"status\": \"placeholder\"")
+                .contains("model provider placeholder for coding-default")
+        );
+        assert!(continued.final_output.contains("\"kind\":\"action\""));
+        assert!(
+            continued
+                .final_output
+                .contains("\"originating_request\":\"run action plan_step\"")
         );
 
         let resumed = runtime
@@ -2818,10 +2851,11 @@ mod tests {
                 .final_output
                 .contains("model provider placeholder for coding-default")
         );
+        assert!(continued.final_output.contains("\"kind\":\"tool\""));
         assert!(
             continued
                 .final_output
-                .contains("continue after tool result")
+                .contains("\"originating_request\":\"repeat last output\"")
         );
 
         let resumed = runtime
@@ -3016,7 +3050,7 @@ mod tests {
 
         let decision = router
             .route_request(
-                "continue after tool result\noriginal request: summarize the workspace\ntool: shell\nresult: listed files",
+                "{\"kind\":\"tool\",\"originating_request\":\"summarize the workspace\",\"tool_name\":\"shell\",\"result_summary\":\"listed files\"}",
                 None,
                 &profile,
                 Some(&brains),
@@ -3051,7 +3085,8 @@ mod tests {
             event,
             ExecutionEvent::MessageMerged { content, .. }
                 if content.contains("model provider placeholder for coding-default")
-                    && content.contains("continue after knowledge result")
+                    && content.contains("\"kind\":\"knowledge\"")
+                    && content.contains("\"originating_request\":\"look up workspace layout\"")
         )));
         assert!(!resumed.events.iter().any(|event| matches!(
             event,
