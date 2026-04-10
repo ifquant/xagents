@@ -300,6 +300,12 @@ pub enum ExecutionEvent {
         instruction: String,
         reason: String,
     },
+    PlannerPromptPrepared {
+        turn_index: u32,
+        summary_present: bool,
+        active_event_count: u32,
+        preview: String,
+    },
     StateChanged {
         from: ExecutionState,
         to: ExecutionState,
@@ -363,6 +369,7 @@ impl ExecutionState {
             | ExecutionEvent::AgentSpawned { .. }
             | ExecutionEvent::TurnStarted { .. }
             | ExecutionEvent::CoordinatorPlanned { .. }
+            | ExecutionEvent::PlannerPromptPrepared { .. }
             | ExecutionEvent::ToolCallRequested { .. }
             | ExecutionEvent::ToolCallApproved { .. }
             | ExecutionEvent::ToolCallStarted { .. }

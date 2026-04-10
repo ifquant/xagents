@@ -23,6 +23,7 @@
 - resumed context 重建接口
 - session continue 执行入口
 - resumed natural-language planning hint
+- planner prompt rebuild hook
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个基础工具
 - `BrainProvider` 三层接口占位
@@ -169,6 +170,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `resume` 会同时返回完整事件流和 compaction 后的 `active_events`
 - `resume_context` 会把 `summary + active_events` 组装成恢复后的可消费上下文
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示
+- 恢复后的自然语言输入现在会先重建一个 planner prompt，并通过 `PlannerPromptPrepared` 事件落盘
 
 当前默认 compaction hook 已经升级成一个轻量 history window 策略：当 turn 数达到阈值时，生成 summary，并只保留最近一段 events 作为 active history。
 
@@ -228,6 +230,6 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 当前最合理的后续工作是：
 
-1. 把 resumed context 从当前占位提示，升级成真正的 planner prompt / policy 输入
+1. 让 coordinator 真正根据 rebuilt planner prompt 改变 routing / tool selection，而不是只把它传给默认占位执行
 2. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 3. 之后再考虑真实 brain adapters、daemon / RPC 和 richer CLI

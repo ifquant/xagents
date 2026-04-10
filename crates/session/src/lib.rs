@@ -23,6 +23,23 @@ pub struct ResumedContext {
     pub final_output: Option<String>,
 }
 
+impl ResumedContext {
+    #[must_use]
+    pub fn planner_prompt_for(&self, request: &str) -> String {
+        let summary = self.summary.as_deref().unwrap_or("none");
+        let final_output = self.final_output.as_deref().unwrap_or("none");
+        format!(
+            "resumed planner prompt\ncompleted turns: {}\nactive window start seq: {}\nactive events: {}\nsummary: {}\nlast final output: {}\nnew request: {}",
+            self.turns_completed,
+            self.active_window_start_seq,
+            self.active_events.len(),
+            summary,
+            final_output,
+            request
+        )
+    }
+}
+
 impl SessionRecord {
     #[must_use]
     pub fn resumed_context(&self) -> ResumedContext {
@@ -255,5 +272,8 @@ mod tests {
         assert_eq!(context.active_events.len(), 1);
         assert_eq!(context.turns_completed, 1);
         assert_eq!(context.summary.as_deref(), Some("summary"));
+        assert!(context
+            .planner_prompt_for("next step")
+            .contains("new request: next step"));
     }
 }

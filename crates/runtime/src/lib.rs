@@ -27,7 +27,7 @@ enum PlannedTurn {
     Coordinator(CoordinatorTurn),
     Worker {
         prompt: String,
-        resumed_summary: Option<String>,
+        resumed_planner_prompt: Option<String>,
         resumed_active_event_count: Option<usize>,
     },
     Critic { prompt: String },
@@ -46,6 +46,7 @@ enum CoordinatorObservation {
         summary_present: bool,
         active_event_count: usize,
         prior_turns_completed: u32,
+        planner_prompt: String,
     },
     ToolSuccess {
         originating_prompt: String,
@@ -241,7 +242,7 @@ impl AgentRuntime {
             CoordinatorObservation::InitialInput => Some(CoordinatorDecision {
                 next_turn: PlannedTurn::Worker {
                     prompt: turn.prompt.clone(),
-                    resumed_summary: None,
+                    resumed_planner_prompt: None,
                     resumed_active_event_count: None,
                 },
                 reason: "dispatch initial worker turn".to_string(),
@@ -250,20 +251,15 @@ impl AgentRuntime {
                 summary_present,
                 active_event_count,
                 prior_turns_completed,
+                planner_prompt,
             } => Some(CoordinatorDecision {
                 next_turn: PlannedTurn::Worker {
                     prompt: turn.prompt.clone(),
-                    resumed_summary: if *summary_present {
-                        Some(format!(
-                            "restored summary available with {active_event_count} active events after {prior_turns_completed} turns"
-                        ))
-                    } else {
-                        None
-                    },
+                    resumed_planner_prompt: Some(planner_prompt.clone()),
                     resumed_active_event_count: Some(*active_event_count),
                 },
                 reason: format!(
-                    "dispatch resumed worker turn with summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                    "dispatch resumed worker turn with rebuilt planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
                 ),
             }),
             CoordinatorObservation::ToolSuccess {
@@ -279,7 +275,7 @@ impl AgentRuntime {
                         return Some(CoordinatorDecision {
                             next_turn: PlannedTurn::Worker {
                                 prompt: format!("fs:read:{path}"),
-                                resumed_summary: None,
+                                resumed_planner_prompt: None,
                                 resumed_active_event_count: None,
                             },
                             reason: format!(
@@ -351,7 +347,7 @@ impl AgentRuntime {
         &self,
         input: &str,
         worker_id: AgentId,
-        resumed_summary: Option<&str>,
+        resumed_planner_prompt: Option<&str>,
         resumed_active_event_count: Option<usize>,
     ) -> ToolCall {
         if let Some(rest) = input.strip_prefix("search:") {
@@ -386,13 +382,13 @@ impl AgentRuntime {
                 requested_by: worker_id,
             }
         } else {
-            let command = if let Some(summary) = resumed_summary {
-                let escaped_summary = Self::shell_escape_single_quoted(summary);
+            let command = if let Some(planner_prompt) = resumed_planner_prompt {
+                let escaped_planner_prompt = Self::shell_escape_single_quoted(planner_prompt);
                 let escaped_input = Self::shell_escape_single_quoted(input);
                 let active_events = resumed_active_event_count.unwrap_or(0);
                 format!(
-                    "printf 'resumed context summary: {}\\nactive events: {}\\nrequest: {}\\n'",
-                    escaped_summary, active_events, escaped_input
+                    "printf 'planner prompt: {}\\nactive events: {}\\nrequest: {}\\n'",
+                    escaped_planner_prompt, active_events, escaped_input
                 )
             } else {
                 "printf 'runtime placeholder task executed\\n'".to_string()
@@ -489,6 +485,7 @@ impl AgentRuntime {
                 summary_present: context.summary.is_some(),
                 active_event_count: context.active_events.len(),
                 prior_turns_completed: context.turns_completed,
+                planner_prompt: context.planner_prompt_for(&input),
             }
         } else {
             self
@@ -779,21 +776,35 @@ impl AgentRuntime {
                 PlannedTurn::Worker { prompt, .. } => prompt.clone(),
                 PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
             };
-            let (resumed_summary, resumed_active_event_count) = match &turn {
+            let (resumed_planner_prompt, resumed_active_event_count) = match &turn {
                 PlannedTurn::Worker {
-                    resumed_summary,
+                    resumed_planner_prompt,
                     resumed_active_event_count,
                     ..
                 } => (
-                    resumed_summary.as_deref(),
+                    resumed_planner_prompt.as_deref(),
                     *resumed_active_event_count,
                 ),
                 PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
             };
+            if let Some(planner_prompt) = resumed_planner_prompt {
+                self
+                    .persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::PlannerPromptPrepared {
+                            turn_index,
+                            summary_present: true,
+                            active_event_count: resumed_active_event_count.unwrap_or(0) as u32,
+                            preview: planner_prompt.lines().next().unwrap_or_default().to_string(),
+                        },
+                    )
+                    .await?;
+            }
             let tool_call = self.build_tool_call(
                 &worker_prompt,
                 worker_id.clone(),
-                resumed_summary,
+                resumed_planner_prompt,
                 resumed_active_event_count,
             );
             self
@@ -1405,8 +1416,20 @@ mod tests {
             .await
             .expect("continue task");
 
-        assert!(continued.final_output.contains("resumed context summary:"));
+        assert!(continued.final_output.contains("planner prompt:"));
         assert!(continued.final_output.contains("active events:"));
         assert!(continued.final_output.contains("request: what should we do next"));
+        assert!(continued
+            .final_output
+            .contains("resumed planner prompt"));
+
+        let resumed = runtime
+            .resume_session(&initial.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerPromptPrepared { preview, .. } if preview == "resumed planner prompt"
+        )));
     }
 }
