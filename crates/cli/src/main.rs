@@ -8,8 +8,9 @@ use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
 use xagents_session::{
-    FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceQuery, PlanningTraceQueryResult,
-    PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary, SessionTraceSummary,
+    FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceGroupBy, PlanningTraceQuery,
+    PlanningTraceQueryResult, PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary,
+    SessionTraceSummary,
 };
 use xagents_tools::BasicToolExecutor;
 
@@ -50,6 +51,12 @@ enum Commands {
         path: Option<TracePathFilter>,
         #[arg(long)]
         outcome: Option<String>,
+        #[arg(long)]
+        updated_after_ns: Option<u128>,
+        #[arg(long)]
+        updated_before_ns: Option<u128>,
+        #[arg(long, value_enum)]
+        group_by: Vec<CliTraceGroupBy>,
         #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
         sort: CliTraceSort,
         #[arg(long, default_value_t = 0)]
@@ -62,6 +69,12 @@ enum Commands {
         path: Option<TracePathFilter>,
         #[arg(long)]
         outcome: Option<String>,
+        #[arg(long)]
+        updated_after_ns: Option<u128>,
+        #[arg(long)]
+        updated_before_ns: Option<u128>,
+        #[arg(long, value_enum)]
+        group_by: Vec<CliTraceGroupBy>,
         #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
         sort: CliTraceSort,
         #[arg(long, default_value_t = 0)]
@@ -85,6 +98,13 @@ enum CliTraceSort {
     Recent,
     Events,
     TraceId,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliTraceGroupBy {
+    Path,
+    Outcome,
+    PathOutcome,
 }
 
 #[tokio::main]
@@ -160,6 +180,9 @@ async fn main() -> Result<()> {
             trace_id,
             path,
             outcome,
+            updated_after_ns,
+            updated_before_ns,
+            group_by,
             sort,
             offset,
             limit,
@@ -177,6 +200,9 @@ async fn main() -> Result<()> {
                 let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
                     outcome,
+                    updated_after_ns,
+                    updated_before_ns,
+                    group_by: group_by.into_iter().map(Into::into).collect(),
                     sort: sort.into(),
                     offset,
                     limit,
@@ -191,6 +217,9 @@ async fn main() -> Result<()> {
         Commands::TraceSearch {
             path,
             outcome,
+            updated_after_ns,
+            updated_before_ns,
+            group_by,
             sort,
             offset,
             limit,
@@ -200,6 +229,9 @@ async fn main() -> Result<()> {
                 .search_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
                     outcome,
+                    updated_after_ns,
+                    updated_before_ns,
+                    group_by: group_by.into_iter().map(Into::into).collect(),
                     sort: sort.into(),
                     offset,
                     limit,
@@ -286,6 +318,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for (outcome, count) in &result.stats.outcome_counts {
         println!("stats_outcome_{outcome}={count}");
     }
+    for (group, count) in &result.stats.grouped_counts {
+        println!("stats_group_{group}={count}");
+    }
 }
 
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
@@ -310,6 +345,16 @@ impl From<CliTraceSort> for PlanningTraceSort {
             CliTraceSort::Recent => PlanningTraceSort::Recent,
             CliTraceSort::Events => PlanningTraceSort::Events,
             CliTraceSort::TraceId => PlanningTraceSort::TraceId,
+        }
+    }
+}
+
+impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
+    fn from(value: CliTraceGroupBy) -> Self {
+        match value {
+            CliTraceGroupBy::Path => PlanningTraceGroupBy::Path,
+            CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
+            CliTraceGroupBy::PathOutcome => PlanningTraceGroupBy::PathOutcome,
         }
     }
 }

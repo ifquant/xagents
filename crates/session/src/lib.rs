@@ -59,6 +59,9 @@ pub enum PlanningTraceSort {
 pub struct PlanningTraceQuery {
     pub path: Option<PlannedExecutionPath>,
     pub outcome: Option<String>,
+    pub updated_after_ns: Option<u128>,
+    pub updated_before_ns: Option<u128>,
+    pub group_by: Vec<PlanningTraceGroupBy>,
     pub sort: PlanningTraceSort,
     pub offset: usize,
     pub limit: Option<usize>,
@@ -91,8 +94,17 @@ pub struct GlobalPlanningTraceQueryResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanningTraceAggregateStats {
+    pub grouped_by: Vec<PlanningTraceGroupBy>,
     pub path_counts: BTreeMap<String, usize>,
     pub outcome_counts: BTreeMap<String, usize>,
+    pub grouped_counts: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanningTraceGroupBy {
+    Path,
+    Outcome,
+    PathOutcome,
 }
 
 impl ResumedContext {
@@ -431,7 +443,7 @@ impl FileSessionStore {
         sort_global_trace_summaries(&mut traces, &query.sort);
 
         let total = traces.len();
-        let stats = aggregate_trace_stats(&traces);
+        let stats = aggregate_trace_stats(&traces, &query.group_by);
         let traces = paginate(traces, query.offset, query.limit);
         let returned = traces.len();
 
@@ -628,7 +640,13 @@ fn query_trace_summaries(
             .outcome
             .as_deref()
             .is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
-        path_matches && outcome_matches
+        let updated_after_matches = query
+            .updated_after_ns
+            .is_none_or(|expected| trace.last_updated_at_ns >= expected);
+        let updated_before_matches = query
+            .updated_before_ns
+            .is_none_or(|expected| trace.last_updated_at_ns <= expected);
+        path_matches && outcome_matches && updated_after_matches && updated_before_matches
     });
 
     sort_trace_summaries(&mut traces, &query.sort);
@@ -701,28 +719,45 @@ fn paginate<T>(items: Vec<T>, offset: usize, limit: Option<usize>) -> Vec<T> {
     }
 }
 
-fn aggregate_trace_stats(traces: &[SessionTraceSummary]) -> PlanningTraceAggregateStats {
+fn aggregate_trace_stats(
+    traces: &[SessionTraceSummary],
+    group_by: &[PlanningTraceGroupBy],
+) -> PlanningTraceAggregateStats {
     let mut path_counts = BTreeMap::new();
     let mut outcome_counts = BTreeMap::new();
+    let mut grouped_counts = BTreeMap::new();
 
     for trace in traces {
         let path_key = trace.trace.path.as_ref().map_or_else(
             || "unknown".to_string(),
             |path| format!("{path:?}").to_lowercase(),
         );
-        *path_counts.entry(path_key).or_insert(0) += 1;
+        *path_counts.entry(path_key.clone()).or_insert(0) += 1;
 
         let outcome_key = trace
             .trace
             .outcome
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
-        *outcome_counts.entry(outcome_key).or_insert(0) += 1;
+        *outcome_counts.entry(outcome_key.clone()).or_insert(0) += 1;
+
+        for group in group_by {
+            let key = match group {
+                PlanningTraceGroupBy::Path => format!("path:{path_key}"),
+                PlanningTraceGroupBy::Outcome => format!("outcome:{outcome_key}"),
+                PlanningTraceGroupBy::PathOutcome => {
+                    format!("path:{path_key}|outcome:{outcome_key}")
+                }
+            };
+            *grouped_counts.entry(key).or_insert(0) += 1;
+        }
     }
 
     PlanningTraceAggregateStats {
+        grouped_by: group_by.to_vec(),
         path_counts,
         outcome_counts,
+        grouped_counts,
     }
 }
 
@@ -1060,6 +1095,9 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: Some(PlannedExecutionPath::Knowledge),
             outcome: Some("message_merged".to_string()),
+            updated_after_ns: None,
+            updated_before_ns: None,
+            group_by: Vec::new(),
             sort: PlanningTraceSort::Events,
             offset: 0,
             limit: Some(1),
@@ -1125,6 +1163,9 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: Some("message_merged".to_string()),
+                updated_after_ns: None,
+                updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::Path, PlanningTraceGroupBy::Outcome],
                 sort: PlanningTraceSort::Recent,
                 offset: 0,
                 limit: Some(10),
@@ -1141,8 +1182,14 @@ mod tests {
             result.traces[0].trace.path,
             Some(PlannedExecutionPath::Knowledge)
         );
+        assert_eq!(result.stats.grouped_by.len(), 2);
         assert_eq!(result.stats.path_counts.get("knowledge"), Some(&1));
         assert_eq!(result.stats.outcome_counts.get("message_merged"), Some(&1));
+        assert_eq!(result.stats.grouped_counts.get("path:knowledge"), Some(&1));
+        assert_eq!(
+            result.stats.grouped_counts.get("outcome:message_merged"),
+            Some(&1)
+        );
     }
 
     #[tokio::test]
@@ -1198,6 +1245,9 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                group_by: Vec::new(),
                 sort: PlanningTraceSort::Recent,
                 offset: 0,
                 limit: Some(10),
@@ -1210,5 +1260,50 @@ mod tests {
         assert!(
             result.traces[0].trace.last_updated_at_ns >= result.traces[1].trace.last_updated_at_ns
         );
+    }
+
+    #[test]
+    fn session_trace_query_respects_update_window() {
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-early".to_string()),
+                    request: Some("early".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    event_count: 1,
+                    last_updated_at_ns: 100,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-late".to_string()),
+                    request: Some("late".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    event_count: 1,
+                    last_updated_at_ns: 300,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            outcome: None,
+            updated_after_ns: Some(200),
+            updated_before_ns: Some(400),
+            group_by: Vec::new(),
+            sort: PlanningTraceSort::Recent,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(result.total, 1);
+        assert_eq!(result.traces[0].trace_id.0, "trace-late");
     }
 }
