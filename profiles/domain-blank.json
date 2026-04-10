@@ -9,6 +9,7 @@
     "critic_review_mode": "Never",
     "max_children_per_task": 0
   },
+  "planner_router": "Disabled",
   "tool_allowlist": [],
   "brain_bindings": [
     "knowledge.placeholder"

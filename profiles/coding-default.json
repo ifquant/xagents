@@ -10,6 +10,7 @@
     "critic_review_mode": "OnFailure",
     "max_children_per_task": 2
   },
+  "planner_router": "Heuristic",
   "tool_allowlist": [
     "shell",
     "filesystem",

@@ -2,8 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
+    ExecutionState, PlannerRouterKind, SessionCompaction, SessionId, SessionSnapshot, TaskId,
+    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -104,6 +104,9 @@ pub struct StaticPermissionGate;
 
 #[derive(Default)]
 pub struct HeuristicPlannerRouter;
+
+#[derive(Default)]
+pub struct DisabledPlannerRouter;
 
 #[derive(Default)]
 pub struct NoopCompactionHook;
@@ -248,6 +251,17 @@ impl PlannerRouter for HeuristicPlannerRouter {
     }
 }
 
+impl PlannerRouter for DisabledPlannerRouter {
+    fn route_resumed_request(
+        &self,
+        _request: &str,
+        _planner_prompt: &str,
+        _profile: &AgentProfile,
+    ) -> Option<String> {
+        None
+    }
+}
+
 pub struct AgentRuntime {
     session_store: Arc<dyn SessionStore>,
     tool_executor: Arc<dyn ToolExecutor>,
@@ -285,6 +299,14 @@ impl AgentRuntime {
     pub fn with_planner_router(mut self, planner_router: Arc<dyn PlannerRouter>) -> Self {
         self.planner_router = planner_router;
         self
+    }
+
+    #[must_use]
+    pub fn planner_router_for_profile(profile: &AgentProfile) -> Arc<dyn PlannerRouter> {
+        match profile.planner_router {
+            PlannerRouterKind::Disabled => Arc::new(DisabledPlannerRouter),
+            PlannerRouterKind::Heuristic => Arc::new(HeuristicPlannerRouter),
+        }
     }
 
     #[must_use]
@@ -1618,6 +1640,46 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "shell:printf 'router override\\n'"
+        )));
+    }
+
+    #[tokio::test]
+    async fn disabled_profile_router_skips_resumed_heuristic_routing() {
+        let dir = tempdir().expect("tempdir");
+        let mut disabled_router_profile = AgentProfile::coding_default();
+        disabled_router_profile.planner_router = PlannerRouterKind::Disabled;
+        let runtime = runtime_for(&dir)
+            .with_planner_router(AgentRuntime::planner_router_for_profile(
+                &disabled_router_profile,
+            ));
+        let initial = runtime
+            .start_task(
+                "shell:printf 'first run\\n'".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        let continued = runtime
+            .continue_session(
+                initial.session_id.clone(),
+                "repeat last output".to_string(),
+                disabled_router_profile,
+            )
+            .await
+            .expect("continue task");
+
+        assert!(continued.final_output.contains("planner prompt:"));
+        assert!(continued.final_output.contains("request: repeat last output"));
+        assert_ne!(continued.final_output.trim(), "first run");
+
+        let resumed = runtime
+            .resume_session(&initial.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction == "repeat last output"
         )));
     }
 }
