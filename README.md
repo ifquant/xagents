@@ -212,6 +212,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `resume` 会同时返回完整事件流和 compaction 后的 `active_events`
 - `resume_context` 会把 `summary + active_events` 组装成恢复后的可消费上下文
 - `resume_context` 现在还会返回 typed `SessionMemoryPacket`
+- `SessionMemoryPacket` 现在不只带 `open_steps` 文本，还会携带 queue-aware memory：`active_queue`、`active_queue_goal`、`active_queue_done_condition`、`last_queue_update_action`
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示
 - 恢复后的自然语言输入现在会先重建一个 planner prompt，并通过 `PlannerPromptPrepared` 事件落盘
 - coordinator 现在会对部分恢复后的自然语言请求做轻量路由，例如转成 `search:`、`fs:*` 或基于上次输出生成 `shell:`

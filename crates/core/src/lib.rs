@@ -306,14 +306,30 @@ pub struct TimeoutObservation {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionMemoryPacket {
+    #[serde(default)]
     pub session_goal: Option<String>,
+    #[serde(default)]
     pub completed_steps: Vec<String>,
+    #[serde(default)]
     pub open_steps: Vec<String>,
+    #[serde(default)]
     pub important_outputs: Vec<String>,
+    #[serde(default)]
     pub tool_findings: Vec<String>,
+    #[serde(default)]
     pub critic_findings: Vec<String>,
+    #[serde(default)]
     pub pending_questions: Vec<String>,
+    #[serde(default)]
     pub last_user_intent: Option<String>,
+    #[serde(default)]
+    pub active_queue: Option<TaskQueue>,
+    #[serde(default)]
+    pub active_queue_goal: Option<String>,
+    #[serde(default)]
+    pub active_queue_done_condition: Option<String>,
+    #[serde(default)]
+    pub last_queue_update_action: Option<QueueUpdateAction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -847,6 +863,18 @@ mod tests {
                 critic_findings: vec![],
                 pending_questions: vec![],
                 last_user_intent: Some("inspect workspace".to_string()),
+                active_queue: Some(TaskQueue {
+                    steps: vec![TaskStep {
+                        id: TaskStepId("step-1".to_string()),
+                        kind: TaskStepKind::Model,
+                        instruction: "summarize findings".to_string(),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
+                }),
+                active_queue_goal: Some("inspect workspace".to_string()),
+                active_queue_done_condition: Some("queue exhausted".to_string()),
+                last_queue_update_action: Some(QueueUpdateAction::Replace),
             }),
             remaining_steps: 8,
             remaining_tool_calls: 3,

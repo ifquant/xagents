@@ -1549,6 +1549,9 @@ impl AgentRuntime {
         let mut last_user_intent = None;
         let mut session_goal = None;
         let mut current_queue_steps = Vec::new();
+        let mut current_queue_goal = None;
+        let mut current_queue_done_condition = None;
+        let mut last_queue_update_action = None;
 
         for event in events {
             match event {
@@ -1563,8 +1566,35 @@ impl AgentRuntime {
                         session_goal = Some(planning_artifact.goal.clone());
                     }
                 }
-                ExecutionEvent::TaskQueueRecorded { queue, .. } => {
-                    current_queue_steps = queue.steps.clone();
+                ExecutionEvent::TaskQueueRecorded {
+                    queue_update_action,
+                    queue,
+                    goal,
+                    done_condition,
+                    ..
+                } => {
+                    last_queue_update_action = Some(queue_update_action.clone());
+                    current_queue_goal = Some(goal.clone());
+                    current_queue_done_condition = Some(done_condition.clone());
+                    match queue_update_action {
+                        QueueUpdateAction::Replace => {
+                            current_queue_steps = queue.steps.clone();
+                        }
+                        QueueUpdateAction::Append => {
+                            current_queue_steps.retain(|step| {
+                                !matches!(
+                                    step.status,
+                                    TaskStepStatus::Completed
+                                        | TaskStepStatus::Failed
+                                        | TaskStepStatus::Skipped
+                                )
+                            });
+                            current_queue_steps.extend(queue.steps.clone());
+                        }
+                        QueueUpdateAction::Stop => {
+                            current_queue_steps.clear();
+                        }
+                    }
                 }
                 ExecutionEvent::TaskStepStarted { task_step_id, .. } => {
                     if let Some(step) = current_queue_steps
@@ -1643,6 +1673,16 @@ impl AgentRuntime {
             critic_findings,
             pending_questions: Vec::new(),
             last_user_intent,
+            active_queue: if current_queue_steps.is_empty() {
+                None
+            } else {
+                Some(TaskQueue {
+                    steps: current_queue_steps,
+                })
+            },
+            active_queue_goal: current_queue_goal,
+            active_queue_done_condition: current_queue_done_condition,
+            last_queue_update_action,
         }
     }
 
@@ -5301,5 +5341,48 @@ mod tests {
             event,
             ExecutionEvent::MessageMerged { content, .. } if content.contains("after model")
         )));
+    }
+
+    #[tokio::test]
+    async fn resume_context_carries_queue_aware_memory_packet() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(MultiStepPlannerRouter));
+
+        let handle = runtime
+            .start_task(
+                "run a two step queue".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        let context = runtime
+            .resume_context(&handle.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.clone().expect("memory packet");
+
+        assert_eq!(
+            packet.last_queue_update_action,
+            Some(QueueUpdateAction::Replace)
+        );
+        let active_queue = packet.active_queue.expect("active queue snapshot");
+        assert_eq!(active_queue.steps.len(), 2);
+        assert!(
+            active_queue
+                .steps
+                .iter()
+                .all(|step| matches!(step.status, TaskStepStatus::Completed))
+        );
+        let planner_prompt = context.planner_prompt_for("what next");
+        assert!(planner_prompt.contains("active_queue_memory:"));
+        assert!(planner_prompt.contains("action=Some(Replace)"));
     }
 }

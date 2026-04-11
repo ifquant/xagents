@@ -150,17 +150,32 @@ impl ResumedContext {
     pub fn planner_prompt_for(&self, request: &str) -> String {
         let summary = self.summary.as_deref().unwrap_or("none");
         let final_output = self.final_output.as_deref().unwrap_or("none");
+        let active_queue_summary = self
+            .memory_packet
+            .as_ref()
+            .and_then(|packet| {
+                packet.active_queue.as_ref().map(|queue| {
+                    format!(
+                        "action={:?}; goal={}; steps={}",
+                        packet.last_queue_update_action,
+                        packet.active_queue_goal.as_deref().unwrap_or("none"),
+                        queue.steps.len()
+                    )
+                })
+            })
+            .unwrap_or_else(|| "none".to_string());
         let memory_packet = self
             .memory_packet
             .as_ref()
             .map(|packet| serde_json::to_string(packet).unwrap_or_else(|_| "invalid".to_string()))
             .unwrap_or_else(|| "none".to_string());
         format!(
-            "resumed planner prompt\ncompleted turns: {}\nactive window start seq: {}\nactive events: {}\nsummary: {}\nmemory_packet: {}\nlast final output: {}\nnew request: {}",
+            "resumed planner prompt\ncompleted turns: {}\nactive window start seq: {}\nactive events: {}\nsummary: {}\nactive_queue_memory: {}\nmemory_packet: {}\nlast final output: {}\nnew request: {}",
             self.turns_completed,
             self.active_window_start_seq,
             self.active_events.len(),
             summary,
+            active_queue_summary,
             memory_packet,
             final_output,
             request
