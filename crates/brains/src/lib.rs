@@ -163,6 +163,13 @@ impl ModelProvider for NullBrainProvider {
             ));
         }
 
+        if planner_context.starts_with("critic review mode:") {
+            return Ok(format!(
+                "critic review placeholder for {} | request: {}",
+                profile.name, last_user_message
+            ));
+        }
+
         Ok(format!(
             "model provider placeholder for {} | planner: {} | request: {}",
             profile.name, planner_context, last_user_message

@@ -496,7 +496,7 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 对于 `timeout`，runtime 现在也会在 policy 允许且 planner 给得出恢复动作时继续走 timeout-aware follow-up，而不是把超时一律当成最终终止。
 
-对于 `critic review`，runtime 现在会把 critic 产出的审查结果结构化回流给 coordinator；默认 planner 只记录这次审查、不强行继续，只有明确给出新动作时才会进入 critic-aware follow-up。
+对于 `critic review`，runtime 现在会优先通过绑定的 `model provider` 生成审查结果，再把它结构化回流给 coordinator；默认 planner 只记录这次审查、不强行继续，只有明确给出新动作时才会进入 critic-aware follow-up。
 
 这一步又补了一层更保守的停止策略：
 

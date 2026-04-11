@@ -1429,6 +1429,36 @@ impl AgentRuntime {
         }
     }
 
+    fn critic_messages(prompt: &str) -> Vec<Message> {
+        vec![
+            Message {
+                role: MessageRole::System,
+                content: "critic review mode: review the request, identify the main risk or failure mode, and return a concise critique".to_string(),
+            },
+            Message {
+                role: MessageRole::User,
+                content: prompt.to_string(),
+            },
+        ]
+    }
+
+    async fn execute_critic_review(
+        &self,
+        profile: &AgentProfile,
+        brains: &BrainProviders,
+        prompt: &str,
+    ) -> Result<String> {
+        let model_provider = brains.model.as_ref().ok_or_else(|| {
+            anyhow!(
+                "profile `{}` does not provide a model binding",
+                profile.name
+            )
+        })?;
+        model_provider
+            .complete(&Self::critic_messages(prompt), profile)
+            .await
+    }
+
     #[instrument(skip(self, profile))]
     pub async fn start_task(&self, input: String, profile: AgentProfile) -> Result<SessionHandle> {
         let session_id = SessionId::new();
@@ -1756,8 +1786,26 @@ impl AgentRuntime {
                     continue;
                 }
                 PlannedTurn::Critic { prompt } => {
-                    let critique =
-                        format!("critic review: investigate failure path for input `{prompt}`");
+                    let critique = if let Ok(providers) = self.resolve_brains_for_profile(&profile)
+                    {
+                        if providers.model.is_some() {
+                            match timeout(
+                                Duration::from_secs(profile.timeout_secs),
+                                self.execute_critic_review(&profile, &providers, &prompt),
+                            )
+                            .await
+                            {
+                                Ok(Ok(content)) => content,
+                                Ok(Err(_)) | Err(_) => format!(
+                                    "critic review: investigate failure path for input `{prompt}`"
+                                ),
+                            }
+                        } else {
+                            format!("critic review: investigate failure path for input `{prompt}`")
+                        }
+                    } else {
+                        format!("critic review: investigate failure path for input `{prompt}`")
+                    };
                     self.persist_event(
                         &session_id,
                         &mut events,
@@ -2861,7 +2909,11 @@ mod tests {
             .await
             .expect("start task");
 
-        assert!(handle.final_output.contains("critic review"));
+        assert!(
+            handle
+                .final_output
+                .contains("critic review placeholder for coding-default")
+        );
     }
 
     #[tokio::test]
