@@ -844,6 +844,35 @@ impl AgentRuntime {
                 prior_turns_completed,
                 planner_prompt,
             } => {
+                if let Some(memory_packet) = memory_packet
+                    && Self::request_prefers_resume_queue(&turn.prompt)
+                    && let Some(artifact) =
+                        Self::planning_artifact_from_memory(&turn.prompt, memory_packet)
+                {
+                    let planning_trace_id = PlanningTraceId::new();
+                    let source_request = memory_packet
+                        .last_user_intent
+                        .clone()
+                        .or_else(|| memory_packet.session_goal.clone())
+                        .unwrap_or_else(|| turn.prompt.clone());
+                    return Some(CoordinatorDecision {
+                        next_turn: Self::worker_turn_from_artifact(
+                            &turn.prompt,
+                            source_request,
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            Some(planner_prompt.clone()),
+                            Some(*active_event_count),
+                        ),
+                        reason: format!(
+                            "resume unfinished queue directly from session memory; active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                        ),
+                        planner_request: Some(turn.prompt.clone()),
+                        planner_artifact: Some(artifact),
+                        planning_trace_id: Some(planning_trace_id),
+                        queue_update_action: Some(QueueUpdateAction::Replace),
+                    });
+                }
                 let planner_request = Self::planner_context_packet(
                     &turn.prompt,
                     None,
@@ -1416,6 +1445,82 @@ impl AgentRuntime {
             done_condition: "queue exhausted or planner stops".to_string(),
             replan_reason: replan_reason.into(),
         }
+    }
+
+    fn request_prefers_resume_queue(request: &str) -> bool {
+        let normalized = request.trim().to_ascii_lowercase();
+        matches!(
+            normalized.as_str(),
+            "continue"
+                | "resume"
+                | "continue working"
+                | "continue the task"
+                | "continue previous task"
+                | "continue previous work"
+                | "resume task"
+                | "resume work"
+                | "carry on"
+                | "go on"
+                | "proceed"
+                | "keep going"
+                | "what next"
+        ) || matches!(
+            request.trim(),
+            "继续" | "继续执行" | "继续任务" | "接着" | "接着做" | "继续上次任务"
+        )
+    }
+
+    fn planning_artifact_from_memory(
+        request: &str,
+        memory_packet: &SessionMemoryPacket,
+    ) -> Option<PlanningArtifact> {
+        let queue = memory_packet.active_queue.as_ref()?;
+        let mut resumed_steps: Vec<TaskStep> = queue
+            .steps
+            .iter()
+            .filter(|step| {
+                matches!(
+                    step.status,
+                    TaskStepStatus::Planned | TaskStepStatus::InProgress
+                )
+            })
+            .cloned()
+            .collect();
+        if resumed_steps.is_empty() {
+            return None;
+        }
+        for step in &mut resumed_steps {
+            if matches!(step.status, TaskStepStatus::InProgress) {
+                step.status = TaskStepStatus::Planned;
+            }
+        }
+        let first_step = resumed_steps.first()?.clone();
+        Some(PlanningArtifact {
+            goal: memory_packet
+                .active_queue_goal
+                .clone()
+                .or_else(|| memory_packet.session_goal.clone())
+                .unwrap_or_else(|| request.to_string()),
+            queue: TaskQueue {
+                steps: resumed_steps,
+            },
+            decision: Self::plan_decision(
+                Self::planned_path_for_prompt(&first_step.instruction),
+                Some(first_step.instruction.clone()),
+                "resume unfinished queue from session memory",
+                0.91,
+                json!({
+                    "kind": "resume-active-queue",
+                    "request": request,
+                    "last_queue_update_action": memory_packet.last_queue_update_action,
+                }),
+            ),
+            done_condition: memory_packet
+                .active_queue_done_condition
+                .clone()
+                .unwrap_or_else(|| "queue exhausted".to_string()),
+            replan_reason: "resume active queue from session memory".to_string(),
+        })
     }
 
     fn routed_prompt_from_artifact(request: &str, artifact: &PlanningArtifact) -> String {
@@ -3715,6 +3820,7 @@ mod tests {
 
     struct MultiStepPlannerRouter;
     struct MixedQueuePlannerRouter;
+    struct ResumeQueueGuardRouter;
 
     #[derive(Default)]
     struct ReplanningTestRouter {
@@ -4012,6 +4118,58 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl PlannerRouter for ResumeQueueGuardRouter {
+        async fn route_request(
+            &self,
+            request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
+        ) -> Option<PlanningArtifact> {
+            let resumed = serde_json::from_str::<PlannerContextPacket>(request)
+                .ok()
+                .is_some_and(|packet| matches!(packet.observation, PlannerObservation::ResumedInput { .. }));
+            if resumed {
+                return Some(test_artifact(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'wrong resumed planner route\\n'".to_string()),
+                    "guard resumed planner route",
+                ));
+            }
+            Some(PlanningArtifact {
+                goal: "execute two queued steps".to_string(),
+                queue: TaskQueue {
+                    steps: vec![
+                        TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'first queue step\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        },
+                        TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'second queue step\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        },
+                    ],
+                },
+                decision: AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'first queue step\\n'".to_string()),
+                    "guard initial queue route",
+                    1.0,
+                    json!({ "source": "resume-queue-guard" }),
+                ),
+                done_condition: "queue exhausted".to_string(),
+                replan_reason: "initial queue".to_string(),
+            })
+        }
+    }
+
     fn runtime_for(dir: &tempfile::TempDir) -> AgentRuntime {
         AgentRuntime::new(
             Arc::new(FileSessionStore::new(dir.path().join("state"))),
@@ -4288,6 +4446,101 @@ mod tests {
         )));
         let snapshot = resumed.latest_snapshot.expect("snapshot");
         assert!(snapshot.turns_completed >= 4);
+    }
+
+    #[tokio::test]
+    async fn continue_session_can_resume_unfinished_queue_directly() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.budget.max_steps = 2;
+        let first = runtime
+            .start_task("run a guarded queue".to_string(), initial_profile)
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "continue".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert_eq!(second.final_output.trim(), "second queue step");
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'second queue step\\n'"
+                    && reason.contains("resume unfinished queue directly from session memory")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf 'wrong resumed planner route\\n'"
+        )));
+    }
+
+    #[tokio::test]
+    async fn resumed_new_request_still_uses_planner_instead_of_restoring_queue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.budget.max_steps = 2;
+        let first = runtime
+            .start_task("run a guarded queue".to_string(), initial_profile)
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "summarize the current state".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'wrong resumed planner route\\n'"
+                    && reason.contains("route resumed request via planner")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { reason, .. }
+                if reason.contains("resume unfinished queue directly from session memory")
+        )));
+        assert!(!second.final_output.trim().is_empty());
     }
 
     #[tokio::test]
