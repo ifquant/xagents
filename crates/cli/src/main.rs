@@ -322,6 +322,7 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     if let Some(outcome) = &trace.outcome {
         println!("trace_outcome={outcome}");
     }
+    println!("trace_observations={}", trace.observation_count);
     println!("trace_events={}", trace.event_count);
     println!("trace_last_updated_at_ns={}", trace.last_updated_at_ns);
 }

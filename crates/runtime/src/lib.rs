@@ -1933,17 +1933,6 @@ impl AgentRuntime {
 
             match turn {
                 PlannedTurn::Coordinator(coordinator) => {
-                    self.persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::CoordinatorObservationRecorded {
-                            turn_index,
-                            observation: Self::planner_observation_from_coordinator(
-                                &coordinator.observation,
-                            ),
-                        },
-                    )
-                    .await?;
                     let decision = self
                         .plan_next_turn(
                             &coordinator,
@@ -1953,6 +1942,20 @@ impl AgentRuntime {
                             tool_calls_used,
                         )
                         .await;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::CoordinatorObservationRecorded {
+                            trace_id: decision
+                                .as_ref()
+                                .and_then(|decision| decision.planning_trace_id.clone()),
+                            turn_index,
+                            observation: Self::planner_observation_from_coordinator(
+                                &coordinator.observation,
+                            ),
+                        },
+                    )
+                    .await?;
                     let continue_to_next = decision.is_some();
                     if let Some(decision) = decision {
                         let (next_actor, next_prompt) = match &decision.next_turn {

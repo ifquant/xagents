@@ -390,6 +390,7 @@ pub enum ExecutionEvent {
         continue_to_next: bool,
     },
     CoordinatorObservationRecorded {
+        trace_id: Option<PlanningTraceId>,
         turn_index: u32,
         observation: PlannerObservation,
     },

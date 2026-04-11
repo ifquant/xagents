@@ -502,6 +502,8 @@ planner 现在看到的也不再只是零散 observation JSON，而是统一的 
 
 另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。
 
+`session`/`trace` 这一层也已经跟上了这条变化：`CoordinatorObservationRecorded` 现在会带上 trace id 进入 planning trace，trace summary 里也会额外统计 `trace_observations`。这样 `xagents trace` 展示的不再只是 decision 和 execution，还能直接看出一条 trace 里 observe 节点有多少个。
+
 这一步又补了一层更保守的停止策略：
 
 - worker 会同时保留 `prompt` 和 `source_request`

@@ -43,6 +43,8 @@ pub struct PlanningTraceSummary {
     pub path: Option<PlannedExecutionPath>,
     pub instruction: Option<String>,
     pub outcome: Option<String>,
+    #[serde(default)]
+    pub observation_count: usize,
     pub event_count: usize,
     #[serde(default)]
     pub last_updated_at_ns: u128,
@@ -226,6 +228,7 @@ impl PlanningTraceSummary {
             path: None,
             instruction: None,
             outcome: None,
+            observation_count: 0,
             event_count: 0,
             last_updated_at_ns: 0,
         };
@@ -260,6 +263,9 @@ impl PlanningTraceSummary {
                     self.instruction = Some(instruction.clone());
                 }
             }
+            ExecutionEvent::CoordinatorObservationRecorded { .. } => {
+                self.observation_count += 1;
+            }
             ExecutionEvent::ToolCallCompleted { .. } => {
                 self.outcome = Some("tool_completed".to_string());
             }
@@ -281,7 +287,8 @@ impl PlanningTraceSummary {
 
 fn planning_trace_id_for_event(event: &ExecutionEvent) -> Option<PlanningTraceId> {
     match event {
-        ExecutionEvent::CoordinatorPlanned { trace_id, .. }
+        ExecutionEvent::CoordinatorObservationRecorded { trace_id, .. }
+        | ExecutionEvent::CoordinatorPlanned { trace_id, .. }
         | ExecutionEvent::ToolCallRequested { trace_id, .. }
         | ExecutionEvent::ToolCallApproved { trace_id, .. }
         | ExecutionEvent::ToolCallDenied { trace_id, .. }
@@ -380,6 +387,7 @@ impl FileSessionStore {
                 path: None,
                 instruction: None,
                 outcome: None,
+                observation_count: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -682,6 +690,7 @@ fn rebuild_trace_summaries_from_events(
                 path: None,
                 instruction: None,
                 outcome: None,
+                observation_count: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -981,6 +990,18 @@ mod tests {
         let record = SessionRecord {
             session_id: SessionId::new(),
             events: vec![
+                ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 1,
+                    observation: xagents_core::PlannerObservation::ExternalResult(
+                        xagents_core::ExternalObservationRequest {
+                            kind: "knowledge".to_string(),
+                            originating_request: "look up docs".to_string(),
+                            tool_name: None,
+                            result_summary: "knowledge placeholder".to_string(),
+                        },
+                    ),
+                },
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: trace_id.clone(),
                     turn_index: 1,
@@ -1014,7 +1035,7 @@ mod tests {
         let trace = record
             .planning_trace(&trace_id)
             .expect("trace should exist");
-        assert_eq!(trace.events.len(), 3);
+        assert_eq!(trace.events.len(), 4);
         let summaries = record.planning_trace_summaries();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].trace_id, trace_id);
@@ -1025,6 +1046,7 @@ mod tests {
         );
         assert_eq!(summaries[0].instruction.as_deref(), Some("knowledge:docs"));
         assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
+        assert_eq!(summaries[0].observation_count, 1);
         assert!(summaries[0].last_updated_at_ns > 0);
     }
 
@@ -1036,6 +1058,18 @@ mod tests {
         let trace_id = PlanningTraceId::new();
 
         let events = [
+            ExecutionEvent::CoordinatorObservationRecorded {
+                trace_id: Some(trace_id.clone()),
+                turn_index: 1,
+                observation: xagents_core::PlannerObservation::ExternalResult(
+                    xagents_core::ExternalObservationRequest {
+                        kind: "knowledge".to_string(),
+                        originating_request: "look up docs".to_string(),
+                        tool_name: None,
+                        result_summary: "knowledge placeholder".to_string(),
+                    },
+                ),
+            },
             ExecutionEvent::PlannerDecisionRecorded {
                 trace_id: trace_id.clone(),
                 turn_index: 1,
@@ -1073,7 +1107,8 @@ mod tests {
         assert_eq!(summary.path, Some(PlannedExecutionPath::Knowledge));
         assert_eq!(summary.instruction.as_deref(), Some("knowledge:docs"));
         assert_eq!(summary.outcome.as_deref(), Some("message_merged"));
-        assert_eq!(summary.event_count, 3);
+        assert_eq!(summary.observation_count, 1);
+        assert_eq!(summary.event_count, 4);
         assert!(summary.last_updated_at_ns > 0);
     }
 
@@ -1199,6 +1234,7 @@ mod tests {
                     path: Some(PlannedExecutionPath::Knowledge),
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -1208,6 +1244,7 @@ mod tests {
                     path: Some(PlannedExecutionPath::Action),
                     instruction: None,
                     outcome: Some("tool_failed".to_string()),
+                    observation_count: 0,
                     event_count: 5,
                     last_updated_at_ns: 20,
                 },
@@ -1217,6 +1254,7 @@ mod tests {
                     path: Some(PlannedExecutionPath::Knowledge),
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -1420,6 +1458,7 @@ mod tests {
                     path: Some(PlannedExecutionPath::Knowledge),
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
                     event_count: 1,
                     last_updated_at_ns: 100,
                 },
@@ -1429,6 +1468,7 @@ mod tests {
                     path: Some(PlannedExecutionPath::Knowledge),
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
                     event_count: 1,
                     last_updated_at_ns: 300,
                 },
