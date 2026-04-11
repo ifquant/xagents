@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, CriticReviewObservation, ExternalObservationRequest, Message, MessageRole,
-    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, ReviewObservation,
-    TimeoutObservation, ToolFailureObservation,
+    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
+    ReviewObservation, TimeoutObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -197,8 +197,16 @@ impl ActionProvider for NullBrainProvider {
 
 impl NullBrainProvider {
     fn planner_route(planner_context: &str, request: &str, profile: &AgentProfile) -> String {
-        let normalized = request.trim();
+        let packet = serde_json::from_str::<PlannerContextPacket>(request).ok();
+        let normalized = packet
+            .as_ref()
+            .map(|packet| packet.request.trim())
+            .unwrap_or_else(|| request.trim());
         let lower = normalized.to_ascii_lowercase();
+        let observation = packet
+            .as_ref()
+            .filter(|packet| !packet.observation.is_null())
+            .and_then(|packet| serde_json::to_string(&packet.observation).ok());
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -219,11 +227,14 @@ impl NullBrainProvider {
             .any(|binding| binding.starts_with("action."));
 
         if (lower.starts_with("continue after ")
-            || serde_json::from_str::<ExternalObservationRequest>(normalized).is_ok())
+            || serde_json::from_str::<ExternalObservationRequest>(normalized).is_ok()
+            || observation.as_deref().is_some_and(|payload| {
+                serde_json::from_str::<ExternalObservationRequest>(payload).is_ok()
+            }))
             && has_model
         {
             if let Some(original) =
-                Self::replan_original_request(normalized).filter(|original| original.contains(':'))
+                Self::replan_original_request(request).filter(|original| original.contains(':'))
             {
                 return Self::serialize_plan_decision(PlanDecision {
                     path: PlannedExecutionPath::Model,
@@ -244,7 +255,12 @@ impl NullBrainProvider {
 
         if (serde_json::from_str::<ToolFailureObservation>(normalized).is_ok()
             || serde_json::from_str::<ReviewObservation>(normalized).is_ok()
-            || serde_json::from_str::<PermissionDeniedObservation>(normalized).is_ok())
+            || serde_json::from_str::<PermissionDeniedObservation>(normalized).is_ok()
+            || observation.as_deref().is_some_and(|payload| {
+                serde_json::from_str::<ToolFailureObservation>(payload).is_ok()
+                    || serde_json::from_str::<ReviewObservation>(payload).is_ok()
+                    || serde_json::from_str::<PermissionDeniedObservation>(payload).is_ok()
+            }))
             && has_model
         {
             return Self::serialize_plan_decision(PlanDecision {
@@ -256,7 +272,12 @@ impl NullBrainProvider {
             });
         }
 
-        if serde_json::from_str::<TimeoutObservation>(normalized).is_ok() && has_model {
+        if (serde_json::from_str::<TimeoutObservation>(normalized).is_ok()
+            || observation
+                .as_deref()
+                .is_some_and(|payload| serde_json::from_str::<TimeoutObservation>(payload).is_ok()))
+            && has_model
+        {
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: None,
@@ -266,7 +287,9 @@ impl NullBrainProvider {
             });
         }
 
-        if let Ok(observation) = serde_json::from_str::<CriticReviewObservation>(normalized) {
+        if let Ok(observation) = serde_json::from_str::<CriticReviewObservation>(
+            observation.as_deref().unwrap_or(normalized),
+        ) {
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: Some(observation.originating_request),
@@ -447,6 +470,23 @@ impl NullBrainProvider {
     }
 
     fn replan_original_request(request: &str) -> Option<String> {
+        if let Ok(packet) = serde_json::from_str::<PlannerContextPacket>(request) {
+            if let Some(original) = packet.originating_request.as_deref().map(str::trim)
+                && !original.is_empty()
+            {
+                return Some(original.to_string());
+            }
+            if !packet.observation.is_null()
+                && let Ok(observation_json) = serde_json::to_string(&packet.observation)
+                && let Some(original) = Self::replan_original_request(&observation_json)
+            {
+                return Some(original);
+            }
+            let request = packet.request.trim();
+            if !request.is_empty() {
+                return Some(request.to_string());
+            }
+        }
         if let Ok(observation) = serde_json::from_str::<ExternalObservationRequest>(request) {
             let original = observation.originating_request.trim();
             if !original.is_empty() {
@@ -497,8 +537,8 @@ mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
         AgentProfile, CriticReviewObservation, ExternalObservationRequest,
-        PermissionDeniedObservation, PlannedExecutionPath, ReviewObservation, TimeoutObservation,
-        ToolFailureObservation,
+        PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket, ReviewObservation,
+        TimeoutObservation, ToolFailureObservation,
     };
 
     #[test]
@@ -677,5 +717,34 @@ mod tests {
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction.as_deref(), Some("shell:exit 1"));
+    }
+
+    #[test]
+    fn planner_route_understands_context_packet_wrapped_timeout_observation() {
+        let decision =
+            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
+                "planner router mode: model-backed",
+                &serde_json::to_string(&PlannerContextPacket {
+                    request: "inspect workspace".to_string(),
+                    originating_request: Some("inspect workspace".to_string()),
+                    observation_kind: "timeout".to_string(),
+                    observation: serde_json::to_value(TimeoutObservation {
+                        originating_request: "inspect workspace".to_string(),
+                        timeout_kind: "brain".to_string(),
+                        detail: "brain execution timed out".to_string(),
+                    })
+                    .expect("observation value"),
+                    remaining_steps: 7,
+                    remaining_tool_calls: 3,
+                    timeout_secs: 5,
+                    critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                })
+                .expect("serialize packet"),
+                &AgentProfile::coding_default(),
+            ))
+            .expect("decode plan decision");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
     }
 }

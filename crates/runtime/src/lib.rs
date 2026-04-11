@@ -12,9 +12,9 @@ use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, CriticReviewObservation,
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
     ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
-    PlanningTraceId, ReviewObservation, SessionCompaction, SessionId, SessionSnapshot, TaskId,
-    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, WorkerSpawnStrategy,
+    PlannerContextPacket, PlanningTraceId, ReviewObservation, SessionCompaction, SessionId,
+    SessionSnapshot, TaskId, TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind,
+    ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -103,6 +103,7 @@ enum CoordinatorObservation {
 struct CoordinatorDecision {
     next_turn: PlannedTurn,
     reason: String,
+    planner_request: Option<String>,
     planner_decision: Option<PlanDecision>,
     planning_trace_id: Option<PlanningTraceId>,
 }
@@ -309,9 +310,13 @@ impl PlannerRouter for HeuristicPlannerRouter {
         _profile: &AgentProfile,
         _brains: Option<&BrainProviders>,
     ) -> Option<PlanDecision> {
-        let normalized = request.trim();
-        if AgentRuntime::is_external_result_follow_up(normalized) {
-            if AgentRuntime::replan_original_request(normalized)
+        let packet = AgentRuntime::planner_context_packet_from_request(request);
+        let normalized = packet
+            .as_ref()
+            .map(|packet| packet.request.trim())
+            .unwrap_or_else(|| request.trim());
+        if AgentRuntime::is_external_result_follow_up(request) {
+            if AgentRuntime::replan_original_request(request)
                 .is_some_and(|original| original.contains(':'))
             {
                 return None;
@@ -325,7 +330,7 @@ impl PlannerRouter for HeuristicPlannerRouter {
             ));
         }
 
-        if request.contains(':') {
+        if normalized.contains(':') {
             return None;
         }
 
@@ -444,7 +449,12 @@ impl PlannerRouter for ModelBackedPlannerRouter {
         profile: &AgentProfile,
         brains: Option<&BrainProviders>,
     ) -> Option<PlanDecision> {
-        if request.contains(':') && !AgentRuntime::is_external_result_follow_up(request.trim()) {
+        let logical_request = AgentRuntime::planner_context_packet_from_request(request)
+            .map(|packet| packet.request)
+            .unwrap_or_else(|| request.to_string());
+        if logical_request.contains(':')
+            && !AgentRuntime::is_external_result_follow_up(request.trim())
+        {
             return None;
         }
 
@@ -579,17 +589,28 @@ impl AgentRuntime {
         turn: &CoordinatorTurn,
         profile: &AgentProfile,
         spawned_children: u8,
+        turns_completed: u32,
+        tool_calls_used: u32,
     ) -> Option<CoordinatorDecision> {
         let resolved_brains = self.resolve_brains_for_profile(profile).ok();
         match &turn.observation {
             CoordinatorObservation::InitialInput => {
+                let planner_request = Self::planner_context_packet(
+                    &turn.prompt,
+                    None,
+                    "initial-input",
+                    serde_json::Value::Null,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
                 let routed = self
                     .planner_router
-                    .route_request(&turn.prompt, None, profile, resolved_brains.as_ref())
+                    .route_request(&planner_request, None, profile, resolved_brains.as_ref())
                     .await;
                 let routed_prompt = routed.as_ref().map_or_else(
                     || turn.prompt.clone(),
-                    |decision| Self::routed_prompt_from_decision(&turn.prompt, decision),
+                    |decision| Self::routed_prompt_from_decision(&planner_request, decision),
                 );
                 let reason = if let Some(ref decision) = routed {
                     format!(
@@ -609,6 +630,7 @@ impl AgentRuntime {
                         planning_trace_id: planning_trace_id.clone(),
                     },
                     reason,
+                    planner_request: Some(planner_request),
                     planner_decision: routed,
                     planning_trace_id,
                 })
@@ -619,10 +641,23 @@ impl AgentRuntime {
                 prior_turns_completed,
                 planner_prompt,
             } => {
+                let planner_request = Self::planner_context_packet(
+                    &turn.prompt,
+                    None,
+                    "resumed-input",
+                    json!({
+                        "summary_present": summary_present,
+                        "active_event_count": active_event_count,
+                        "prior_turns_completed": prior_turns_completed,
+                    }),
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
                 let routed = self
                     .planner_router
                     .route_request(
-                        &turn.prompt,
+                        &planner_request,
                         Some(planner_prompt),
                         profile,
                         resolved_brains.as_ref(),
@@ -630,7 +665,7 @@ impl AgentRuntime {
                     .await;
                 let routed_prompt = routed.as_ref().map_or_else(
                     || turn.prompt.clone(),
-                    |decision| Self::routed_prompt_from_decision(&turn.prompt, decision),
+                    |decision| Self::routed_prompt_from_decision(&planner_request, decision),
                 );
                 let reason = if let Some(ref decision) = routed {
                     format!(
@@ -652,6 +687,7 @@ impl AgentRuntime {
                         planning_trace_id: planning_trace_id.clone(),
                     },
                     reason,
+                    planner_request: Some(planner_request),
                     planner_decision: routed,
                     planning_trace_id,
                 })
@@ -677,13 +713,23 @@ impl AgentRuntime {
                             reason: format!(
                                 "inspect first search hit produced by `{originating_prompt}`"
                             ),
+                            planner_request: None,
                             planner_decision: None,
                             planning_trace_id: None,
                         });
                     }
                 }
-                let replan_request =
+                let observation =
                     Self::replan_request_from_tool_result(originating_prompt, tool_name, result);
+                let replan_request = Self::planner_context_packet(
+                    originating_prompt,
+                    Some(originating_prompt),
+                    "tool-success",
+                    serde_json::to_value(&observation).ok()?,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
                 let routed = self
                     .planner_router
                     .route_request(&replan_request, None, profile, resolved_brains.as_ref())
@@ -707,6 +753,7 @@ impl AgentRuntime {
                             "replan after successful tool `{tool_name}`; confidence={:.2}; reason={}",
                             decision.confidence, decision.reason
                         ),
+                        planner_request: Some(replan_request),
                         planner_decision: Some(decision),
                         planning_trace_id: Some(planning_trace_id),
                     })
@@ -721,12 +768,21 @@ impl AgentRuntime {
                             prompt: observation.originating_request.clone(),
                         },
                         reason: observation.review_reason.clone(),
+                        planner_request: None,
                         planner_decision: None,
                         planning_trace_id: None,
                     });
                 }
 
-                let review_request = serde_json::to_string(observation).ok()?;
+                let review_request = Self::planner_context_packet(
+                    &observation.originating_request,
+                    Some(&observation.originating_request),
+                    "review-request",
+                    serde_json::to_value(observation).ok()?,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
                 let routed = self
                     .planner_router
                     .route_request(&review_request, None, profile, resolved_brains.as_ref())
@@ -750,13 +806,22 @@ impl AgentRuntime {
                             "replan after review observation; confidence={:.2}; reason={}",
                             decision.confidence, decision.reason
                         ),
+                        planner_request: Some(review_request),
                         planner_decision: Some(decision),
                         planning_trace_id: Some(planning_trace_id),
                     })
                 })
             }
             CoordinatorObservation::CriticReviewCompleted { observation } => {
-                let review_request = serde_json::to_string(observation).ok()?;
+                let review_request = Self::planner_context_packet(
+                    &observation.originating_request,
+                    Some(&observation.originating_request),
+                    "critic-review",
+                    serde_json::to_value(observation).ok()?,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
                 let routed = self
                     .planner_router
                     .route_request(&review_request, None, profile, resolved_brains.as_ref())
@@ -780,6 +845,7 @@ impl AgentRuntime {
                             "replan after critic review; confidence={:.2}; reason={}",
                             decision.confidence, decision.reason
                         ),
+                        planner_request: Some(review_request),
                         planner_decision: Some(decision),
                         planning_trace_id: Some(planning_trace_id),
                     })
@@ -801,6 +867,7 @@ impl AgentRuntime {
                                 prompt: observation.originating_request.clone(),
                             },
                             reason: format!("review failure `{}`", observation.error_message),
+                            planner_request: None,
                             planner_decision: None,
                             planning_trace_id: None,
                         });
@@ -808,7 +875,15 @@ impl AgentRuntime {
                     return None;
                 }
 
-                let failure_request = serde_json::to_string(observation).ok()?;
+                let failure_request = Self::planner_context_packet(
+                    &observation.originating_request,
+                    Some(&observation.originating_request),
+                    "tool-failure",
+                    serde_json::to_value(observation).ok()?,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
                 let routed = self
                     .planner_router
                     .route_request(&failure_request, None, profile, resolved_brains.as_ref())
@@ -832,6 +907,7 @@ impl AgentRuntime {
                             "replan after {} failure; confidence={:.2}; reason={}",
                             observation.failure_kind, decision.confidence, decision.reason
                         ),
+                        planner_request: Some(failure_request),
                         planner_decision: Some(decision),
                         planning_trace_id: Some(planning_trace_id),
                     })
@@ -853,6 +929,7 @@ impl AgentRuntime {
                                 prompt: observation.originating_request.clone(),
                             },
                             reason: format!("review timeout `{}`", observation.detail),
+                            planner_request: None,
                             planner_decision: None,
                             planning_trace_id: None,
                         });
@@ -860,7 +937,15 @@ impl AgentRuntime {
                     return None;
                 }
 
-                let timeout_request = serde_json::to_string(observation).ok()?;
+                let timeout_request = Self::planner_context_packet(
+                    &observation.originating_request,
+                    Some(&observation.originating_request),
+                    "timeout",
+                    serde_json::to_value(observation).ok()?,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
                 let routed = self
                     .planner_router
                     .route_request(&timeout_request, None, profile, resolved_brains.as_ref())
@@ -884,6 +969,7 @@ impl AgentRuntime {
                             "replan after {} timeout; confidence={:.2}; reason={}",
                             observation.timeout_kind, decision.confidence, decision.reason
                         ),
+                        planner_request: Some(timeout_request),
                         planner_decision: Some(decision),
                         planning_trace_id: Some(planning_trace_id),
                     })
@@ -894,10 +980,19 @@ impl AgentRuntime {
                 result_kind,
                 content,
             } => {
-                let replan_request = Self::replan_request_from_brain_result(
+                let observation = Self::replan_request_from_brain_result(
                     originating_prompt,
                     result_kind,
                     content,
+                );
+                let replan_request = Self::planner_context_packet(
+                    originating_prompt,
+                    Some(originating_prompt),
+                    "brain-success",
+                    serde_json::to_value(&observation).ok()?,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
                 );
                 let routed = self
                     .planner_router
@@ -922,6 +1017,7 @@ impl AgentRuntime {
                             "replan after successful {result_kind} result; confidence={:.2}; reason={}",
                             decision.confidence, decision.reason
                         ),
+                        planner_request: Some(replan_request),
                         planner_decision: Some(decision),
                         planning_trace_id: Some(planning_trace_id),
                     })
@@ -948,6 +1044,7 @@ impl AgentRuntime {
                         "model requested explicit follow-up after observation; next={next_prompt}; summary={}",
                         content.lines().next().unwrap_or_default()
                     ),
+                    planner_request: None,
                     planner_decision: Some(Self::plan_decision(
                         Self::planned_path_for_prompt(next_prompt),
                         Some(next_prompt.clone()),
@@ -1003,10 +1100,19 @@ impl AgentRuntime {
     }
 
     fn routed_prompt_from_decision(request: &str, decision: &PlanDecision) -> String {
-        decision
-            .instruction
-            .clone()
-            .unwrap_or_else(|| request.to_string())
+        if let Some(instruction) = decision.instruction.clone() {
+            return instruction;
+        }
+        if let Some(packet) = Self::planner_context_packet_from_request(request) {
+            if matches!(decision.path, PlannedExecutionPath::Model)
+                && packet.observation_kind != "initial-input"
+                && packet.observation_kind != "resumed-input"
+            {
+                return request.to_string();
+            }
+            return packet.request;
+        }
+        request.to_string()
     }
 
     fn summarize_result_output(result: &ToolResult) -> String {
@@ -1031,34 +1137,56 @@ impl AgentRuntime {
         originating_prompt: &str,
         tool_name: &str,
         result: &ToolResult,
-    ) -> String {
+    ) -> ExternalObservationRequest {
         let output = Self::summarize_result_output(result);
-        serde_json::to_string(&ExternalObservationRequest {
+        ExternalObservationRequest {
             kind: "tool".to_string(),
             originating_request: originating_prompt.to_string(),
             tool_name: Some(tool_name.to_string()),
-            result_summary: output.clone(),
-        })
-        .unwrap_or_else(|_| format!(
-            "continue after tool result\noriginal request: {originating_prompt}\ntool: {tool_name}\nresult: {output}"
-        ))
+            result_summary: output,
+        }
     }
 
     fn replan_request_from_brain_result(
         originating_prompt: &str,
         result_kind: &str,
         content: &str,
-    ) -> String {
-        serde_json::to_string(&ExternalObservationRequest {
+    ) -> ExternalObservationRequest {
+        ExternalObservationRequest {
             kind: result_kind.to_string(),
             originating_request: originating_prompt.to_string(),
             tool_name: None,
             result_summary: content.trim().to_string(),
+        }
+    }
+
+    fn planner_context_packet(
+        request: &str,
+        originating_request: Option<&str>,
+        observation_kind: &str,
+        observation: serde_json::Value,
+        profile: &AgentProfile,
+        turns_completed: u32,
+        tool_calls_used: u32,
+    ) -> String {
+        serde_json::to_string(&PlannerContextPacket {
+            request: request.to_string(),
+            originating_request: originating_request.map(ToString::to_string),
+            observation_kind: observation_kind.to_string(),
+            observation,
+            remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
+            remaining_tool_calls: profile
+                .budget
+                .max_tool_calls
+                .saturating_sub(tool_calls_used),
+            timeout_secs: profile.timeout_secs,
+            critic_review_mode: profile.sub_agent_policy.critic_review_mode.clone(),
         })
-        .unwrap_or_else(|_| format!(
-            "continue after {result_kind} result\noriginal request: {originating_prompt}\nresult: {}",
-            content.trim()
-        ))
+        .expect("planner context packet should serialize")
+    }
+
+    fn planner_context_packet_from_request(request: &str) -> Option<PlannerContextPacket> {
+        serde_json::from_str::<PlannerContextPacket>(request).ok()
     }
 
     fn tool_failure_observation(
@@ -1115,6 +1243,23 @@ impl AgentRuntime {
     }
 
     fn replan_original_request(replan_request: &str) -> Option<String> {
+        if let Some(packet) = Self::planner_context_packet_from_request(replan_request) {
+            if let Some(original) = packet.originating_request.as_deref().map(str::trim)
+                && !original.is_empty()
+            {
+                return Some(original.to_string());
+            }
+            if !packet.observation.is_null()
+                && let Ok(observation_json) = serde_json::to_string(&packet.observation)
+                && let Some(original) = Self::replan_original_request(&observation_json)
+            {
+                return Some(original);
+            }
+            let request = packet.request.trim();
+            if !request.is_empty() {
+                return Some(request.to_string());
+            }
+        }
         if let Ok(observation) = serde_json::from_str::<ExternalObservationRequest>(replan_request)
         {
             let original = observation.originating_request.trim();
@@ -1162,8 +1307,23 @@ impl AgentRuntime {
     }
 
     fn is_external_result_follow_up(request: &str) -> bool {
-        request.trim().starts_with("continue after ")
-            || serde_json::from_str::<ExternalObservationRequest>(request).is_ok()
+        if request.trim().starts_with("continue after ") {
+            return true;
+        }
+        if let Some(packet) = Self::planner_context_packet_from_request(request) {
+            if packet.observation_kind != "initial-input"
+                && packet.observation_kind != "resumed-input"
+            {
+                return true;
+            }
+            if !packet.observation.is_null()
+                && let Ok(observation_json) = serde_json::to_string(&packet.observation)
+            {
+                return Self::is_external_result_follow_up(&observation_json);
+            }
+            return false;
+        }
+        serde_json::from_str::<ExternalObservationRequest>(request).is_ok()
             || serde_json::from_str::<ToolFailureObservation>(request).is_ok()
             || serde_json::from_str::<ReviewObservation>(request).is_ok()
             || serde_json::from_str::<PermissionDeniedObservation>(request).is_ok()
@@ -1713,7 +1873,13 @@ impl AgentRuntime {
             match turn {
                 PlannedTurn::Coordinator(coordinator) => {
                     let decision = self
-                        .plan_next_turn(&coordinator, &profile, spawned_children)
+                        .plan_next_turn(
+                            &coordinator,
+                            &profile,
+                            spawned_children,
+                            turns_completed,
+                            tool_calls_used,
+                        )
                         .await;
                     let continue_to_next = decision.is_some();
                     if let Some(decision) = decision {
@@ -1751,7 +1917,10 @@ impl AgentRuntime {
                                         .clone()
                                         .expect("planner decision should have a trace id"),
                                     turn_index,
-                                    request: coordinator.prompt.clone(),
+                                    request: decision
+                                        .planner_request
+                                        .clone()
+                                        .unwrap_or_else(|| coordinator.prompt.clone()),
                                     decision: planner_decision,
                                 },
                             )
@@ -1831,6 +2000,8 @@ impl AgentRuntime {
                             },
                             &profile,
                             spawned_children,
+                            turns_completed,
+                            tool_calls_used,
                         )
                         .await
                         .is_some();
@@ -2001,6 +2172,8 @@ impl AgentRuntime {
                                     },
                                     &profile,
                                     spawned_children,
+                                    turns_completed,
+                                    tool_calls_used,
                                 )
                                 .await
                                 .is_some()
@@ -2058,6 +2231,8 @@ impl AgentRuntime {
                                     },
                                     &profile,
                                     spawned_children,
+                                    turns_completed,
+                                    tool_calls_used,
                                 )
                                 .await
                                 .is_some()
@@ -2097,6 +2272,8 @@ impl AgentRuntime {
                             },
                             &profile,
                             spawned_children,
+                            turns_completed,
+                            tool_calls_used,
                         )
                         .await
                         .is_some()
@@ -2175,7 +2352,15 @@ impl AgentRuntime {
                         )
                         .await?;
                     final_output = format!("tool denied: {reason}");
-                    let deny_request = serde_json::to_string(&deny_observation).ok();
+                    let deny_request = Some(Self::planner_context_packet(
+                        &deny_observation.originating_request,
+                        Some(&deny_observation.originating_request),
+                        "permission-denied",
+                        serde_json::to_value(&deny_observation).expect("deny observation value"),
+                        &profile,
+                        turns_completed,
+                        tool_calls_used,
+                    ));
                     let next_turn = if let Some(deny_request) = deny_request.as_deref() {
                         let routed = self
                             .planner_router
@@ -2200,6 +2385,7 @@ impl AgentRuntime {
                                     "replan after permission denial; confidence={:.2}; reason={}",
                                     decision.confidence, decision.reason
                                 ),
+                                deny_request.to_string(),
                                 decision,
                                 planning_trace_id,
                             ))
@@ -2220,8 +2406,13 @@ impl AgentRuntime {
                     )
                     .await?;
                     turns_completed += 1;
-                    if let Some((next_turn, reason, planner_decision, planning_trace_id)) =
-                        next_turn
+                    if let Some((
+                        next_turn,
+                        reason,
+                        planner_request,
+                        planner_decision,
+                        planning_trace_id,
+                    )) = next_turn
                     {
                         self.persist_event(
                             &session_id,
@@ -2229,8 +2420,7 @@ impl AgentRuntime {
                             ExecutionEvent::PlannerDecisionRecorded {
                                 trace_id: planning_trace_id.clone(),
                                 turn_index,
-                                request: serde_json::to_string(&deny_observation)
-                                    .expect("deny observation should serialize"),
+                                request: planner_request,
                                 decision: planner_decision,
                             },
                         )
@@ -2359,6 +2549,8 @@ impl AgentRuntime {
                                 },
                                 &profile,
                                 spawned_children,
+                                turns_completed,
+                                tool_calls_used,
                             )
                             .await
                             .is_some()
@@ -2436,6 +2628,8 @@ impl AgentRuntime {
                                 },
                                 &profile,
                                 spawned_children,
+                                turns_completed,
+                                tool_calls_used,
                             )
                             .await
                             .is_some()
@@ -2469,6 +2663,8 @@ impl AgentRuntime {
                         },
                         &profile,
                         spawned_children,
+                        turns_completed,
+                        tool_calls_used,
                     )
                     .await
                     .is_some()
@@ -2695,6 +2891,12 @@ mod tests {
                 .expect("lock requests")
                 .push(request.to_string());
 
+            let packet = serde_json::from_str::<PlannerContextPacket>(request).ok();
+            let observation = packet
+                .as_ref()
+                .filter(|packet| !packet.observation.is_null())
+                .and_then(|packet| serde_json::to_string(&packet.observation).ok());
+
             if AgentRuntime::replan_original_request(request).as_deref()
                 == Some("shell:printf 'initial tool\\n'")
             {
@@ -2705,8 +2907,12 @@ mod tests {
                     1.0,
                     json!({ "source": "tool-success" }),
                 ))
-            } else if serde_json::from_str::<ExternalObservationRequest>(request)
-                .ok()
+            } else if observation
+                .as_deref()
+                .or(Some(request))
+                .and_then(|payload| {
+                    serde_json::from_str::<ExternalObservationRequest>(payload).ok()
+                })
                 .is_some_and(|obs| obs.kind == "knowledge")
             {
                 Some(AgentRuntime::plan_decision(
@@ -2716,8 +2922,10 @@ mod tests {
                     1.0,
                     json!({ "source": "brain-success" }),
                 ))
-            } else if serde_json::from_str::<ToolFailureObservation>(request)
-                .ok()
+            } else if observation
+                .as_deref()
+                .or(Some(request))
+                .and_then(|payload| serde_json::from_str::<ToolFailureObservation>(payload).ok())
                 .is_some_and(|obs| {
                     obs.failure_kind == "tool"
                         && obs.originating_request == "shell:false"
@@ -2731,8 +2939,10 @@ mod tests {
                     1.0,
                     json!({ "source": "tool-failure" }),
                 ))
-            } else if serde_json::from_str::<ReviewObservation>(request)
-                .ok()
+            } else if observation
+                .as_deref()
+                .or(Some(request))
+                .and_then(|payload| serde_json::from_str::<ReviewObservation>(payload).ok())
                 .is_some_and(|obs| {
                     obs.originating_request == "shell:printf 'review me\\n'"
                         && obs.review_reason.contains("review successful worker turn")
@@ -2745,8 +2955,12 @@ mod tests {
                     1.0,
                     json!({ "source": "review-observation" }),
                 ))
-            } else if serde_json::from_str::<PermissionDeniedObservation>(request)
-                .ok()
+            } else if observation
+                .as_deref()
+                .or(Some(request))
+                .and_then(|payload| {
+                    serde_json::from_str::<PermissionDeniedObservation>(payload).ok()
+                })
                 .is_some_and(|obs| {
                     obs.originating_request == "shell:printf 'deny recovery\\n'"
                         && obs.tool_name == "shell"
@@ -2760,8 +2974,10 @@ mod tests {
                     1.0,
                     json!({ "source": "permission-denied" }),
                 ))
-            } else if serde_json::from_str::<TimeoutObservation>(request)
-                .ok()
+            } else if observation
+                .as_deref()
+                .or(Some(request))
+                .and_then(|payload| serde_json::from_str::<TimeoutObservation>(payload).ok())
                 .is_some_and(|obs| {
                     obs.timeout_kind == "tool"
                         && obs.originating_request == "shell:sleep 2"
@@ -2775,8 +2991,10 @@ mod tests {
                     1.0,
                     json!({ "source": "timeout" }),
                 ))
-            } else if serde_json::from_str::<CriticReviewObservation>(request)
-                .ok()
+            } else if observation
+                .as_deref()
+                .or(Some(request))
+                .and_then(|payload| serde_json::from_str::<CriticReviewObservation>(payload).ok())
                 .is_some_and(|obs| {
                     obs.originating_request == "shell:exit 1"
                         && obs.critique.contains("critic review")
@@ -3201,6 +3419,11 @@ mod tests {
                 .final_output
                 .contains("model provider placeholder for coding-default")
         );
+        assert!(
+            handle
+                .final_output
+                .contains("\"observation_kind\":\"brain-success\"")
+        );
         assert!(handle.final_output.contains("\"kind\":\"knowledge\""));
         assert!(
             handle
@@ -3218,7 +3441,12 @@ mod tests {
                 request,
                 decision,
                 ..
-            } if request == "look up workspace layout"
+            } if serde_json::from_str::<PlannerContextPacket>(request)
+                .ok()
+                .is_some_and(|packet| {
+                    packet.request == "look up workspace layout"
+                        && packet.observation_kind == "initial-input"
+                })
                 && decision.path == PlannedExecutionPath::Knowledge =>
             {
                 Some(trace_id.clone())
@@ -3242,8 +3470,12 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerDecisionRecorded { request, decision, .. }
-                if request == "look up workspace layout"
-                    && decision.path == PlannedExecutionPath::Knowledge
+                if serde_json::from_str::<PlannerContextPacket>(request)
+                    .ok()
+                    .is_some_and(|packet| {
+                        packet.request == "look up workspace layout"
+                            && packet.observation_kind == "initial-input"
+                    }) && decision.path == PlannedExecutionPath::Knowledge
                     && decision.instruction.as_deref() == Some("knowledge:workspace layout")
         )));
         assert!(resumed.events.iter().any(|event| matches!(
@@ -3305,6 +3537,11 @@ mod tests {
                 .final_output
                 .contains("model provider placeholder for coding-default")
         );
+        assert!(
+            continued
+                .final_output
+                .contains("\"observation_kind\":\"brain-success\"")
+        );
         assert!(continued.final_output.contains("\"kind\":\"action\""));
         assert!(
             continued
@@ -3322,7 +3559,12 @@ mod tests {
                 request,
                 decision,
                 ..
-            } if request == "run action plan_step"
+            } if serde_json::from_str::<PlannerContextPacket>(request)
+                .ok()
+                .is_some_and(|packet| {
+                    packet.request == "run action plan_step"
+                        && packet.observation_kind == "resumed-input"
+                })
                 && decision.path == PlannedExecutionPath::Action =>
             {
                 Some(trace_id.clone())
@@ -3339,8 +3581,12 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerDecisionRecorded { request, decision, .. }
-                if request == "run action plan_step"
-                    && decision.path == PlannedExecutionPath::Action
+                if serde_json::from_str::<PlannerContextPacket>(request)
+                    .ok()
+                    .is_some_and(|packet| {
+                        packet.request == "run action plan_step"
+                            && packet.observation_kind == "resumed-input"
+                    }) && decision.path == PlannedExecutionPath::Action
                     && decision.instruction.as_deref() == Some("action:plan_step:{}")
         )));
         assert!(resumed.events.iter().any(|event| matches!(
@@ -3396,7 +3642,16 @@ mod tests {
                 .final_output
                 .contains("model provider placeholder for coding-default")
         );
-        assert!(continued.final_output.contains("\"kind\":\"tool\""));
+        assert!(
+            continued
+                .final_output
+                .contains("\"observation_kind\":\"tool-success\"")
+        );
+        assert!(
+            continued
+                .final_output
+                .contains("\"result_summary\":\"first run\"")
+        );
         assert!(
             continued
                 .final_output
@@ -3578,6 +3833,18 @@ mod tests {
             .resume_session(&handle.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { request, .. }
+                if serde_json::from_str::<PlannerContextPacket>(request)
+                    .ok()
+                    .is_some_and(|packet| {
+                        packet.observation_kind == "tool-success"
+                            && packet.request == "shell:printf 'initial tool\\n'"
+                            && packet.originating_request.as_deref()
+                                == Some("shell:printf 'initial tool\\n'")
+                    })
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. }
@@ -3851,9 +4118,7 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::MessageMerged { content, .. }
-                if content.contains("model provider placeholder for coding-default")
-                    && content.contains("\"kind\":\"knowledge\"")
-                    && content.contains("\"originating_request\":\"look up workspace layout\"")
+                if content.contains("knowledge placeholder for workspace layout")
         )));
         assert!(!resumed.events.iter().any(|event| matches!(
             event,

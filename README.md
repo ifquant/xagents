@@ -498,6 +498,8 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 对于 `critic review`，runtime 现在会优先通过绑定的 `model provider` 生成审查结果，再把它结构化回流给 coordinator；默认 planner 只记录这次审查、不强行继续，只有明确给出新动作时才会进入 critic-aware follow-up。
 
+planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、observation kind / payload，以及当前剩余 step/tool budget 和 timeout / critic mode。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入。
+
 这一步又补了一层更保守的停止策略：
 
 - worker 会同时保留 `prompt` 和 `source_request`

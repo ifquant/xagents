@@ -180,6 +180,18 @@ pub struct PlanDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlannerContextPacket {
+    pub request: String,
+    pub originating_request: Option<String>,
+    pub observation_kind: String,
+    pub observation: Value,
+    pub remaining_steps: u32,
+    pub remaining_tool_calls: u32,
+    pub timeout_secs: u64,
+    pub critic_review_mode: CriticReviewMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelFollowUpDirective {
     pub next_instruction: String,
     pub summary: Option<String>,
@@ -647,5 +659,26 @@ mod tests {
         let json = serde_json::to_string(&observation).expect("serialize");
         let decoded: CriticReviewObservation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn planner_context_packet_round_trips() {
+        let packet = PlannerContextPacket {
+            request: "inspect workspace".to_string(),
+            originating_request: Some("search for planner".to_string()),
+            observation_kind: "tool-success".to_string(),
+            observation: serde_json::json!({
+                "kind": "tool",
+                "result_summary": "found file"
+            }),
+            remaining_steps: 8,
+            remaining_tool_calls: 3,
+            timeout_secs: 5,
+            critic_review_mode: CriticReviewMode::OnFailure,
+        };
+
+        let json = serde_json::to_string(&packet).expect("serialize");
+        let decoded: PlannerContextPacket = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, packet);
     }
 }
