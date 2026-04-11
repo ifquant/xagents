@@ -206,6 +206,13 @@ pub struct ReviewObservation {
     pub review_reason: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PermissionDeniedObservation {
+    pub originating_request: String,
+    pub tool_name: String,
+    pub denial_reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfile {
     pub name: String,
@@ -587,6 +594,20 @@ mod tests {
 
         let json = serde_json::to_string(&observation).expect("serialize");
         let decoded: ReviewObservation = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn permission_denied_observation_round_trips() {
+        let observation = PermissionDeniedObservation {
+            originating_request: "inspect workspace".to_string(),
+            tool_name: "shell".to_string(),
+            denial_reason: "tool shell is not auto-approved".to_string(),
+        };
+
+        let json = serde_json::to_string(&observation).expect("serialize");
+        let decoded: PermissionDeniedObservation =
+            serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, observation);
     }
 }

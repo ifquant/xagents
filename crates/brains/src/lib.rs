@@ -4,8 +4,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
-    AgentProfile, ExternalObservationRequest, Message, MessageRole, PlanDecision,
-    PlannedExecutionPath, ReviewObservation, ToolFailureObservation,
+    AgentProfile, ExternalObservationRequest, Message, MessageRole, PermissionDeniedObservation,
+    PlanDecision, PlannedExecutionPath, ReviewObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -235,14 +235,14 @@ impl NullBrainProvider {
         }
 
         if (serde_json::from_str::<ToolFailureObservation>(normalized).is_ok()
-            || serde_json::from_str::<ReviewObservation>(normalized).is_ok())
+            || serde_json::from_str::<ReviewObservation>(normalized).is_ok()
+            || serde_json::from_str::<PermissionDeniedObservation>(normalized).is_ok())
             && has_model
         {
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: None,
-                reason: "planner selected model follow-up after failure or review observation"
-                    .to_string(),
+                reason: "planner selected model follow-up after control observation".to_string(),
                 confidence: 0.74,
                 payload: serde_json::json!({ "kind": "control-follow-up" }),
             });
@@ -437,6 +437,12 @@ impl NullBrainProvider {
                 return Some(original.to_string());
             }
         }
+        if let Ok(observation) = serde_json::from_str::<PermissionDeniedObservation>(request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
@@ -450,8 +456,8 @@ impl NullBrainProvider {
 mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
-        AgentProfile, ExternalObservationRequest, PlannedExecutionPath, ReviewObservation,
-        ToolFailureObservation,
+        AgentProfile, ExternalObservationRequest, PermissionDeniedObservation,
+        PlannedExecutionPath, ReviewObservation, ToolFailureObservation,
     };
 
     #[test]
@@ -566,6 +572,25 @@ mod tests {
                 &serde_json::to_string(&ReviewObservation {
                     originating_request: "inspect workspace".to_string(),
                     review_reason: "review successful worker turn".to_string(),
+                })
+                .expect("serialize observation"),
+                &AgentProfile::coding_default(),
+            ))
+            .expect("decode plan decision");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_understands_structured_permission_denied_observation() {
+        let decision =
+            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
+                "planner router mode: model-backed",
+                &serde_json::to_string(&PermissionDeniedObservation {
+                    originating_request: "inspect workspace".to_string(),
+                    tool_name: "shell".to_string(),
+                    denial_reason: "tool shell is not auto-approved".to_string(),
                 })
                 .expect("serialize observation"),
                 &AgentProfile::coding_default(),

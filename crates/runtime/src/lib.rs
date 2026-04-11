@@ -11,9 +11,9 @@ use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
     ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PlanDecision, PlannedExecutionPath, PlanningTraceId, ReviewObservation, SessionCompaction,
-    SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId, ToolError, ToolErrorKind,
-    ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlanningTraceId,
+    ReviewObservation, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -991,6 +991,18 @@ impl AgentRuntime {
         }
     }
 
+    fn permission_denied_observation(
+        originating_request: &str,
+        tool_name: &str,
+        denial_reason: &str,
+    ) -> PermissionDeniedObservation {
+        PermissionDeniedObservation {
+            originating_request: originating_request.to_string(),
+            tool_name: tool_name.to_string(),
+            denial_reason: denial_reason.to_string(),
+        }
+    }
+
     fn replan_original_request(replan_request: &str) -> Option<String> {
         if let Ok(observation) = serde_json::from_str::<ExternalObservationRequest>(replan_request)
         {
@@ -1011,6 +1023,13 @@ impl AgentRuntime {
                 return Some(original.to_string());
             }
         }
+        if let Ok(observation) = serde_json::from_str::<PermissionDeniedObservation>(replan_request)
+        {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         replan_request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
@@ -1024,6 +1043,7 @@ impl AgentRuntime {
             || serde_json::from_str::<ExternalObservationRequest>(request).is_ok()
             || serde_json::from_str::<ToolFailureObservation>(request).is_ok()
             || serde_json::from_str::<ReviewObservation>(request).is_ok()
+            || serde_json::from_str::<PermissionDeniedObservation>(request).is_ok()
     }
 
     fn parse_model_follow_up_directive(content: &str) -> Option<ModelFollowUpDirective> {
@@ -1911,6 +1931,11 @@ impl AgentRuntime {
                     .await?;
                 }
                 ApprovalDecision::Deny { reason } => {
+                    let deny_observation = Self::permission_denied_observation(
+                        &worker_source_request,
+                        &tool_call.tool_name,
+                        &reason,
+                    );
                     last_state = self
                         .persist_event(
                             &session_id,
@@ -1923,6 +1948,39 @@ impl AgentRuntime {
                         )
                         .await?;
                     final_output = format!("tool denied: {reason}");
+                    let deny_request = serde_json::to_string(&deny_observation).ok();
+                    let next_turn = if let Some(deny_request) = deny_request.as_deref() {
+                        let routed = self
+                            .planner_router
+                            .route_request(deny_request, None, &profile, resolved_brains.as_ref())
+                            .await;
+                        routed.and_then(|decision| {
+                            let routed_prompt =
+                                Self::routed_prompt_from_decision(deny_request, &decision);
+                            if routed_prompt == deny_observation.originating_request {
+                                return None;
+                            }
+                            let planning_trace_id = PlanningTraceId::new();
+                            Some((
+                                PlannedTurn::Worker {
+                                    prompt: routed_prompt.clone(),
+                                    source_request: routed_prompt.clone(),
+                                    resumed_planner_prompt: None,
+                                    resumed_active_event_count: None,
+                                    planning_trace_id: Some(planning_trace_id.clone()),
+                                },
+                                format!(
+                                    "replan after permission denial; confidence={:.2}; reason={}",
+                                    decision.confidence, decision.reason
+                                ),
+                                decision,
+                                planning_trace_id,
+                            ))
+                        })
+                    } else {
+                        None
+                    };
+                    let continue_to_next = next_turn.is_some();
                     self.persist_event(
                         &session_id,
                         &mut events,
@@ -1930,11 +1988,50 @@ impl AgentRuntime {
                             turn_index,
                             actor: AgentRole::Worker,
                             outcome: "denied".to_string(),
-                            continue_to_next: false,
+                            continue_to_next,
                         },
                     )
                     .await?;
                     turns_completed += 1;
+                    if let Some((next_turn, reason, planner_decision, planning_trace_id)) =
+                        next_turn
+                    {
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::PlannerDecisionRecorded {
+                                trace_id: planning_trace_id.clone(),
+                                turn_index,
+                                request: serde_json::to_string(&deny_observation)
+                                    .expect("deny observation should serialize"),
+                                decision: planner_decision,
+                            },
+                        )
+                        .await?;
+                        let (next_actor, next_prompt) = match &next_turn {
+                            PlannedTurn::Worker { prompt, .. } => {
+                                (AgentRole::Worker, prompt.clone())
+                            }
+                            PlannedTurn::Coordinator(next) => {
+                                (AgentRole::Coordinator, next.prompt.clone())
+                            }
+                            PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
+                        };
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::CoordinatorPlanned {
+                                trace_id: Some(planning_trace_id),
+                                turn_index,
+                                next_actor,
+                                instruction: next_prompt,
+                                reason,
+                            },
+                        )
+                        .await?;
+                        turn_queue.push_back(next_turn);
+                        continue;
+                    }
                     break;
                 }
             }
@@ -2388,6 +2485,21 @@ mod tests {
                     "test review replanning route",
                     1.0,
                     json!({ "source": "review-observation" }),
+                ))
+            } else if serde_json::from_str::<PermissionDeniedObservation>(request)
+                .ok()
+                .is_some_and(|obs| {
+                    obs.originating_request == "shell:printf 'deny recovery\\n'"
+                        && obs.tool_name == "shell"
+                        && obs.denial_reason.contains("not auto-approved")
+                })
+            {
+                Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some("fs:list:.".to_string()),
+                    "test permission denial replanning route",
+                    1.0,
+                    json!({ "source": "permission-denied" }),
                 ))
             } else {
                 None
@@ -3180,6 +3292,39 @@ mod tests {
             ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
                 if instruction == "shell:printf 'tool failure recovery\\n'"
                     && reason.contains("replan after tool failure")
+        )));
+    }
+
+    #[tokio::test]
+    async fn permission_denial_can_trigger_replanning() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = AgentProfile::coding_default();
+        profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        profile.permission_policy.auto_allow = true;
+
+        let handle = runtime
+            .start_task("shell:printf 'deny recovery\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Completed);
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallDenied { reason, .. }
+                if reason.contains("not auto-approved")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "fs:list:."
+                    && reason.contains("replan after permission denial")
         )));
     }
 

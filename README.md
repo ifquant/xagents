@@ -492,6 +492,8 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 同样地，当 profile 要求 review，但 `critic` 因为 child budget / depth 约束无法参与时，`ReviewObservation` 现在也会回落到 planner follow-up，而不是被静默丢掉。
 
+对于 `permission deny`，runtime 现在也会在 planner 给得出恢复动作时继续走 deny-aware follow-up，而不是把审批拒绝一律当成硬终止。
+
 这一步又补了一层更保守的停止策略：
 
 - worker 会同时保留 `prompt` 和 `source_request`
