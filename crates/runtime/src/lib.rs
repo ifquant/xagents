@@ -2563,6 +2563,10 @@ impl AgentRuntime {
                                 ExecutionEvent::TaskQueueRecorded {
                                     trace_id: decision.planning_trace_id.clone(),
                                     turn_index,
+                                    queue_update_action: decision
+                                        .queue_update_action
+                                        .clone()
+                                        .unwrap_or(QueueUpdateAction::Replace),
                                     queue: planning_artifact.queue.clone(),
                                     goal: planning_artifact.goal.clone(),
                                     done_condition: planning_artifact.done_condition.clone(),
@@ -3185,6 +3189,7 @@ impl AgentRuntime {
                             ExecutionEvent::TaskQueueRecorded {
                                 trace_id: Some(planning_trace_id.clone()),
                                 turn_index,
+                                queue_update_action: QueueUpdateAction::Replace,
                                 queue: planning_artifact.queue.clone(),
                                 goal: planning_artifact.goal.clone(),
                                 done_condition: planning_artifact.done_condition.clone(),
@@ -3677,6 +3682,7 @@ mod tests {
     }
 
     struct FollowUpDirectiveModelProvider;
+    struct AppendFollowUpDirectiveModelProvider;
 
     fn test_artifact(
         path: PlannedExecutionPath,
@@ -3716,6 +3722,34 @@ mod tests {
                     summary: Some("observed tool output".to_string()),
                 })
                 .expect("serialize model follow-up directive"))
+            } else {
+                Ok("plain model answer".to_string())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for AppendFollowUpDirectiveModelProvider {
+        async fn complete(&self, messages: &[Message], _profile: &AgentProfile) -> Result<String> {
+            let request = messages
+                .iter()
+                .rev()
+                .find(|message| matches!(message.role, MessageRole::User))
+                .map(|message| message.content.as_str())
+                .unwrap_or_default();
+            if AgentRuntime::is_external_result_follow_up(request) {
+                Ok(serde_json::to_string(&ModelFollowUpDirective {
+                    action: QueueUpdateAction::Append,
+                    steps: vec![TaskStep {
+                        id: TaskStepId::new(),
+                        kind: TaskStepKind::Tool,
+                        instruction: "shell:printf 'appended follow-up\\n'".to_string(),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
+                    summary: Some("append after observation".to_string()),
+                })
+                .expect("serialize append model follow-up directive"))
             } else {
                 Ok("plain model answer".to_string())
             }
@@ -5084,6 +5118,44 @@ mod tests {
             ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
                 if instruction == "shell:printf 'model follow-up\\n'"
                     && reason.contains("model requested explicit follow-up after observation")
+        )));
+    }
+
+    #[tokio::test]
+    async fn model_follow_up_append_is_recorded_in_queue_events() {
+        let dir = tempdir().expect("tempdir");
+        let mut brain_registry = BrainRegistry::default();
+        brain_registry.register_model("model.append-follow-up", || {
+            Arc::new(AppendFollowUpDirectiveModelProvider)
+        });
+        brain_registry.register_knowledge("knowledge.placeholder", || Arc::new(NullBrainProvider));
+        let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
+        let mut profile = AgentProfile::coding_default();
+        profile.planner_router_binding = "heuristic".to_string();
+        profile.brain_bindings = vec![
+            "model.append-follow-up".to_string(),
+            "knowledge.placeholder".to_string(),
+        ];
+
+        let handle = runtime
+            .start_task("look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "appended follow-up");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded {
+                queue_update_action,
+                queue,
+                ..
+            } if *queue_update_action == QueueUpdateAction::Append
+                && queue.steps.iter().any(|step| step.instruction == "shell:printf 'appended follow-up\\n'")
         )));
     }
 

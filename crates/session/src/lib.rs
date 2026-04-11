@@ -377,6 +377,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             ),
         ),
         ExecutionEvent::TaskQueueRecorded {
+            queue_update_action,
             queue,
             goal,
             done_condition,
@@ -385,7 +386,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             PlanningTraceNodeKind::Plan,
             "TaskQueueRecorded",
             format!(
-                "goal={} steps={} done_condition={}",
+                "action={queue_update_action:?} goal={} steps={} done_condition={}",
                 preview_text(goal),
                 queue.steps.len(),
                 preview_text(done_condition)
@@ -1209,8 +1210,9 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use xagents_core::{
-        AgentId, AgentRole, ExecutionState, PlanDecision, PlannerObservation, TaskId, TaskQueue,
-        TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, ToolCall, ToolCallId,
+        AgentId, AgentRole, ExecutionState, PlanDecision, PlannerObservation, QueueUpdateAction,
+        TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, ToolCall,
+        ToolCallId,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -1427,6 +1429,23 @@ mod tests {
                     instruction: "knowledge:docs".to_string(),
                     reason: "continue".to_string(),
                 },
+                ExecutionEvent::TaskQueueRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 1,
+                    queue_update_action: QueueUpdateAction::Replace,
+                    queue: TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Knowledge,
+                            instruction: "knowledge:docs".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    },
+                    goal: "look up docs".to_string(),
+                    done_condition: "queue exhausted".to_string(),
+                    replan_reason: "test".to_string(),
+                },
                 ExecutionEvent::ToolCallRequested {
                     trace_id: Some(trace_id.clone()),
                     task_step_id: None,
@@ -1454,15 +1473,17 @@ mod tests {
             .expect("trace should exist");
         let nodes = trace.nodes();
 
-        assert_eq!(nodes.len(), 5);
+        assert_eq!(nodes.len(), 6);
         assert_eq!(nodes[0].kind, PlanningTraceNodeKind::Observe);
         assert_eq!(nodes[0].event_name, "CoordinatorObservationRecorded");
         assert!(nodes[0].summary.contains("external_result"));
         assert_eq!(nodes[1].kind, PlanningTraceNodeKind::Plan);
         assert_eq!(nodes[2].kind, PlanningTraceNodeKind::Plan);
-        assert_eq!(nodes[3].kind, PlanningTraceNodeKind::Execute);
-        assert_eq!(nodes[4].kind, PlanningTraceNodeKind::Merge);
-        assert_eq!(nodes[4].summary, "docs merged");
+        assert_eq!(nodes[3].kind, PlanningTraceNodeKind::Plan);
+        assert!(nodes[3].summary.contains("action=Replace"));
+        assert_eq!(nodes[4].kind, PlanningTraceNodeKind::Execute);
+        assert_eq!(nodes[5].kind, PlanningTraceNodeKind::Merge);
+        assert_eq!(nodes[5].summary, "docs merged");
     }
 
     #[tokio::test]

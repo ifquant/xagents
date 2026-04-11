@@ -508,6 +508,7 @@ pub enum ExecutionEvent {
     TaskQueueRecorded {
         trace_id: Option<PlanningTraceId>,
         turn_index: u32,
+        queue_update_action: QueueUpdateAction,
         queue: TaskQueue,
         goal: String,
         done_condition: String,

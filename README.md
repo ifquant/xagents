@@ -516,6 +516,8 @@ planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue
 - `TaskStepCompleted`
 - `TaskStepFailed`
 
+其中 `TaskQueueRecorded` 现在也会带 `queue_update_action`，明确这次 queue 更新是 `Append`、`Replace` 还是 `Stop`。这样 trace / replay 看到的不只是“队列长什么样”，还能直接看出 coordinator 是在替换当前工作队列，还是在现有队列后面追加步骤。
+
 如果同一个 `PlanningArtifact` 里本来就有多个 `Planned` steps，runtime 现在会把它们收进显式 active queue state：当前 step 成功后，后续 queue step 会直接继续消费，哪怕中间经过的是 `model` step，也不需要先回 planner 重新生成下一步。只有 queue 用完，或者遇到 failure / deny / timeout / review 这类控制分支时，才重新进入 replan。
 
 另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。
