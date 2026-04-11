@@ -207,6 +207,12 @@ pub struct ReviewObservation {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CriticReviewObservation {
+    pub originating_request: String,
+    pub critique: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PermissionDeniedObservation {
     pub originating_request: String,
     pub tool_name: String,
@@ -628,6 +634,18 @@ mod tests {
 
         let json = serde_json::to_string(&observation).expect("serialize");
         let decoded: TimeoutObservation = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn critic_review_observation_round_trips() {
+        let observation = CriticReviewObservation {
+            originating_request: "shell:exit 1".to_string(),
+            critique: "critic review: investigate failure path".to_string(),
+        };
+
+        let json = serde_json::to_string(&observation).expect("serialize");
+        let decoded: CriticReviewObservation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, observation);
     }
 }

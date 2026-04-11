@@ -9,12 +9,12 @@ use tokio::time::{Duration, timeout};
 use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
-    AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
-    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlanningTraceId,
-    ReviewObservation, SessionCompaction, SessionId, SessionSnapshot, TaskId, TimeoutObservation,
-    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult,
-    WorkerSpawnStrategy,
+    AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, CriticReviewObservation,
+    ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
+    ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
+    PlanningTraceId, ReviewObservation, SessionCompaction, SessionId, SessionSnapshot, TaskId,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -77,6 +77,9 @@ enum CoordinatorObservation {
     },
     ReviewRequest {
         observation: ReviewObservation,
+    },
+    CriticReviewCompleted {
+        observation: CriticReviewObservation,
     },
     ToolFailure {
         observation: ToolFailureObservation,
@@ -752,6 +755,36 @@ impl AgentRuntime {
                     })
                 })
             }
+            CoordinatorObservation::CriticReviewCompleted { observation } => {
+                let review_request = serde_json::to_string(observation).ok()?;
+                let routed = self
+                    .planner_router
+                    .route_request(&review_request, None, profile, resolved_brains.as_ref())
+                    .await;
+                routed.and_then(|decision| {
+                    let routed_prompt =
+                        Self::routed_prompt_from_decision(&review_request, &decision);
+                    if routed_prompt == observation.originating_request {
+                        return None;
+                    }
+                    let planning_trace_id = PlanningTraceId::new();
+                    Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Worker {
+                            prompt: routed_prompt.clone(),
+                            source_request: routed_prompt.clone(),
+                            resumed_planner_prompt: None,
+                            resumed_active_event_count: None,
+                            planning_trace_id: Some(planning_trace_id.clone()),
+                        },
+                        reason: format!(
+                            "replan after critic review; confidence={:.2}; reason={}",
+                            decision.confidence, decision.reason
+                        ),
+                        planner_decision: Some(decision),
+                        planning_trace_id: Some(planning_trace_id),
+                    })
+                })
+            }
             CoordinatorObservation::ToolFailure { observation } => {
                 let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
                     CriticReviewMode::Never => false,
@@ -1047,6 +1080,16 @@ impl AgentRuntime {
         }
     }
 
+    fn critic_review_observation(
+        originating_request: &str,
+        critique: &str,
+    ) -> CriticReviewObservation {
+        CriticReviewObservation {
+            originating_request: originating_request.to_string(),
+            critique: critique.to_string(),
+        }
+    }
+
     fn permission_denied_observation(
         originating_request: &str,
         tool_name: &str,
@@ -1104,6 +1147,12 @@ impl AgentRuntime {
                 return Some(original.to_string());
             }
         }
+        if let Ok(observation) = serde_json::from_str::<CriticReviewObservation>(replan_request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         replan_request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
@@ -1119,6 +1168,7 @@ impl AgentRuntime {
             || serde_json::from_str::<ReviewObservation>(request).is_ok()
             || serde_json::from_str::<PermissionDeniedObservation>(request).is_ok()
             || serde_json::from_str::<TimeoutObservation>(request).is_ok()
+            || serde_json::from_str::<CriticReviewObservation>(request).is_ok()
     }
 
     fn parse_model_follow_up_directive(content: &str) -> Option<ModelFollowUpDirective> {
@@ -1717,6 +1767,25 @@ impl AgentRuntime {
                         },
                     )
                     .await?;
+                    let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                        prompt: prompt.clone(),
+                        observation: CoordinatorObservation::CriticReviewCompleted {
+                            observation: Self::critic_review_observation(&prompt, &critique),
+                        },
+                    });
+                    let should_continue = self
+                        .plan_next_turn(
+                            match &next_coord_turn {
+                                PlannedTurn::Coordinator(coordinator) => coordinator,
+                                PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
+                                    unreachable!()
+                                }
+                            },
+                            &profile,
+                            spawned_children,
+                        )
+                        .await
+                        .is_some();
                     self.persist_event(
                         &session_id,
                         &mut events,
@@ -1724,7 +1793,7 @@ impl AgentRuntime {
                             turn_index,
                             actor: AgentRole::Critic,
                             outcome: "critic_review".to_string(),
-                            continue_to_next: !turn_queue.is_empty(),
+                            continue_to_next: should_continue,
                         },
                     )
                     .await?;
@@ -1733,6 +1802,9 @@ impl AgentRuntime {
                     } else {
                         format!("{final_output}\n{critique}")
                     };
+                    if should_continue {
+                        turn_queue.push_back(next_coord_turn);
+                    }
                     turns_completed += 1;
                     continue;
                 }
@@ -2655,6 +2727,20 @@ mod tests {
                     1.0,
                     json!({ "source": "timeout" }),
                 ))
+            } else if serde_json::from_str::<CriticReviewObservation>(request)
+                .ok()
+                .is_some_and(|obs| {
+                    obs.originating_request == "shell:exit 1"
+                        && obs.critique.contains("critic review")
+                })
+            {
+                Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'critic recovery\\n'".to_string()),
+                    "test critic review replanning route",
+                    1.0,
+                    json!({ "source": "critic-review" }),
+                ))
             } else {
                 None
             }
@@ -2776,6 +2862,31 @@ mod tests {
             .expect("start task");
 
         assert!(handle.final_output.contains("critic review"));
+    }
+
+    #[tokio::test]
+    async fn critic_review_can_trigger_replanning_follow_up() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+
+        let handle = runtime
+            .start_task("shell:exit 1".to_string(), AgentProfile::coding_default())
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "critic recovery");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'critic recovery\\n'"
+                    && reason.contains("replan after critic review")
+        )));
     }
 
     #[tokio::test]
@@ -3638,6 +3749,32 @@ mod tests {
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
+    }
+
+    #[tokio::test]
+    async fn default_model_backed_router_understands_critic_review_observation() {
+        let profile = AgentProfile::coding_default();
+        let brains = BrainRegistry::with_builtins()
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let router = ModelBackedPlannerRouter;
+
+        let decision = router
+            .route_request(
+                &serde_json::to_string(&CriticReviewObservation {
+                    originating_request: "shell:exit 1".to_string(),
+                    critique: "critic review: investigate failure path".to_string(),
+                })
+                .expect("serialize observation"),
+                None,
+                &profile,
+                Some(&brains),
+            )
+            .await
+            .expect("route critic observation");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction.as_deref(), Some("shell:exit 1"));
     }
 
     #[tokio::test]
