@@ -494,6 +494,8 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 对于 `permission deny`，runtime 现在也会在 planner 给得出恢复动作时继续走 deny-aware follow-up，而不是把审批拒绝一律当成硬终止。
 
+对于 `timeout`，runtime 现在也会在 policy 允许且 planner 给得出恢复动作时继续走 timeout-aware follow-up，而不是把超时一律当成最终终止。
+
 这一步又补了一层更保守的停止策略：
 
 - worker 会同时保留 `prompt` 和 `source_request`

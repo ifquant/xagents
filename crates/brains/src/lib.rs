@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, ExternalObservationRequest, Message, MessageRole, PermissionDeniedObservation,
-    PlanDecision, PlannedExecutionPath, ReviewObservation, ToolFailureObservation,
+    PlanDecision, PlannedExecutionPath, ReviewObservation, TimeoutObservation,
+    ToolFailureObservation,
 };
 
 #[async_trait]
@@ -248,6 +249,16 @@ impl NullBrainProvider {
             });
         }
 
+        if serde_json::from_str::<TimeoutObservation>(normalized).is_ok() && has_model {
+            return Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason: "planner selected model follow-up after timeout observation".to_string(),
+                confidence: 0.72,
+                payload: serde_json::json!({ "kind": "timeout-follow-up" }),
+            });
+        }
+
         if lower.contains(':') {
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
@@ -443,6 +454,12 @@ impl NullBrainProvider {
                 return Some(original.to_string());
             }
         }
+        if let Ok(observation) = serde_json::from_str::<TimeoutObservation>(request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
@@ -457,7 +474,7 @@ mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
         AgentProfile, ExternalObservationRequest, PermissionDeniedObservation,
-        PlannedExecutionPath, ReviewObservation, ToolFailureObservation,
+        PlannedExecutionPath, ReviewObservation, TimeoutObservation, ToolFailureObservation,
     };
 
     #[test]
@@ -591,6 +608,25 @@ mod tests {
                     originating_request: "inspect workspace".to_string(),
                     tool_name: "shell".to_string(),
                     denial_reason: "tool shell is not auto-approved".to_string(),
+                })
+                .expect("serialize observation"),
+                &AgentProfile::coding_default(),
+            ))
+            .expect("decode plan decision");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_understands_structured_timeout_observation() {
+        let decision =
+            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
+                "planner router mode: model-backed",
+                &serde_json::to_string(&TimeoutObservation {
+                    originating_request: "inspect workspace".to_string(),
+                    timeout_kind: "brain".to_string(),
+                    detail: "brain execution timed out".to_string(),
                 })
                 .expect("serialize observation"),
                 &AgentProfile::coding_default(),

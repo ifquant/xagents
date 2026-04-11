@@ -213,6 +213,13 @@ pub struct PermissionDeniedObservation {
     pub denial_reason: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TimeoutObservation {
+    pub originating_request: String,
+    pub timeout_kind: String,
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentProfile {
     pub name: String,
@@ -608,6 +615,19 @@ mod tests {
         let json = serde_json::to_string(&observation).expect("serialize");
         let decoded: PermissionDeniedObservation =
             serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn timeout_observation_round_trips() {
+        let observation = TimeoutObservation {
+            originating_request: "inspect workspace".to_string(),
+            timeout_kind: "brain".to_string(),
+            detail: "brain execution timed out".to_string(),
+        };
+
+        let json = serde_json::to_string(&observation).expect("serialize");
+        let decoded: TimeoutObservation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, observation);
     }
 }

@@ -12,8 +12,9 @@ use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, ExecutionEvent,
     ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
     PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlanningTraceId,
-    ReviewObservation, SessionCompaction, SessionId, SessionSnapshot, TaskId, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ReviewObservation, SessionCompaction, SessionId, SessionSnapshot, TaskId, TimeoutObservation,
+    ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult,
+    WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -79,6 +80,9 @@ enum CoordinatorObservation {
     },
     ToolFailure {
         observation: ToolFailureObservation,
+    },
+    Timeout {
+        observation: TimeoutObservation,
     },
     BrainSuccess {
         originating_prompt: String,
@@ -800,6 +804,58 @@ impl AgentRuntime {
                     })
                 })
             }
+            CoordinatorObservation::Timeout { observation } => {
+                let should_spawn_critic = match profile.sub_agent_policy.critic_review_mode {
+                    CriticReviewMode::Never => false,
+                    CriticReviewMode::OnFailure => true,
+                    CriticReviewMode::Always => true,
+                };
+
+                if should_spawn_critic {
+                    if Self::can_spawn_child(profile, 0)
+                        && Self::can_spawn_more_children(profile, spawned_children)
+                    {
+                        return Some(CoordinatorDecision {
+                            next_turn: PlannedTurn::Critic {
+                                prompt: observation.originating_request.clone(),
+                            },
+                            reason: format!("review timeout `{}`", observation.detail),
+                            planner_decision: None,
+                            planning_trace_id: None,
+                        });
+                    }
+                    return None;
+                }
+
+                let timeout_request = serde_json::to_string(observation).ok()?;
+                let routed = self
+                    .planner_router
+                    .route_request(&timeout_request, None, profile, resolved_brains.as_ref())
+                    .await;
+                routed.and_then(|decision| {
+                    let routed_prompt =
+                        Self::routed_prompt_from_decision(&timeout_request, &decision);
+                    if routed_prompt == observation.originating_request {
+                        return None;
+                    }
+                    let planning_trace_id = PlanningTraceId::new();
+                    Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Worker {
+                            prompt: routed_prompt.clone(),
+                            source_request: routed_prompt.clone(),
+                            resumed_planner_prompt: None,
+                            resumed_active_event_count: None,
+                            planning_trace_id: Some(planning_trace_id.clone()),
+                        },
+                        reason: format!(
+                            "replan after {} timeout; confidence={:.2}; reason={}",
+                            observation.timeout_kind, decision.confidence, decision.reason
+                        ),
+                        planner_decision: Some(decision),
+                        planning_trace_id: Some(planning_trace_id),
+                    })
+                })
+            }
             CoordinatorObservation::BrainSuccess {
                 originating_prompt,
                 result_kind,
@@ -1003,6 +1059,18 @@ impl AgentRuntime {
         }
     }
 
+    fn timeout_observation(
+        originating_request: &str,
+        timeout_kind: &str,
+        detail: &str,
+    ) -> TimeoutObservation {
+        TimeoutObservation {
+            originating_request: originating_request.to_string(),
+            timeout_kind: timeout_kind.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
     fn replan_original_request(replan_request: &str) -> Option<String> {
         if let Ok(observation) = serde_json::from_str::<ExternalObservationRequest>(replan_request)
         {
@@ -1030,6 +1098,12 @@ impl AgentRuntime {
                 return Some(original.to_string());
             }
         }
+        if let Ok(observation) = serde_json::from_str::<TimeoutObservation>(replan_request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
         replan_request
             .lines()
             .find_map(|line| line.strip_prefix("original request:"))
@@ -1044,6 +1118,7 @@ impl AgentRuntime {
             || serde_json::from_str::<ToolFailureObservation>(request).is_ok()
             || serde_json::from_str::<ReviewObservation>(request).is_ok()
             || serde_json::from_str::<PermissionDeniedObservation>(request).is_ok()
+            || serde_json::from_str::<TimeoutObservation>(request).is_ok()
     }
 
     fn parse_model_follow_up_directive(content: &str) -> Option<ModelFollowUpDirective> {
@@ -1839,6 +1914,38 @@ impl AgentRuntime {
                     }
                     Err(_) => {
                         final_output = "brain execution timed out".to_string();
+                        if matches!(
+                            profile.sub_agent_policy.critic_review_mode,
+                            CriticReviewMode::Never
+                        ) {
+                            let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::Timeout {
+                                    observation: Self::timeout_observation(
+                                        &worker_source_request,
+                                        "brain",
+                                        &final_output,
+                                    ),
+                                },
+                            });
+                            if self
+                                .plan_next_turn(
+                                    match &next_coord_turn {
+                                        PlannedTurn::Coordinator(coordinator) => coordinator,
+                                        PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
+                                            unreachable!()
+                                        }
+                                    },
+                                    &profile,
+                                    spawned_children,
+                                )
+                                .await
+                                .is_some()
+                            {
+                                turn_queue.push_back(next_coord_turn);
+                                should_continue = true;
+                            }
+                        }
                         true
                     }
                 };
@@ -2185,6 +2292,38 @@ impl AgentRuntime {
                         .persist_event(&session_id, &mut events, ExecutionEvent::SessionTimedOut)
                         .await?;
                     final_output = "task timed out".to_string();
+                    if matches!(
+                        profile.sub_agent_policy.critic_review_mode,
+                        CriticReviewMode::Never
+                    ) {
+                        let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                            prompt: worker_prompt.clone(),
+                            observation: CoordinatorObservation::Timeout {
+                                observation: Self::timeout_observation(
+                                    &worker_source_request,
+                                    "tool",
+                                    &final_output,
+                                ),
+                            },
+                        });
+                        if self
+                            .plan_next_turn(
+                                match &next_coord_turn {
+                                    PlannedTurn::Coordinator(coordinator) => coordinator,
+                                    PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
+                                        unreachable!()
+                                    }
+                                },
+                                &profile,
+                                spawned_children,
+                            )
+                            .await
+                            .is_some()
+                        {
+                            turn_queue.push_back(next_coord_turn);
+                            should_continue = true;
+                        }
+                    }
                     true
                 }
             };
@@ -2500,6 +2639,21 @@ mod tests {
                     "test permission denial replanning route",
                     1.0,
                     json!({ "source": "permission-denied" }),
+                ))
+            } else if serde_json::from_str::<TimeoutObservation>(request)
+                .ok()
+                .is_some_and(|obs| {
+                    obs.timeout_kind == "tool"
+                        && obs.originating_request == "shell:sleep 2"
+                        && obs.detail == "task timed out"
+                })
+            {
+                Some(AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'timeout recovery\\n'".to_string()),
+                    "test timeout replanning route",
+                    1.0,
+                    json!({ "source": "timeout" }),
                 ))
             } else {
                 None
@@ -3329,6 +3483,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_timeout_can_trigger_replanning_when_critic_is_disabled() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = AgentProfile::coding_default();
+        profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
+        profile.timeout_secs = 1;
+
+        let handle = runtime
+            .start_task("shell:sleep 2".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "timeout recovery");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'timeout recovery\\n'"
+                    && reason.contains("replan after tool timeout")
+        )));
+    }
+
+    #[tokio::test]
     async fn review_observation_can_trigger_replanning_when_critic_cannot_spawn() {
         let dir = tempdir().expect("tempdir");
         let runtime =
@@ -3426,6 +3608,33 @@ mod tests {
             )
             .await
             .expect("route review observation");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[tokio::test]
+    async fn default_model_backed_router_understands_timeout_observation() {
+        let profile = AgentProfile::coding_default();
+        let brains = BrainRegistry::with_builtins()
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let router = ModelBackedPlannerRouter;
+
+        let decision = router
+            .route_request(
+                &serde_json::to_string(&TimeoutObservation {
+                    originating_request: "summarize the workspace".to_string(),
+                    timeout_kind: "brain".to_string(),
+                    detail: "brain execution timed out".to_string(),
+                })
+                .expect("serialize observation"),
+                None,
+                &profile,
+                Some(&brains),
+            )
+            .await
+            .expect("route timeout observation");
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
