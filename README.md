@@ -500,6 +500,8 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget 和 timeout / critic mode。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
 
+另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。
+
 这一步又补了一层更保守的停止策略：
 
 - worker 会同时保留 `prompt` 和 `source_request`

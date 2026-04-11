@@ -584,6 +584,67 @@ impl AgentRuntime {
         Ok(next_state)
     }
 
+    fn planner_observation_from_coordinator(
+        observation: &CoordinatorObservation,
+    ) -> PlannerObservation {
+        match observation {
+            CoordinatorObservation::InitialInput => PlannerObservation::InitialInput,
+            CoordinatorObservation::ResumedInput {
+                summary_present,
+                active_event_count,
+                prior_turns_completed,
+                ..
+            } => PlannerObservation::ResumedInput {
+                summary_present: *summary_present,
+                active_event_count: *active_event_count,
+                prior_turns_completed: *prior_turns_completed,
+            },
+            CoordinatorObservation::ToolSuccess {
+                originating_prompt,
+                tool_name,
+                result,
+            } => PlannerObservation::ExternalResult(Self::replan_request_from_tool_result(
+                originating_prompt,
+                tool_name,
+                result,
+            )),
+            CoordinatorObservation::ReviewRequest { observation } => {
+                PlannerObservation::ReviewRequest(observation.clone())
+            }
+            CoordinatorObservation::CriticReviewCompleted { observation } => {
+                PlannerObservation::CriticReview(observation.clone())
+            }
+            CoordinatorObservation::ToolFailure { observation } => {
+                PlannerObservation::ToolFailure(observation.clone())
+            }
+            CoordinatorObservation::Timeout { observation } => {
+                PlannerObservation::Timeout(observation.clone())
+            }
+            CoordinatorObservation::BrainSuccess {
+                originating_prompt,
+                result_kind,
+                content,
+            } => PlannerObservation::ExternalResult(Self::replan_request_from_brain_result(
+                originating_prompt,
+                result_kind,
+                content,
+            )),
+            CoordinatorObservation::ModelFollowUp {
+                originating_prompt,
+                next_prompt,
+                content,
+            } => PlannerObservation::ExternalResult(ExternalObservationRequest {
+                kind: "model-follow-up".to_string(),
+                originating_request: originating_prompt.clone(),
+                tool_name: None,
+                result_summary: format!(
+                    "next={next_prompt}; summary={}",
+                    content.lines().next().unwrap_or_default()
+                ),
+            }),
+        }
+    }
+
     async fn plan_next_turn(
         &self,
         turn: &CoordinatorTurn,
@@ -1872,6 +1933,17 @@ impl AgentRuntime {
 
             match turn {
                 PlannedTurn::Coordinator(coordinator) => {
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::CoordinatorObservationRecorded {
+                            turn_index,
+                            observation: Self::planner_observation_from_coordinator(
+                                &coordinator.observation,
+                            ),
+                        },
+                    )
+                    .await?;
                     let decision = self
                         .plan_next_turn(
                             &coordinator,
@@ -3204,19 +3276,17 @@ mod tests {
                     .expect("compaction")
                     .active_events_from_seq
         );
-        assert!(
-            resumed
-                .latest_compaction
-                .expect("compaction")
-                .summary
-                .contains("compacted")
-        );
+        let latest_compaction = resumed.latest_compaction.as_ref().expect("compaction");
+        assert!(latest_compaction.summary.contains("compacted"));
 
         let context = runtime
             .resume_context(&handle.session_id)
             .await
             .expect("resume context");
-        assert_eq!(context.active_window_start_seq, 20);
+        assert_eq!(
+            context.active_window_start_seq,
+            latest_compaction.active_events_from_seq
+        );
         assert_eq!(context.active_events.len(), resumed.active_events.len());
         assert_eq!(context.turns_completed, snapshot.turns_completed);
         assert!(
@@ -3802,6 +3872,11 @@ mod tests {
             .resume_session(&handle.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded { observation, .. }
+                if matches!(observation, PlannerObservation::ExternalResult(ExternalObservationRequest { kind, .. }) if kind == "tool")
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerDecisionRecorded { request, .. }

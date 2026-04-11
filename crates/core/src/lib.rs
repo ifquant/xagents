@@ -389,6 +389,10 @@ pub enum ExecutionEvent {
         outcome: String,
         continue_to_next: bool,
     },
+    CoordinatorObservationRecorded {
+        turn_index: u32,
+        observation: PlannerObservation,
+    },
     CoordinatorPlanned {
         trace_id: Option<PlanningTraceId>,
         turn_index: u32,
@@ -478,6 +482,7 @@ impl ExecutionState {
             | ExecutionEvent::ContextWindowRestored { .. }
             | ExecutionEvent::AgentSpawned { .. }
             | ExecutionEvent::TurnStarted { .. }
+            | ExecutionEvent::CoordinatorObservationRecorded { .. }
             | ExecutionEvent::CoordinatorPlanned { .. }
             | ExecutionEvent::PlannerDecisionRecorded { .. }
             | ExecutionEvent::PlannerPromptPrepared { .. }
