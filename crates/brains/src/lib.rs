@@ -6,7 +6,8 @@ use std::sync::Arc;
 use xagents_core::{
     AgentProfile, CriticReviewObservation, ExternalObservationRequest, Message, MessageRole,
     PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    PlannerObservation, ReviewObservation, TimeoutObservation, ToolFailureObservation,
+    PlannerObservation, PlanningArtifact, ReviewObservation, TaskQueue, TaskStep, TaskStepId,
+    TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -461,7 +462,38 @@ impl NullBrainProvider {
     }
 
     fn serialize_plan_decision(decision: PlanDecision) -> String {
-        serde_json::to_string(&decision).expect("plan decision should serialize")
+        let queue = if let Some(instruction) = decision.instruction.clone() {
+            TaskQueue {
+                steps: vec![TaskStep {
+                    id: TaskStepId::new(),
+                    kind: match decision.path {
+                        PlannedExecutionPath::Tool => TaskStepKind::Tool,
+                        PlannedExecutionPath::Model => TaskStepKind::Model,
+                        PlannedExecutionPath::Knowledge => TaskStepKind::Knowledge,
+                        PlannedExecutionPath::Action => TaskStepKind::Action,
+                    },
+                    instruction,
+                    status: TaskStepStatus::Planned,
+                    delegatable: matches!(
+                        decision.path,
+                        PlannedExecutionPath::Knowledge | PlannedExecutionPath::Model
+                    ),
+                }],
+            }
+        } else {
+            TaskQueue { steps: vec![] }
+        };
+        let artifact = PlanningArtifact {
+            goal: decision
+                .instruction
+                .clone()
+                .unwrap_or_else(|| "model follow-up".to_string()),
+            queue,
+            decision,
+            done_condition: "queue exhausted or planner stops".to_string(),
+            replan_reason: "placeholder planner output".to_string(),
+        };
+        serde_json::to_string(&artifact).expect("planning artifact should serialize")
     }
 
     fn replan_original_request(request: &str) -> Option<String> {
@@ -548,8 +580,15 @@ mod tests {
     use xagents_core::{
         AgentProfile, CriticReviewObservation, ExternalObservationRequest,
         PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket,
-        PlannerObservation, ReviewObservation, TimeoutObservation, ToolFailureObservation,
+        PlannerObservation, PlanningArtifact, ReviewObservation, TimeoutObservation,
+        ToolFailureObservation,
     };
+
+    fn decode_decision(output: &str) -> xagents_core::PlanDecision {
+        serde_json::from_str::<PlanningArtifact>(output)
+            .expect("decode planning artifact")
+            .decision
+    }
 
     #[test]
     fn builtin_brain_registry_resolves_bindings() {
@@ -618,19 +657,17 @@ mod tests {
 
     #[test]
     fn planner_route_understands_structured_external_observation() {
-        let decision =
-            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
-                "planner router mode: model-backed",
-                &serde_json::to_string(&ExternalObservationRequest {
-                    kind: "tool".to_string(),
-                    originating_request: "summarize workspace".to_string(),
-                    tool_name: Some("shell".to_string()),
-                    result_summary: "listed files".to_string(),
-                })
-                .expect("serialize observation"),
-                &AgentProfile::coding_default(),
-            ))
-            .expect("decode plan decision");
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&ExternalObservationRequest {
+                kind: "tool".to_string(),
+                originating_request: "summarize workspace".to_string(),
+                tool_name: Some("shell".to_string()),
+                result_summary: "listed files".to_string(),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ));
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
@@ -638,18 +675,16 @@ mod tests {
 
     #[test]
     fn planner_route_understands_structured_tool_failure_observation() {
-        let decision =
-            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
-                "planner router mode: model-backed",
-                &serde_json::to_string(&ToolFailureObservation {
-                    originating_request: "inspect workspace".to_string(),
-                    failure_kind: "tool".to_string(),
-                    error_message: "tool execution failed: denied".to_string(),
-                })
-                .expect("serialize observation"),
-                &AgentProfile::coding_default(),
-            ))
-            .expect("decode plan decision");
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&ToolFailureObservation {
+                originating_request: "inspect workspace".to_string(),
+                failure_kind: "tool".to_string(),
+                error_message: "tool execution failed: denied".to_string(),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ));
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
@@ -657,17 +692,15 @@ mod tests {
 
     #[test]
     fn planner_route_understands_structured_review_observation() {
-        let decision =
-            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
-                "planner router mode: model-backed",
-                &serde_json::to_string(&ReviewObservation {
-                    originating_request: "inspect workspace".to_string(),
-                    review_reason: "review successful worker turn".to_string(),
-                })
-                .expect("serialize observation"),
-                &AgentProfile::coding_default(),
-            ))
-            .expect("decode plan decision");
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&ReviewObservation {
+                originating_request: "inspect workspace".to_string(),
+                review_reason: "review successful worker turn".to_string(),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ));
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
@@ -675,18 +708,16 @@ mod tests {
 
     #[test]
     fn planner_route_understands_structured_permission_denied_observation() {
-        let decision =
-            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
-                "planner router mode: model-backed",
-                &serde_json::to_string(&PermissionDeniedObservation {
-                    originating_request: "inspect workspace".to_string(),
-                    tool_name: "shell".to_string(),
-                    denial_reason: "tool shell is not auto-approved".to_string(),
-                })
-                .expect("serialize observation"),
-                &AgentProfile::coding_default(),
-            ))
-            .expect("decode plan decision");
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PermissionDeniedObservation {
+                originating_request: "inspect workspace".to_string(),
+                tool_name: "shell".to_string(),
+                denial_reason: "tool shell is not auto-approved".to_string(),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ));
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
@@ -694,18 +725,16 @@ mod tests {
 
     #[test]
     fn planner_route_understands_structured_timeout_observation() {
-        let decision =
-            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
-                "planner router mode: model-backed",
-                &serde_json::to_string(&TimeoutObservation {
-                    originating_request: "inspect workspace".to_string(),
-                    timeout_kind: "brain".to_string(),
-                    detail: "brain execution timed out".to_string(),
-                })
-                .expect("serialize observation"),
-                &AgentProfile::coding_default(),
-            ))
-            .expect("decode plan decision");
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&TimeoutObservation {
+                originating_request: "inspect workspace".to_string(),
+                timeout_kind: "brain".to_string(),
+                detail: "brain execution timed out".to_string(),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ));
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
@@ -713,17 +742,15 @@ mod tests {
 
     #[test]
     fn planner_route_understands_structured_critic_review_observation() {
-        let decision =
-            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
-                "planner router mode: model-backed",
-                &serde_json::to_string(&CriticReviewObservation {
-                    originating_request: "shell:exit 1".to_string(),
-                    critique: "critic review: investigate failure path".to_string(),
-                })
-                .expect("serialize observation"),
-                &AgentProfile::coding_default(),
-            ))
-            .expect("decode plan decision");
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&CriticReviewObservation {
+                originating_request: "shell:exit 1".to_string(),
+                critique: "critic review: investigate failure path".to_string(),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ));
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction.as_deref(), Some("shell:exit 1"));
@@ -731,26 +758,25 @@ mod tests {
 
     #[test]
     fn planner_route_understands_context_packet_wrapped_timeout_observation() {
-        let decision =
-            serde_json::from_str::<xagents_core::PlanDecision>(&NullBrainProvider::planner_route(
-                "planner router mode: model-backed",
-                &serde_json::to_string(&PlannerContextPacket {
-                    request: "inspect workspace".to_string(),
-                    originating_request: Some("inspect workspace".to_string()),
-                    observation: PlannerObservation::Timeout(TimeoutObservation {
-                        originating_request: "inspect workspace".to_string(),
-                        timeout_kind: "brain".to_string(),
-                        detail: "brain execution timed out".to_string(),
-                    }),
-                    remaining_steps: 7,
-                    remaining_tool_calls: 3,
-                    timeout_secs: 5,
-                    critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
-                })
-                .expect("serialize packet"),
-                &AgentProfile::coding_default(),
-            ))
-            .expect("decode plan decision");
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "inspect workspace".to_string(),
+                originating_request: Some("inspect workspace".to_string()),
+                observation: PlannerObservation::Timeout(TimeoutObservation {
+                    originating_request: "inspect workspace".to_string(),
+                    timeout_kind: "brain".to_string(),
+                    detail: "brain execution timed out".to_string(),
+                }),
+                memory_packet: None,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ));
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);

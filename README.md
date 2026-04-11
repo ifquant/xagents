@@ -34,6 +34,7 @@
 - heuristic planner routing for knowledge/action natural-language requests
 - async profile-aware/model-backed planner routing
 - structured `PlanDecision` planner contract
+- queue-aware `PlanningArtifact` / `TaskQueue` planner contract
 - planner decision events in the execution log
 - planning trace ids across planner and execution events
 - session-level planning trace replay API and CLI view
@@ -210,12 +211,13 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - snapshot 会记录 `last_compaction_seq`
 - `resume` 会同时返回完整事件流和 compaction 后的 `active_events`
 - `resume_context` 会把 `summary + active_events` 组装成恢复后的可消费上下文
+- `resume_context` 现在还会返回 typed `SessionMemoryPacket`
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示
 - 恢复后的自然语言输入现在会先重建一个 planner prompt，并通过 `PlannerPromptPrepared` 事件落盘
 - coordinator 现在会对部分恢复后的自然语言请求做轻量路由，例如转成 `search:`、`fs:*` 或基于上次输出生成 `shell:`
 - resumed routing 现在通过异步 `PlannerRouter` trait 挂接，`coding-default` 默认使用 `model-backed` router
 
-当前默认 compaction hook 已经升级成一个轻量 history window 策略：当 turn 数达到阈值时，生成 summary，并只保留最近一段 events 作为 active history。
+当前默认 compaction hook 已经升级成一个轻量 history window 策略：当 turn 数达到阈值时，生成 `summary + SessionMemoryPacket`，并只保留最近一段 events 作为 active history。
 
 ### `brains`
 
@@ -507,6 +509,13 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget 和 timeout / critic mode。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
 
+planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue-aware `PlanningArtifact`：里面会带主决策、`TaskQueue`、goal、done_condition 和 replan_reason。当前 runtime 仍保持线性执行，每轮只消费 queue 里的一个 step，但事件流已经会显式落盘：
+
+- `TaskQueueRecorded`
+- `TaskStepStarted`
+- `TaskStepCompleted`
+- `TaskStepFailed`
+
 另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。
 
 `session`/`trace` 这一层也已经跟上了这条变化：`CoordinatorObservationRecorded` 现在会带上 trace id 进入 planning trace，trace summary 里也会额外统计 `trace_observations`。这样 `xagents trace` 展示的不再只是 decision 和 execution，还能直接看出一条 trace 里 observe 节点有多少个。
@@ -514,11 +523,13 @@ planner 现在看到的也不再只是零散 observation JSON，而是统一的 
 trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把每个 trace event 归成显式 node：
 
 - `CoordinatorObservationRecorded` -> `observe`
-- `PlannerDecisionRecorded` / `CoordinatorPlanned` -> `plan`
+- `PlannerDecisionRecorded` / `TaskQueueRecorded` / `CoordinatorPlanned` -> `plan`
+- `TaskStepStarted` -> `step-start`
+- `TaskStepCompleted` / `TaskStepFailed` -> `step-complete`
 - `ToolCall*` -> `execute`
 - `MessageMerged` -> `merge`
 
-这样 `xagents trace <session-id> <trace-id>` 会先给出更接近 Claude Code 风格心智模型的 `observe -> plan -> execute -> merge` 序列，再由需要的人继续往下追具体事件。
+这样 `xagents trace <session-id> <trace-id>` 会先给出更接近 Claude Code 风格心智模型的 `observe -> plan -> step-start -> execute -> step-complete -> merge` 序列，再由需要的人继续往下追具体事件。
 
 这一步又补了一层更保守的停止策略：
 
@@ -532,6 +543,6 @@ trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把�
 
 - 普通自然语言 model 回合默认收束
 - 只有当这个 model 回合是在处理 `continue after ... result` 这类外部结果 follow-up，并且输出能解析成 `ModelFollowUpDirective` 时，coordinator 才会继续派发下一次 worker turn
-- 当前 directive 采用 JSON-first 约定：`{"next_instruction":"...", "summary":"..."}`；旧的 `next: ...` / `continue with: ...` 文本行仍作为兼容回退
+- 当前 directive 已升级成 queue-aware JSON-first 约定：`{"action":"Replace","steps":[...],"summary":"..."}`；旧的 `next: ...` / `continue with: ...` 文本行仍作为兼容回退，并会被转换成单 step queue
 
 这让当前 placeholder 阶段的多步闭环保持可控，也为后面接真实模型时的结构化 observation contract 预留了稳定边界。

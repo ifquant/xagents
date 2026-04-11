@@ -9,12 +9,14 @@ use tokio::time::{Duration, timeout};
 use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
-    AgentId, AgentProfile, AgentRole, ApprovalDecision, CriticReviewMode, CriticReviewObservation,
-    ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
-    ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
-    PlannerContextPacket, PlannerObservation, PlanningTraceId, ReviewObservation,
-    SessionCompaction, SessionId, SessionSnapshot, TaskId, TimeoutObservation, ToolCall,
-    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
+    CriticReviewObservation, DelegationRequest, DelegationResult, DelegationStatus, ExecutionEvent,
+    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
+    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
+    PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction, ReviewObservation,
+    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -36,9 +38,11 @@ enum PlannedTurn {
         resumed_planner_prompt: Option<String>,
         resumed_active_event_count: Option<usize>,
         planning_trace_id: Option<PlanningTraceId>,
+        task_step: Option<TaskStep>,
     },
     Critic {
         prompt: String,
+        task_step: Option<TaskStep>,
     },
 }
 
@@ -65,7 +69,8 @@ struct CoordinatorTurn {
 enum CoordinatorObservation {
     InitialInput,
     ResumedInput {
-        summary_present: bool,
+        memory_present: bool,
+        memory_packet: Option<SessionMemoryPacket>,
         active_event_count: usize,
         prior_turns_completed: u32,
         planner_prompt: String,
@@ -94,7 +99,7 @@ enum CoordinatorObservation {
     },
     ModelFollowUp {
         originating_prompt: String,
-        next_prompt: String,
+        directive: ModelFollowUpDirective,
         content: String,
     },
 }
@@ -104,7 +109,7 @@ struct CoordinatorDecision {
     next_turn: PlannedTurn,
     reason: String,
     planner_request: Option<String>,
-    planner_decision: Option<PlanDecision>,
+    planner_artifact: Option<PlanningArtifact>,
     planning_trace_id: Option<PlanningTraceId>,
 }
 
@@ -127,6 +132,7 @@ pub trait CompactionHook: Send + Sync {
 pub struct CompactionPlan {
     pub active_events_from_seq: u64,
     pub summary: String,
+    pub memory_packet: SessionMemoryPacket,
 }
 
 #[async_trait]
@@ -137,7 +143,7 @@ pub trait PlannerRouter: Send + Sync {
         planner_prompt: Option<&str>,
         profile: &AgentProfile,
         brains: Option<&BrainProviders>,
-    ) -> Option<PlanDecision>;
+    ) -> Option<PlanningArtifact>;
 }
 
 type PlannerRouterFactory = fn() -> Arc<dyn PlannerRouter>;
@@ -272,6 +278,7 @@ impl CompactionHook for HistoryWindowCompactionHook {
         } else {
             preview.to_string()
         };
+        let memory_packet = AgentRuntime::session_memory_packet(events, final_output);
         Ok(Some(CompactionPlan {
             active_events_from_seq: split_index as u64 + 1,
             summary: format!(
@@ -279,6 +286,7 @@ impl CompactionHook for HistoryWindowCompactionHook {
                 compacted_slice.len(),
                 self.retain_recent_events
             ),
+            memory_packet,
         }))
     }
 }
@@ -309,7 +317,7 @@ impl PlannerRouter for HeuristicPlannerRouter {
         planner_prompt: Option<&str>,
         _profile: &AgentProfile,
         _brains: Option<&BrainProviders>,
-    ) -> Option<PlanDecision> {
+    ) -> Option<PlanningArtifact> {
         let packet = AgentRuntime::planner_context_packet_from_request(request);
         let normalized = packet
             .as_ref()
@@ -321,12 +329,14 @@ impl PlannerRouter for HeuristicPlannerRouter {
             {
                 return None;
             }
-            return Some(AgentRuntime::plan_decision(
+            return Some(AgentRuntime::planning_artifact(
+                normalized,
                 PlannedExecutionPath::Model,
                 None,
                 "heuristic planner selected model follow-up after external result",
                 0.58,
                 json!({ "kind": "external-result-follow-up" }),
+                "external result follow-up",
             ));
         }
 
@@ -342,12 +352,14 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let term = term.trim();
             if !term.is_empty() {
-                return Some(AgentRuntime::plan_decision(
+                return Some(AgentRuntime::planning_artifact(
+                    normalized,
                     PlannedExecutionPath::Tool,
                     Some(format!("search:{term}:.")),
                     "heuristic planner selected search tool",
                     0.92,
                     json!({ "tool_name": "search", "pattern": term, "path": "." }),
+                    "initial search request",
                 ));
             }
         }
@@ -358,12 +370,14 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let path = path.trim();
             if !path.is_empty() {
-                return Some(AgentRuntime::plan_decision(
+                return Some(AgentRuntime::planning_artifact(
+                    normalized,
                     PlannedExecutionPath::Tool,
                     Some(format!("fs:read:{path}")),
                     "heuristic planner selected filesystem read",
                     0.9,
                     json!({ "tool_name": "filesystem", "action": "read", "path": path }),
+                    "file read request",
                 ));
             }
         }
@@ -371,12 +385,14 @@ impl PlannerRouter for HeuristicPlannerRouter {
         if let Some(path) = lower.strip_prefix("list ") {
             let path = path.trim();
             if !path.is_empty() {
-                return Some(AgentRuntime::plan_decision(
+                return Some(AgentRuntime::planning_artifact(
+                    normalized,
                     PlannedExecutionPath::Tool,
                     Some(format!("fs:list:{path}")),
                     "heuristic planner selected filesystem list",
                     0.9,
                     json!({ "tool_name": "filesystem", "action": "list", "path": path }),
+                    "directory listing request",
                 ));
             }
         }
@@ -388,12 +404,14 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let query = query.trim();
             if !query.is_empty() {
-                return Some(AgentRuntime::plan_decision(
+                return Some(AgentRuntime::planning_artifact(
+                    normalized,
                     PlannedExecutionPath::Knowledge,
                     Some(format!("knowledge:{query}")),
                     "heuristic planner selected knowledge path",
                     0.88,
                     json!({ "query": query }),
+                    "knowledge request",
                 ));
             }
         }
@@ -405,12 +423,14 @@ impl PlannerRouter for HeuristicPlannerRouter {
         {
             let name = name.trim();
             if !name.is_empty() {
-                return Some(AgentRuntime::plan_decision(
+                return Some(AgentRuntime::planning_artifact(
+                    normalized,
                     PlannedExecutionPath::Action,
                     Some(format!("action:{name}:{{}}")),
                     "heuristic planner selected action path",
                     0.87,
                     json!({ "action": name, "payload": {} }),
+                    "action request",
                 ));
             }
         }
@@ -423,7 +443,8 @@ impl PlannerRouter for HeuristicPlannerRouter {
                 .and_then(|prompt| AgentRuntime::planner_prompt_line(prompt, "last final output:"))
             {
                 let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
-                return Some(AgentRuntime::plan_decision(
+                return Some(AgentRuntime::planning_artifact(
+                    normalized,
                     PlannedExecutionPath::Tool,
                     Some(format!("shell:printf '{escaped}\\n'")),
                     "heuristic planner selected shell replay",
@@ -432,6 +453,7 @@ impl PlannerRouter for HeuristicPlannerRouter {
                         "tool_name": "shell",
                         "command": format!("printf '{escaped}\\n'")
                     }),
+                    "repeat last output",
                 ));
             }
         }
@@ -448,7 +470,7 @@ impl PlannerRouter for ModelBackedPlannerRouter {
         planner_prompt: Option<&str>,
         profile: &AgentProfile,
         brains: Option<&BrainProviders>,
-    ) -> Option<PlanDecision> {
+    ) -> Option<PlanningArtifact> {
         let logical_request = AgentRuntime::planner_context_packet_from_request(request)
             .map(|packet| packet.request)
             .unwrap_or_else(|| request.to_string());
@@ -480,7 +502,23 @@ impl PlannerRouter for ModelBackedPlannerRouter {
             },
         ];
         let completion = model_provider.complete(&messages, profile).await.ok()?;
-        serde_json::from_str::<PlanDecision>(&completion).ok()
+        serde_json::from_str::<PlanningArtifact>(&completion)
+            .ok()
+            .or_else(|| {
+                serde_json::from_str::<PlanDecision>(&completion)
+                    .ok()
+                    .map(|decision| {
+                        AgentRuntime::planning_artifact(
+                            logical_request.clone(),
+                            decision.path.clone(),
+                            decision.instruction.clone(),
+                            decision.reason.clone(),
+                            decision.confidence,
+                            decision.payload.clone(),
+                            "model-backed fallback artifact",
+                        )
+                    })
+            })
     }
 }
 
@@ -492,7 +530,7 @@ impl PlannerRouter for DisabledPlannerRouter {
         _planner_prompt: Option<&str>,
         _profile: &AgentProfile,
         _brains: Option<&BrainProviders>,
-    ) -> Option<PlanDecision> {
+    ) -> Option<PlanningArtifact> {
         None
     }
 }
@@ -590,12 +628,12 @@ impl AgentRuntime {
         match observation {
             CoordinatorObservation::InitialInput => PlannerObservation::InitialInput,
             CoordinatorObservation::ResumedInput {
-                summary_present,
+                memory_present,
                 active_event_count,
                 prior_turns_completed,
                 ..
             } => PlannerObservation::ResumedInput {
-                summary_present: *summary_present,
+                memory_present: *memory_present,
                 active_event_count: *active_event_count,
                 prior_turns_completed: *prior_turns_completed,
             },
@@ -631,14 +669,16 @@ impl AgentRuntime {
             )),
             CoordinatorObservation::ModelFollowUp {
                 originating_prompt,
-                next_prompt,
+                directive,
                 content,
             } => PlannerObservation::ExternalResult(ExternalObservationRequest {
                 kind: "model-follow-up".to_string(),
                 originating_request: originating_prompt.clone(),
                 tool_name: None,
                 result_summary: format!(
-                    "next={next_prompt}; summary={}",
+                    "action={:?}; steps={}; summary={}",
+                    directive.action,
+                    directive.steps.len(),
                     content.lines().next().unwrap_or_default()
                 ),
             }),
@@ -660,6 +700,7 @@ impl AgentRuntime {
                     &turn.prompt,
                     None,
                     PlannerObservation::InitialInput,
+                    None,
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -668,35 +709,47 @@ impl AgentRuntime {
                     .planner_router
                     .route_request(&planner_request, None, profile, resolved_brains.as_ref())
                     .await;
-                let routed_prompt = routed.as_ref().map_or_else(
-                    || turn.prompt.clone(),
-                    |decision| Self::routed_prompt_from_decision(&planner_request, decision),
-                );
-                let reason = if let Some(ref decision) = routed {
+                let reason = if let Some(ref artifact) = routed {
                     format!(
                         "route initial request via planner; path={:?}; confidence={:.2}; reason={}",
-                        decision.path, decision.confidence, decision.reason
+                        artifact.decision.path,
+                        artifact.decision.confidence,
+                        artifact.decision.reason
                     )
                 } else {
                     "dispatch initial worker turn".to_string()
                 };
                 let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
                 Some(CoordinatorDecision {
-                    next_turn: PlannedTurn::Worker {
-                        prompt: routed_prompt,
-                        source_request: turn.prompt.clone(),
-                        resumed_planner_prompt: None,
-                        resumed_active_event_count: None,
-                        planning_trace_id: planning_trace_id.clone(),
-                    },
+                    next_turn: routed.as_ref().map_or_else(
+                        || PlannedTurn::Worker {
+                            prompt: turn.prompt.clone(),
+                            source_request: turn.prompt.clone(),
+                            resumed_planner_prompt: None,
+                            resumed_active_event_count: None,
+                            planning_trace_id: planning_trace_id.clone(),
+                            task_step: None,
+                        },
+                        |artifact| {
+                            Self::worker_turn_from_artifact(
+                                &planner_request,
+                                turn.prompt.clone(),
+                                artifact,
+                                planning_trace_id.clone(),
+                                None,
+                                None,
+                            )
+                        },
+                    ),
                     reason,
                     planner_request: Some(planner_request),
-                    planner_decision: routed,
+                    planner_artifact: routed,
                     planning_trace_id,
                 })
             }
             CoordinatorObservation::ResumedInput {
-                summary_present,
+                memory_present,
+                memory_packet,
                 active_event_count,
                 prior_turns_completed,
                 planner_prompt,
@@ -705,10 +758,11 @@ impl AgentRuntime {
                     &turn.prompt,
                     None,
                     PlannerObservation::ResumedInput {
-                        summary_present: *summary_present,
+                        memory_present: *memory_present,
                         active_event_count: *active_event_count,
                         prior_turns_completed: *prior_turns_completed,
                     },
+                    memory_packet.clone(),
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -722,32 +776,43 @@ impl AgentRuntime {
                         resolved_brains.as_ref(),
                     )
                     .await;
-                let routed_prompt = routed.as_ref().map_or_else(
-                    || turn.prompt.clone(),
-                    |decision| Self::routed_prompt_from_decision(&planner_request, decision),
-                );
-                let reason = if let Some(ref decision) = routed {
+                let reason = if let Some(ref artifact) = routed {
                     format!(
-                        "route resumed request via planner; path={:?}; confidence={:.2}; summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}; reason={}",
-                        decision.path, decision.confidence, decision.reason
+                        "route resumed request via planner; path={:?}; confidence={:.2}; memory_present={memory_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}; reason={}",
+                        artifact.decision.path,
+                        artifact.decision.confidence,
+                        artifact.decision.reason
                     )
                 } else {
                     format!(
-                        "dispatch resumed worker turn with rebuilt planner prompt, summary_present={summary_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                        "dispatch resumed worker turn with rebuilt planner prompt, memory_present={memory_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
                     )
                 };
                 let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
                 Some(CoordinatorDecision {
-                    next_turn: PlannedTurn::Worker {
-                        prompt: routed_prompt,
-                        source_request: turn.prompt.clone(),
-                        resumed_planner_prompt: Some(planner_prompt.clone()),
-                        resumed_active_event_count: Some(*active_event_count),
-                        planning_trace_id: planning_trace_id.clone(),
-                    },
+                    next_turn: routed.as_ref().map_or_else(
+                        || PlannedTurn::Worker {
+                            prompt: turn.prompt.clone(),
+                            source_request: turn.prompt.clone(),
+                            resumed_planner_prompt: Some(planner_prompt.clone()),
+                            resumed_active_event_count: Some(*active_event_count),
+                            planning_trace_id: planning_trace_id.clone(),
+                            task_step: None,
+                        },
+                        |artifact| {
+                            Self::worker_turn_from_artifact(
+                                &planner_request,
+                                turn.prompt.clone(),
+                                artifact,
+                                planning_trace_id.clone(),
+                                Some(planner_prompt.clone()),
+                                Some(*active_event_count),
+                            )
+                        },
+                    ),
                     reason,
                     planner_request: Some(planner_request),
-                    planner_decision: routed,
+                    planner_artifact: routed,
                     planning_trace_id,
                 })
             }
@@ -768,12 +833,13 @@ impl AgentRuntime {
                                 resumed_planner_prompt: None,
                                 resumed_active_event_count: None,
                                 planning_trace_id: None,
+                                task_step: None,
                             },
                             reason: format!(
                                 "inspect first search hit produced by `{originating_prompt}`"
                             ),
                             planner_request: None,
-                            planner_decision: None,
+                            planner_artifact: None,
                             planning_trace_id: None,
                         });
                     }
@@ -784,6 +850,7 @@ impl AgentRuntime {
                     originating_prompt,
                     Some(originating_prompt),
                     PlannerObservation::ExternalResult(observation),
+                    None,
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -792,27 +859,27 @@ impl AgentRuntime {
                     .planner_router
                     .route_request(&replan_request, None, profile, resolved_brains.as_ref())
                     .await;
-                routed.and_then(|decision| {
-                    let routed_prompt =
-                        Self::routed_prompt_from_decision(&replan_request, &decision);
+                routed.and_then(|artifact| {
+                    let routed_prompt = Self::routed_prompt_from_artifact(&replan_request, &artifact);
                     if routed_prompt == *originating_prompt {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
-                        next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt.clone(),
-                            source_request: routed_prompt.clone(),
-                            resumed_planner_prompt: None,
-                            resumed_active_event_count: None,
-                            planning_trace_id: Some(planning_trace_id.clone()),
-                        },
+                        next_turn: Self::worker_turn_from_artifact(
+                            &replan_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
                         reason: format!(
                             "replan after successful tool `{tool_name}`; confidence={:.2}; reason={}",
-                            decision.confidence, decision.reason
+                            artifact.decision.confidence, artifact.decision.reason
                         ),
                         planner_request: Some(replan_request),
-                        planner_decision: Some(decision),
+                        planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                     })
                 })
@@ -824,10 +891,17 @@ impl AgentRuntime {
                     return Some(CoordinatorDecision {
                         next_turn: PlannedTurn::Critic {
                             prompt: observation.originating_request.clone(),
+                            task_step: Some(TaskStep {
+                                id: TaskStepId::new(),
+                                kind: TaskStepKind::CriticReview,
+                                instruction: observation.originating_request.clone(),
+                                status: TaskStepStatus::Planned,
+                                delegatable: false,
+                            }),
                         },
                         reason: observation.review_reason.clone(),
                         planner_request: None,
-                        planner_decision: None,
+                        planner_artifact: None,
                         planning_trace_id: None,
                     });
                 }
@@ -836,6 +910,7 @@ impl AgentRuntime {
                     &observation.originating_request,
                     Some(&observation.originating_request),
                     PlannerObservation::ReviewRequest(observation.clone()),
+                    None,
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -844,27 +919,28 @@ impl AgentRuntime {
                     .planner_router
                     .route_request(&review_request, None, profile, resolved_brains.as_ref())
                     .await;
-                routed.and_then(|decision| {
+                routed.and_then(|artifact| {
                     let routed_prompt =
-                        Self::routed_prompt_from_decision(&review_request, &decision);
+                        Self::routed_prompt_from_artifact(&review_request, &artifact);
                     if routed_prompt == observation.originating_request {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
-                        next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt.clone(),
-                            source_request: routed_prompt.clone(),
-                            resumed_planner_prompt: None,
-                            resumed_active_event_count: None,
-                            planning_trace_id: Some(planning_trace_id.clone()),
-                        },
+                        next_turn: Self::worker_turn_from_artifact(
+                            &review_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
                         reason: format!(
                             "replan after review observation; confidence={:.2}; reason={}",
-                            decision.confidence, decision.reason
+                            artifact.decision.confidence, artifact.decision.reason
                         ),
                         planner_request: Some(review_request),
-                        planner_decision: Some(decision),
+                        planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                     })
                 })
@@ -874,6 +950,7 @@ impl AgentRuntime {
                     &observation.originating_request,
                     Some(&observation.originating_request),
                     PlannerObservation::CriticReview(observation.clone()),
+                    None,
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -882,27 +959,28 @@ impl AgentRuntime {
                     .planner_router
                     .route_request(&review_request, None, profile, resolved_brains.as_ref())
                     .await;
-                routed.and_then(|decision| {
+                routed.and_then(|artifact| {
                     let routed_prompt =
-                        Self::routed_prompt_from_decision(&review_request, &decision);
+                        Self::routed_prompt_from_artifact(&review_request, &artifact);
                     if routed_prompt == observation.originating_request {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
-                        next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt.clone(),
-                            source_request: routed_prompt.clone(),
-                            resumed_planner_prompt: None,
-                            resumed_active_event_count: None,
-                            planning_trace_id: Some(planning_trace_id.clone()),
-                        },
+                        next_turn: Self::worker_turn_from_artifact(
+                            &review_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
                         reason: format!(
                             "replan after critic review; confidence={:.2}; reason={}",
-                            decision.confidence, decision.reason
+                            artifact.decision.confidence, artifact.decision.reason
                         ),
                         planner_request: Some(review_request),
-                        planner_decision: Some(decision),
+                        planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                     })
                 })
@@ -921,10 +999,17 @@ impl AgentRuntime {
                         return Some(CoordinatorDecision {
                             next_turn: PlannedTurn::Critic {
                                 prompt: observation.originating_request.clone(),
+                                task_step: Some(TaskStep {
+                                    id: TaskStepId::new(),
+                                    kind: TaskStepKind::CriticReview,
+                                    instruction: observation.originating_request.clone(),
+                                    status: TaskStepStatus::Planned,
+                                    delegatable: false,
+                                }),
                             },
                             reason: format!("review failure `{}`", observation.error_message),
                             planner_request: None,
-                            planner_decision: None,
+                            planner_artifact: None,
                             planning_trace_id: None,
                         });
                     }
@@ -935,6 +1020,7 @@ impl AgentRuntime {
                     &observation.originating_request,
                     Some(&observation.originating_request),
                     PlannerObservation::ToolFailure(observation.clone()),
+                    None,
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -943,27 +1029,30 @@ impl AgentRuntime {
                     .planner_router
                     .route_request(&failure_request, None, profile, resolved_brains.as_ref())
                     .await;
-                routed.and_then(|decision| {
+                routed.and_then(|artifact| {
                     let routed_prompt =
-                        Self::routed_prompt_from_decision(&failure_request, &decision);
+                        Self::routed_prompt_from_artifact(&failure_request, &artifact);
                     if routed_prompt == observation.originating_request {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
-                        next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt.clone(),
-                            source_request: routed_prompt.clone(),
-                            resumed_planner_prompt: None,
-                            resumed_active_event_count: None,
-                            planning_trace_id: Some(planning_trace_id.clone()),
-                        },
+                        next_turn: Self::worker_turn_from_artifact(
+                            &failure_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
                         reason: format!(
                             "replan after {} failure; confidence={:.2}; reason={}",
-                            observation.failure_kind, decision.confidence, decision.reason
+                            observation.failure_kind,
+                            artifact.decision.confidence,
+                            artifact.decision.reason
                         ),
                         planner_request: Some(failure_request),
-                        planner_decision: Some(decision),
+                        planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                     })
                 })
@@ -982,10 +1071,17 @@ impl AgentRuntime {
                         return Some(CoordinatorDecision {
                             next_turn: PlannedTurn::Critic {
                                 prompt: observation.originating_request.clone(),
+                                task_step: Some(TaskStep {
+                                    id: TaskStepId::new(),
+                                    kind: TaskStepKind::CriticReview,
+                                    instruction: observation.originating_request.clone(),
+                                    status: TaskStepStatus::Planned,
+                                    delegatable: false,
+                                }),
                             },
                             reason: format!("review timeout `{}`", observation.detail),
                             planner_request: None,
-                            planner_decision: None,
+                            planner_artifact: None,
                             planning_trace_id: None,
                         });
                     }
@@ -996,6 +1092,7 @@ impl AgentRuntime {
                     &observation.originating_request,
                     Some(&observation.originating_request),
                     PlannerObservation::Timeout(observation.clone()),
+                    None,
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -1004,27 +1101,30 @@ impl AgentRuntime {
                     .planner_router
                     .route_request(&timeout_request, None, profile, resolved_brains.as_ref())
                     .await;
-                routed.and_then(|decision| {
+                routed.and_then(|artifact| {
                     let routed_prompt =
-                        Self::routed_prompt_from_decision(&timeout_request, &decision);
+                        Self::routed_prompt_from_artifact(&timeout_request, &artifact);
                     if routed_prompt == observation.originating_request {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
-                        next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt.clone(),
-                            source_request: routed_prompt.clone(),
-                            resumed_planner_prompt: None,
-                            resumed_active_event_count: None,
-                            planning_trace_id: Some(planning_trace_id.clone()),
-                        },
+                        next_turn: Self::worker_turn_from_artifact(
+                            &timeout_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
                         reason: format!(
                             "replan after {} timeout; confidence={:.2}; reason={}",
-                            observation.timeout_kind, decision.confidence, decision.reason
+                            observation.timeout_kind,
+                            artifact.decision.confidence,
+                            artifact.decision.reason
                         ),
                         planner_request: Some(timeout_request),
-                        planner_decision: Some(decision),
+                        planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                     })
                 })
@@ -1043,6 +1143,7 @@ impl AgentRuntime {
                     originating_prompt,
                     Some(originating_prompt),
                     PlannerObservation::ExternalResult(observation),
+                    None,
                     profile,
                     turns_completed,
                     tool_calls_used,
@@ -1051,64 +1152,78 @@ impl AgentRuntime {
                     .planner_router
                     .route_request(&replan_request, None, profile, resolved_brains.as_ref())
                     .await;
-                routed.and_then(|decision| {
-                    let routed_prompt =
-                        Self::routed_prompt_from_decision(&replan_request, &decision);
+                routed.and_then(|artifact| {
+                    let routed_prompt = Self::routed_prompt_from_artifact(&replan_request, &artifact);
                     if routed_prompt == *originating_prompt {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
-                        next_turn: PlannedTurn::Worker {
-                            prompt: routed_prompt.clone(),
-                            source_request: routed_prompt.clone(),
-                            resumed_planner_prompt: None,
-                            resumed_active_event_count: None,
-                            planning_trace_id: Some(planning_trace_id.clone()),
-                        },
+                        next_turn: Self::worker_turn_from_artifact(
+                            &replan_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
                         reason: format!(
                             "replan after successful {result_kind} result; confidence={:.2}; reason={}",
-                            decision.confidence, decision.reason
+                            artifact.decision.confidence, artifact.decision.reason
                         ),
                         planner_request: Some(replan_request),
-                        planner_decision: Some(decision),
+                        planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                     })
                 })
             }
             CoordinatorObservation::ModelFollowUp {
                 originating_prompt,
-                next_prompt,
+                directive,
                 content,
             } => {
-                if next_prompt == originating_prompt.as_str() {
+                let next_step = directive.steps.first().cloned()?;
+                if next_step.instruction == originating_prompt.as_str() {
                     return None;
                 }
                 let planning_trace_id = PlanningTraceId::new();
-                Some(CoordinatorDecision {
-                    next_turn: PlannedTurn::Worker {
-                        prompt: next_prompt.clone(),
-                        source_request: next_prompt.clone(),
-                        resumed_planner_prompt: None,
-                        resumed_active_event_count: None,
-                        planning_trace_id: Some(planning_trace_id.clone()),
+                let decision = Self::plan_decision(
+                    Self::planned_path_for_prompt(&next_step.instruction),
+                    Some(next_step.instruction.clone()),
+                    "model emitted explicit queue follow-up after external result",
+                    0.84,
+                    json!({
+                        "kind": "model-follow-up-directive",
+                        "originating_prompt": originating_prompt,
+                        "content_preview": content.lines().next().unwrap_or_default(),
+                        "action": format!("{:?}", directive.action),
+                    }),
+                );
+                let artifact = PlanningArtifact {
+                    goal: originating_prompt.clone(),
+                    queue: TaskQueue {
+                        steps: directive.steps.clone(),
                     },
+                    decision,
+                    done_condition: "queue exhausted or directive stops".to_string(),
+                    replan_reason: "model follow-up directive".to_string(),
+                };
+                Some(CoordinatorDecision {
+                    next_turn: Self::worker_turn_from_artifact(
+                        originating_prompt,
+                        next_step.instruction.clone(),
+                        &artifact,
+                        Some(planning_trace_id.clone()),
+                        None,
+                        None,
+                    ),
                     reason: format!(
-                        "model requested explicit follow-up after observation; next={next_prompt}; summary={}",
+                        "model requested explicit follow-up after observation; next={}; summary={}",
+                        next_step.instruction,
                         content.lines().next().unwrap_or_default()
                     ),
                     planner_request: None,
-                    planner_decision: Some(Self::plan_decision(
-                        Self::planned_path_for_prompt(next_prompt),
-                        Some(next_prompt.clone()),
-                        "model emitted explicit next-step directive after external result",
-                        0.84,
-                        json!({
-                            "kind": "model-follow-up-directive",
-                            "originating_prompt": originating_prompt,
-                            "content_preview": content.lines().next().unwrap_or_default(),
-                        }),
-                    )),
+                    planner_artifact: Some(artifact),
                     planning_trace_id: Some(planning_trace_id),
                 })
             }
@@ -1152,7 +1267,57 @@ impl AgentRuntime {
         }
     }
 
-    fn routed_prompt_from_decision(request: &str, decision: &PlanDecision) -> String {
+    fn queue_kind_for_path(path: &PlannedExecutionPath) -> TaskStepKind {
+        match path {
+            PlannedExecutionPath::Tool => TaskStepKind::Tool,
+            PlannedExecutionPath::Model => TaskStepKind::Model,
+            PlannedExecutionPath::Knowledge => TaskStepKind::Knowledge,
+            PlannedExecutionPath::Action => TaskStepKind::Action,
+        }
+    }
+
+    fn planning_artifact(
+        goal: impl Into<String>,
+        path: PlannedExecutionPath,
+        instruction: Option<String>,
+        reason: impl Into<String>,
+        confidence: f32,
+        payload: serde_json::Value,
+        replan_reason: impl Into<String>,
+    ) -> PlanningArtifact {
+        let decision = Self::plan_decision(
+            path.clone(),
+            instruction.clone(),
+            reason,
+            confidence,
+            payload,
+        );
+        let step_instruction = instruction.unwrap_or_default();
+        let steps = if step_instruction.is_empty() {
+            Vec::new()
+        } else {
+            vec![TaskStep {
+                id: TaskStepId::new(),
+                kind: Self::queue_kind_for_path(&path),
+                instruction: step_instruction,
+                status: TaskStepStatus::Planned,
+                delegatable: matches!(
+                    path,
+                    PlannedExecutionPath::Knowledge | PlannedExecutionPath::Model
+                ),
+            }]
+        };
+        PlanningArtifact {
+            goal: goal.into(),
+            queue: TaskQueue { steps },
+            decision,
+            done_condition: "queue exhausted or planner stops".to_string(),
+            replan_reason: replan_reason.into(),
+        }
+    }
+
+    fn routed_prompt_from_artifact(request: &str, artifact: &PlanningArtifact) -> String {
+        let decision = &artifact.decision;
         if let Some(instruction) = decision.instruction.clone() {
             return instruction;
         }
@@ -1168,6 +1333,136 @@ impl AgentRuntime {
             return packet.request;
         }
         request.to_string()
+    }
+
+    fn first_planned_step(artifact: &PlanningArtifact) -> Option<TaskStep> {
+        artifact
+            .queue
+            .steps
+            .iter()
+            .find(|step| matches!(step.status, TaskStepStatus::Planned))
+            .cloned()
+    }
+
+    fn worker_turn_from_artifact(
+        request: &str,
+        source_request: String,
+        artifact: &PlanningArtifact,
+        planning_trace_id: Option<PlanningTraceId>,
+        resumed_planner_prompt: Option<String>,
+        resumed_active_event_count: Option<usize>,
+    ) -> PlannedTurn {
+        let task_step = Self::first_planned_step(artifact);
+        let prompt = task_step
+            .as_ref()
+            .map(|step| step.instruction.clone())
+            .unwrap_or_else(|| Self::routed_prompt_from_artifact(request, artifact));
+        PlannedTurn::Worker {
+            prompt,
+            source_request,
+            resumed_planner_prompt,
+            resumed_active_event_count,
+            planning_trace_id,
+            task_step,
+        }
+    }
+
+    fn session_memory_packet(events: &[ExecutionEvent], final_output: &str) -> SessionMemoryPacket {
+        let mut completed_steps = Vec::new();
+        let mut open_steps = Vec::new();
+        let mut tool_findings = Vec::new();
+        let mut critic_findings = Vec::new();
+        let mut last_user_intent = None;
+        let mut session_goal = None;
+
+        for event in events {
+            match event {
+                ExecutionEvent::SessionStarted { input, .. } => {
+                    last_user_intent = Some(input.clone());
+                    session_goal = Some(input.clone());
+                }
+                ExecutionEvent::PlannerDecisionRecorded {
+                    planning_artifact, ..
+                } => {
+                    if session_goal.is_none() {
+                        session_goal = Some(planning_artifact.goal.clone());
+                    }
+                    open_steps = planning_artifact
+                        .queue
+                        .steps
+                        .iter()
+                        .filter(|step| {
+                            matches!(
+                                step.status,
+                                TaskStepStatus::Planned | TaskStepStatus::InProgress
+                            )
+                        })
+                        .map(|step| step.instruction.clone())
+                        .collect();
+                }
+                ExecutionEvent::TaskStepCompleted { summary, .. } => {
+                    completed_steps.push(summary.clone());
+                }
+                ExecutionEvent::TaskStepFailed { reason, .. } => {
+                    critic_findings.push(reason.clone());
+                }
+                ExecutionEvent::ToolCallCompleted { result, .. } => {
+                    if let Some(stdout) =
+                        result.output.get("stdout").and_then(|value| value.as_str())
+                    {
+                        let preview = stdout.lines().next().unwrap_or_default().trim();
+                        if !preview.is_empty() {
+                            tool_findings.push(preview.to_string());
+                        }
+                    }
+                }
+                ExecutionEvent::MessageMerged { content, .. }
+                    if content.starts_with("critic review:") =>
+                {
+                    critic_findings.push(content.clone());
+                }
+                _ => {}
+            }
+        }
+
+        SessionMemoryPacket {
+            session_goal,
+            completed_steps,
+            open_steps,
+            important_outputs: if final_output.is_empty() {
+                Vec::new()
+            } else {
+                vec![final_output.lines().next().unwrap_or_default().to_string()]
+            },
+            tool_findings,
+            critic_findings,
+            pending_questions: Vec::new(),
+            last_user_intent,
+        }
+    }
+
+    fn critic_delegation_request(
+        task_step_id: Option<&TaskStepId>,
+        prompt: &str,
+        profile: &AgentProfile,
+    ) -> Option<DelegationRequest> {
+        Some(DelegationRequest {
+            parent_step_id: task_step_id?.clone(),
+            goal: format!("review result for `{prompt}`"),
+            expected_output: "critic review summary".to_string(),
+            allowed_tools: profile.tool_allowlist.clone(),
+            budget: profile.budget.clone(),
+            timeout_secs: profile.timeout_secs,
+        })
+    }
+
+    fn critic_delegation_result(summary: String) -> DelegationResult {
+        DelegationResult {
+            status: DelegationStatus::Completed,
+            summary: summary.clone(),
+            produced_output: Some(summary),
+            critic_notes: Vec::new(),
+        }
     }
 
     fn summarize_result_output(result: &ToolResult) -> String {
@@ -1219,6 +1514,7 @@ impl AgentRuntime {
         request: &str,
         originating_request: Option<&str>,
         observation: PlannerObservation,
+        memory_packet: Option<SessionMemoryPacket>,
         profile: &AgentProfile,
         turns_completed: u32,
         tool_calls_used: u32,
@@ -1227,6 +1523,7 @@ impl AgentRuntime {
             request: request.to_string(),
             originating_request: originating_request.map(ToString::to_string),
             observation,
+            memory_packet,
             remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
             remaining_tool_calls: profile
                 .budget
@@ -1406,7 +1703,16 @@ impl AgentRuntime {
                     })
                     .filter(|value| !value.is_empty())
                     .map(|next_instruction| ModelFollowUpDirective {
-                        next_instruction: next_instruction.to_string(),
+                        action: QueueUpdateAction::Replace,
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: Self::queue_kind_for_path(&Self::planned_path_for_prompt(
+                                next_instruction,
+                            )),
+                            instruction: next_instruction.to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
                         summary: content
                             .lines()
                             .find(|line| {
@@ -1749,7 +2055,8 @@ impl AgentRuntime {
             )
             .await?;
             CoordinatorObservation::ResumedInput {
-                summary_present: context.summary.is_some(),
+                memory_present: context.memory_packet.is_some() || context.summary.is_some(),
+                memory_packet: context.memory_packet.clone(),
                 active_event_count: context.active_events.len(),
                 prior_turns_completed: context.turns_completed,
                 planner_prompt: context.planner_prompt_for(&input),
@@ -1794,6 +2101,7 @@ impl AgentRuntime {
                     &mut events,
                     ExecutionEvent::ToolCallDenied {
                         trace_id: None,
+                        task_step_id: None,
                         call_id: ToolCallId::new(),
                         reason: "worker spawning disabled by profile".to_string(),
                     },
@@ -1826,6 +2134,7 @@ impl AgentRuntime {
                     &mut events,
                     ExecutionEvent::ToolCallDenied {
                         trace_id: None,
+                        task_step_id: None,
                         call_id: ToolCallId::new(),
                         reason: if !Self::can_spawn_child(&profile, 0) {
                             "worker spawn depth exceeded".to_string()
@@ -1918,7 +2227,7 @@ impl AgentRuntime {
                     (AgentRole::Coordinator, coordinator.prompt.clone())
                 }
                 PlannedTurn::Worker { prompt, .. } => (AgentRole::Worker, prompt.clone()),
-                PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
+                PlannedTurn::Critic { prompt, .. } => (AgentRole::Critic, prompt.clone()),
             };
             self.persist_event(
                 &session_id,
@@ -1949,6 +2258,18 @@ impl AgentRuntime {
                             trace_id: decision
                                 .as_ref()
                                 .and_then(|decision| decision.planning_trace_id.clone()),
+                            task_step_id: match decision
+                                .as_ref()
+                                .map(|decision| &decision.next_turn)
+                            {
+                                Some(PlannedTurn::Worker { task_step, .. }) => {
+                                    task_step.as_ref().map(|step| step.id.clone())
+                                }
+                                Some(PlannedTurn::Critic { task_step, .. }) => {
+                                    task_step.as_ref().map(|step| step.id.clone())
+                                }
+                                _ => None,
+                            },
                             turn_index,
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
@@ -1965,7 +2286,9 @@ impl AgentRuntime {
                             PlannedTurn::Worker { prompt, .. } => {
                                 (AgentRole::Worker, prompt.clone())
                             }
-                            PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
+                            PlannedTurn::Critic { prompt, .. } => {
+                                (AgentRole::Critic, prompt.clone())
+                            }
                         };
                         if matches!(decision.next_turn, PlannedTurn::Critic { .. }) {
                             let critic_id = AgentId::new();
@@ -1982,7 +2305,7 @@ impl AgentRuntime {
                             .await?;
                             spawned_children += 1;
                         }
-                        if let Some(planner_decision) = decision.planner_decision.clone() {
+                        if let Some(planning_artifact) = decision.planner_artifact.clone() {
                             self.persist_event(
                                 &session_id,
                                 &mut events,
@@ -1996,7 +2319,21 @@ impl AgentRuntime {
                                         .planner_request
                                         .clone()
                                         .unwrap_or_else(|| coordinator.prompt.clone()),
-                                    decision: planner_decision,
+                                    planning_artifact: planning_artifact.clone(),
+                                    decision: planning_artifact.decision.clone(),
+                                },
+                            )
+                            .await?;
+                            self.persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::TaskQueueRecorded {
+                                    trace_id: decision.planning_trace_id.clone(),
+                                    turn_index,
+                                    queue: planning_artifact.queue.clone(),
+                                    goal: planning_artifact.goal.clone(),
+                                    done_condition: planning_artifact.done_condition.clone(),
+                                    replan_reason: planning_artifact.replan_reason.clone(),
                                 },
                             )
                             .await?;
@@ -2006,6 +2343,15 @@ impl AgentRuntime {
                             &mut events,
                             ExecutionEvent::CoordinatorPlanned {
                                 trace_id: decision.planning_trace_id.clone(),
+                                task_step_id: match &decision.next_turn {
+                                    PlannedTurn::Worker { task_step, .. } => {
+                                        task_step.as_ref().map(|step| step.id.clone())
+                                    }
+                                    PlannedTurn::Critic { task_step, .. } => {
+                                        task_step.as_ref().map(|step| step.id.clone())
+                                    }
+                                    PlannedTurn::Coordinator(_) => None,
+                                },
                                 turn_index,
                                 next_actor,
                                 instruction: next_prompt,
@@ -2029,7 +2375,12 @@ impl AgentRuntime {
                     turns_completed += 1;
                     continue;
                 }
-                PlannedTurn::Critic { prompt } => {
+                PlannedTurn::Critic { prompt, task_step } => {
+                    let _delegation_request = Self::critic_delegation_request(
+                        task_step.as_ref().map(|step| &step.id),
+                        &prompt,
+                        &profile,
+                    );
                     let critique = if let Ok(providers) = self.resolve_brains_for_profile(&profile)
                     {
                         if providers.model.is_some() {
@@ -2050,11 +2401,13 @@ impl AgentRuntime {
                     } else {
                         format!("critic review: investigate failure path for input `{prompt}`")
                     };
+                    let _delegation_result = Self::critic_delegation_result(critique.clone());
                     self.persist_event(
                         &session_id,
                         &mut events,
                         ExecutionEvent::MessageMerged {
                             trace_id: None,
+                            task_step_id: None,
                             content: critique.clone(),
                         },
                     )
@@ -2135,12 +2488,29 @@ impl AgentRuntime {
                     ),
                     PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
                 };
+            let current_task_step = match &turn {
+                PlannedTurn::Worker { task_step, .. } => task_step.clone(),
+                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+            };
+            let current_task_step_id = current_task_step.as_ref().map(|step| step.id.clone());
             let planning_trace_id = match &turn {
                 PlannedTurn::Worker {
                     planning_trace_id, ..
                 } => planning_trace_id.clone(),
                 PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
             };
+            if let Some(step) = &current_task_step {
+                self.persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::TaskStepStarted {
+                        trace_id: planning_trace_id.clone(),
+                        task_step_id: step.id.clone(),
+                        instruction: step.instruction.clone(),
+                    },
+                )
+                .await?;
+            }
             if let Some(planner_prompt) = resumed_planner_prompt {
                 self.persist_event(
                     &session_id,
@@ -2199,10 +2569,23 @@ impl AgentRuntime {
                                 &mut events,
                                 ExecutionEvent::MessageMerged {
                                     trace_id: planning_trace_id.clone(),
+                                    task_step_id: current_task_step_id.clone(),
                                     content: content.clone(),
                                 },
                             )
                             .await?;
+                        if let Some(task_step_id) = &current_task_step_id {
+                            self.persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::TaskStepCompleted {
+                                    trace_id: planning_trace_id.clone(),
+                                    task_step_id: task_step_id.clone(),
+                                    summary: content.lines().next().unwrap_or_default().to_string(),
+                                },
+                            )
+                            .await?;
+                        }
                         final_output = content;
                         let result_kind = match &worker_execution {
                             WorkerExecution::Knowledge { .. } => "knowledge",
@@ -2222,7 +2605,7 @@ impl AgentRuntime {
                                     prompt: worker_prompt.clone(),
                                     observation: CoordinatorObservation::ModelFollowUp {
                                         originating_prompt: worker_source_request.clone(),
-                                        next_prompt: directive.next_instruction,
+                                        directive,
                                         content: final_output.clone(),
                                     },
                                 }));
@@ -2392,6 +2775,7 @@ impl AgentRuntime {
                 &mut events,
                 ExecutionEvent::ToolCallRequested {
                     trace_id: planning_trace_id.clone(),
+                    task_step_id: current_task_step_id.clone(),
                     call: tool_call.clone(),
                 },
             )
@@ -2404,6 +2788,7 @@ impl AgentRuntime {
                         &mut events,
                         ExecutionEvent::ToolCallApproved {
                             trace_id: planning_trace_id.clone(),
+                            task_step_id: current_task_step_id.clone(),
                             call_id: tool_call.id.clone(),
                         },
                     )
@@ -2421,6 +2806,7 @@ impl AgentRuntime {
                             &mut events,
                             ExecutionEvent::ToolCallDenied {
                                 trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
                                 call_id: tool_call.id.clone(),
                                 reason: reason.clone(),
                             },
@@ -2431,6 +2817,7 @@ impl AgentRuntime {
                         &deny_observation.originating_request,
                         Some(&deny_observation.originating_request),
                         PlannerObservation::PermissionDenied(deny_observation.clone()),
+                        None,
                         &profile,
                         turns_completed,
                         tool_calls_used,
@@ -2440,27 +2827,28 @@ impl AgentRuntime {
                             .planner_router
                             .route_request(deny_request, None, &profile, resolved_brains.as_ref())
                             .await;
-                        routed.and_then(|decision| {
+                        routed.and_then(|artifact| {
                             let routed_prompt =
-                                Self::routed_prompt_from_decision(deny_request, &decision);
+                                Self::routed_prompt_from_artifact(deny_request, &artifact);
                             if routed_prompt == deny_observation.originating_request {
                                 return None;
                             }
                             let planning_trace_id = PlanningTraceId::new();
                             Some((
-                                PlannedTurn::Worker {
-                                    prompt: routed_prompt.clone(),
-                                    source_request: routed_prompt.clone(),
-                                    resumed_planner_prompt: None,
-                                    resumed_active_event_count: None,
-                                    planning_trace_id: Some(planning_trace_id.clone()),
-                                },
+                                Self::worker_turn_from_artifact(
+                                    deny_request,
+                                    routed_prompt.clone(),
+                                    &artifact,
+                                    Some(planning_trace_id.clone()),
+                                    None,
+                                    None,
+                                ),
                                 format!(
                                     "replan after permission denial; confidence={:.2}; reason={}",
-                                    decision.confidence, decision.reason
+                                    artifact.decision.confidence, artifact.decision.reason
                                 ),
                                 deny_request.to_string(),
-                                decision,
+                                artifact,
                                 planning_trace_id,
                             ))
                         })
@@ -2484,7 +2872,7 @@ impl AgentRuntime {
                         next_turn,
                         reason,
                         planner_request,
-                        planner_decision,
+                        planning_artifact,
                         planning_trace_id,
                     )) = next_turn
                     {
@@ -2495,7 +2883,8 @@ impl AgentRuntime {
                                 trace_id: planning_trace_id.clone(),
                                 turn_index,
                                 request: planner_request,
-                                decision: planner_decision,
+                                planning_artifact: planning_artifact.clone(),
+                                decision: planning_artifact.decision.clone(),
                             },
                         )
                         .await?;
@@ -2506,13 +2895,37 @@ impl AgentRuntime {
                             PlannedTurn::Coordinator(next) => {
                                 (AgentRole::Coordinator, next.prompt.clone())
                             }
-                            PlannedTurn::Critic { prompt } => (AgentRole::Critic, prompt.clone()),
+                            PlannedTurn::Critic { prompt, .. } => {
+                                (AgentRole::Critic, prompt.clone())
+                            }
                         };
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TaskQueueRecorded {
+                                trace_id: Some(planning_trace_id.clone()),
+                                turn_index,
+                                queue: planning_artifact.queue.clone(),
+                                goal: planning_artifact.goal.clone(),
+                                done_condition: planning_artifact.done_condition.clone(),
+                                replan_reason: planning_artifact.replan_reason.clone(),
+                            },
+                        )
+                        .await?;
                         self.persist_event(
                             &session_id,
                             &mut events,
                             ExecutionEvent::CoordinatorPlanned {
                                 trace_id: Some(planning_trace_id),
+                                task_step_id: match &next_turn {
+                                    PlannedTurn::Worker { task_step, .. } => {
+                                        task_step.as_ref().map(|step| step.id.clone())
+                                    }
+                                    PlannedTurn::Critic { task_step, .. } => {
+                                        task_step.as_ref().map(|step| step.id.clone())
+                                    }
+                                    PlannedTurn::Coordinator(_) => None,
+                                },
                                 turn_index,
                                 next_actor,
                                 instruction: next_prompt,
@@ -2532,6 +2945,7 @@ impl AgentRuntime {
                 &mut events,
                 ExecutionEvent::ToolCallStarted {
                     trace_id: planning_trace_id.clone(),
+                    task_step_id: current_task_step_id.clone(),
                     call_id: tool_call.id.clone(),
                     tool_name: tool_call.tool_name.clone(),
                 },
@@ -2560,6 +2974,7 @@ impl AgentRuntime {
                                 &mut events,
                                 ExecutionEvent::ToolCallStdoutChunk {
                                     trace_id: planning_trace_id.clone(),
+                                    task_step_id: current_task_step_id.clone(),
                                     call_id: tool_call.id.clone(),
                                     chunk: stdout.to_string(),
                                 },
@@ -2573,6 +2988,7 @@ impl AgentRuntime {
                         &mut events,
                         ExecutionEvent::ToolCallCompleted {
                             trace_id: planning_trace_id.clone(),
+                            task_step_id: current_task_step_id.clone(),
                             call_id: tool_call.id.clone(),
                             result: tool_result.clone(),
                         },
@@ -2585,10 +3001,23 @@ impl AgentRuntime {
                             &mut events,
                             ExecutionEvent::MessageMerged {
                                 trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
                                 content: merged.clone(),
                             },
                         )
                         .await?;
+                    if let Some(task_step_id) = &current_task_step_id {
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TaskStepCompleted {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: task_step_id.clone(),
+                                summary: merged.lines().next().unwrap_or_default().to_string(),
+                            },
+                        )
+                        .await?;
+                    }
                     final_output = merged;
                     if matches!(
                         profile.sub_agent_policy.critic_review_mode,
@@ -2646,11 +3075,24 @@ impl AgentRuntime {
                             &mut events,
                             ExecutionEvent::ToolCallFailed {
                                 trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
                                 call_id: tool_call.id.clone(),
                                 error: error.clone(),
                             },
                         )
                         .await?;
+                    if let Some(task_step_id) = &current_task_step_id {
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TaskStepFailed {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: task_step_id.clone(),
+                                reason: error.message.clone(),
+                            },
+                        )
+                        .await?;
+                    }
                     final_output = format!("tool execution failed: {}", error.message);
                     true
                 }
@@ -2665,11 +3107,24 @@ impl AgentRuntime {
                             &mut events,
                             ExecutionEvent::ToolCallFailed {
                                 trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
                                 call_id: tool_call.id.clone(),
                                 error: error.clone(),
                             },
                         )
                         .await?;
+                    if let Some(task_step_id) = &current_task_step_id {
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TaskStepFailed {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: task_step_id.clone(),
+                                reason: error.message.clone(),
+                            },
+                        )
+                        .await?;
+                    }
                     final_output = format!("tool execution failed: {}", error.message);
                     true
                 }
@@ -2826,6 +3281,12 @@ impl AgentRuntime {
                 active_events_from_seq: plan.active_events_from_seq,
                 turns_compacted: turns_completed,
                 summary: plan.summary.clone(),
+                memory_packet: Some(plan.memory_packet.clone()),
+            };
+            let _artifact_v2 = CompactionArtifactV2 {
+                memory_packet: plan.memory_packet.clone(),
+                active_events_from_seq: plan.active_events_from_seq,
+                source_event_count: events.len() as u64,
             };
             self.session_store.write_compaction(&compaction).await?;
 
@@ -2911,6 +3372,22 @@ mod tests {
 
     struct FollowUpDirectiveModelProvider;
 
+    fn test_artifact(
+        path: PlannedExecutionPath,
+        instruction: Option<String>,
+        reason: &str,
+    ) -> PlanningArtifact {
+        AgentRuntime::planning_artifact(
+            instruction.clone().unwrap_or_else(|| "test".to_string()),
+            path,
+            instruction,
+            reason,
+            1.0,
+            json!({ "source": "test" }),
+            "test route",
+        )
+    }
+
     #[async_trait]
     impl ModelProvider for FollowUpDirectiveModelProvider {
         async fn complete(&self, messages: &[Message], _profile: &AgentProfile) -> Result<String> {
@@ -2922,7 +3399,14 @@ mod tests {
                 .unwrap_or_default();
             if AgentRuntime::is_external_result_follow_up(request) {
                 Ok(serde_json::to_string(&ModelFollowUpDirective {
-                    next_instruction: "shell:printf 'model follow-up\\n'".to_string(),
+                    action: QueueUpdateAction::Replace,
+                    steps: vec![TaskStep {
+                        id: TaskStepId::new(),
+                        kind: TaskStepKind::Tool,
+                        instruction: "shell:printf 'model follow-up\\n'".to_string(),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
                     summary: Some("observed tool output".to_string()),
                 })
                 .expect("serialize model follow-up directive"))
@@ -2940,13 +3424,11 @@ mod tests {
             _planner_prompt: Option<&str>,
             _profile: &AgentProfile,
             _brains: Option<&BrainProviders>,
-        ) -> Option<PlanDecision> {
-            Some(AgentRuntime::plan_decision(
+        ) -> Option<PlanningArtifact> {
+            Some(test_artifact(
                 PlannedExecutionPath::Tool,
                 Some(self.instruction.clone()),
                 "test override planner route",
-                1.0,
-                json!({ "source": "test" }),
             ))
         }
     }
@@ -2959,7 +3441,7 @@ mod tests {
             _planner_prompt: Option<&str>,
             _profile: &AgentProfile,
             _brains: Option<&BrainProviders>,
-        ) -> Option<PlanDecision> {
+        ) -> Option<PlanningArtifact> {
             self.requests
                 .lock()
                 .expect("lock requests")
@@ -2971,24 +3453,20 @@ mod tests {
             if AgentRuntime::replan_original_request(request).as_deref()
                 == Some("shell:printf 'initial tool\\n'")
             {
-                Some(AgentRuntime::plan_decision(
+                Some(test_artifact(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'follow-up tool\\n'".to_string()),
                     "test tool replanning route",
-                    1.0,
-                    json!({ "source": "tool-success" }),
                 ))
             } else if matches!(
                 observation,
                 Some(PlannerObservation::ExternalResult(ExternalObservationRequest { kind, .. }))
                     if kind == "knowledge"
             ) {
-                Some(AgentRuntime::plan_decision(
+                Some(test_artifact(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'knowledge follow-up\\n'".to_string()),
                     "test brain replanning route",
-                    1.0,
-                    json!({ "source": "brain-success" }),
                 ))
             } else if matches!(
                 observation,
@@ -2998,12 +3476,10 @@ mod tests {
                         && obs.error_message.contains("tool execution failed")
                 }
             ) {
-                Some(AgentRuntime::plan_decision(
+                Some(test_artifact(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'tool failure recovery\\n'".to_string()),
                     "test failure replanning route",
-                    1.0,
-                    json!({ "source": "tool-failure" }),
                 ))
             } else if matches!(
                 observation,
@@ -3012,12 +3488,10 @@ mod tests {
                         && obs.review_reason.contains("review successful worker turn")
                 }
             ) {
-                Some(AgentRuntime::plan_decision(
+                Some(test_artifact(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'review follow-up\\n'".to_string()),
                     "test review replanning route",
-                    1.0,
-                    json!({ "source": "review-observation" }),
                 ))
             } else if matches!(
                 observation,
@@ -3027,12 +3501,10 @@ mod tests {
                         && obs.denial_reason.contains("not auto-approved")
                 }
             ) {
-                Some(AgentRuntime::plan_decision(
+                Some(test_artifact(
                     PlannedExecutionPath::Tool,
                     Some("fs:list:.".to_string()),
                     "test permission denial replanning route",
-                    1.0,
-                    json!({ "source": "permission-denied" }),
                 ))
             } else if matches!(
                 observation,
@@ -3042,12 +3514,10 @@ mod tests {
                         && obs.detail == "task timed out"
                 }
             ) {
-                Some(AgentRuntime::plan_decision(
+                Some(test_artifact(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'timeout recovery\\n'".to_string()),
                     "test timeout replanning route",
-                    1.0,
-                    json!({ "source": "timeout" }),
                 ))
             } else if matches!(
                 observation,
@@ -3056,12 +3526,10 @@ mod tests {
                         && obs.critique.contains("critic review")
                 }
             ) {
-                Some(AgentRuntime::plan_decision(
+                Some(test_artifact(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'critic recovery\\n'".to_string()),
                     "test critic review replanning route",
-                    1.0,
-                    json!({ "source": "critic-review" }),
                 ))
             } else {
                 None
@@ -3512,7 +3980,7 @@ mod tests {
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::MessageMerged { trace_id: event_trace_id, content }
+            ExecutionEvent::MessageMerged { trace_id: event_trace_id, content, .. }
                 if trace_id.is_some()
                     && *event_trace_id == trace_id
                     && content.contains("knowledge placeholder for workspace layout")
@@ -3619,7 +4087,7 @@ mod tests {
         });
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::MessageMerged { trace_id: event_trace_id, content }
+            ExecutionEvent::MessageMerged { trace_id: event_trace_id, content, .. }
                 if trace_id.is_some()
                     && *event_trace_id == trace_id
                     && content.contains("\"action\": \"plan_step\"")
@@ -4033,8 +4501,8 @@ mod tests {
             .await
             .expect("route follow-up");
 
-        assert_eq!(decision.path, PlannedExecutionPath::Model);
-        assert_eq!(decision.instruction, None);
+        assert_eq!(decision.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.decision.instruction, None);
     }
 
     #[tokio::test]
@@ -4060,8 +4528,8 @@ mod tests {
             .await
             .expect("route failure observation");
 
-        assert_eq!(decision.path, PlannedExecutionPath::Model);
-        assert_eq!(decision.instruction, None);
+        assert_eq!(decision.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.decision.instruction, None);
     }
 
     #[tokio::test]
@@ -4086,8 +4554,8 @@ mod tests {
             .await
             .expect("route review observation");
 
-        assert_eq!(decision.path, PlannedExecutionPath::Model);
-        assert_eq!(decision.instruction, None);
+        assert_eq!(decision.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.decision.instruction, None);
     }
 
     #[tokio::test]
@@ -4113,8 +4581,8 @@ mod tests {
             .await
             .expect("route timeout observation");
 
-        assert_eq!(decision.path, PlannedExecutionPath::Model);
-        assert_eq!(decision.instruction, None);
+        assert_eq!(decision.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.decision.instruction, None);
     }
 
     #[tokio::test]
@@ -4139,8 +4607,11 @@ mod tests {
             .await
             .expect("route critic observation");
 
-        assert_eq!(decision.path, PlannedExecutionPath::Model);
-        assert_eq!(decision.instruction.as_deref(), Some("shell:exit 1"));
+        assert_eq!(decision.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(
+            decision.decision.instruction.as_deref(),
+            Some("shell:exit 1")
+        );
     }
 
     #[tokio::test]
@@ -4204,7 +4675,7 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerDecisionRecorded { decision, .. }
-                if decision.reason == "model emitted explicit next-step directive after external result"
+                if decision.reason == "model emitted explicit queue follow-up after external result"
                     && decision.instruction.as_deref() == Some("shell:printf 'model follow-up\\n'")
         )));
         assert!(resumed.events.iter().any(|event| matches!(
@@ -4218,11 +4689,12 @@ mod tests {
     #[test]
     fn model_follow_up_directive_parser_accepts_structured_json() {
         let directive = AgentRuntime::parse_model_follow_up_directive(
-            "{\"next_instruction\":\"knowledge:workspace layout\",\"summary\":\"tool observed\"}",
+            "{\"action\":\"Replace\",\"steps\":[{\"id\":\"step-1\",\"kind\":\"Knowledge\",\"instruction\":\"knowledge:workspace layout\",\"status\":\"Planned\",\"delegatable\":false}],\"summary\":\"tool observed\"}",
         )
         .expect("parse directive");
 
-        assert_eq!(directive.next_instruction, "knowledge:workspace layout");
+        assert_eq!(directive.action, QueueUpdateAction::Replace);
+        assert_eq!(directive.steps[0].instruction, "knowledge:workspace layout");
         assert_eq!(directive.summary.as_deref(), Some("tool observed"));
     }
 

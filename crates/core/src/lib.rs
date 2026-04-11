@@ -32,6 +32,7 @@ id_type!(SessionId);
 id_type!(EventId);
 id_type!(ToolCallId);
 id_type!(PlanningTraceId);
+id_type!(TaskStepId);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum AgentRole {
@@ -170,6 +171,38 @@ pub enum PlannedExecutionPath {
     Action,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TaskStepStatus {
+    Planned,
+    InProgress,
+    Completed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TaskStepKind {
+    Tool,
+    Model,
+    Knowledge,
+    Action,
+    CriticReview,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskStep {
+    pub id: TaskStepId,
+    pub kind: TaskStepKind,
+    pub instruction: String,
+    pub status: TaskStepStatus,
+    pub delegatable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskQueue {
+    pub steps: Vec<TaskStep>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlanDecision {
     pub path: PlannedExecutionPath,
@@ -180,10 +213,19 @@ pub struct PlanDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanningArtifact {
+    pub goal: String,
+    pub queue: TaskQueue,
+    pub decision: PlanDecision,
+    pub done_condition: String,
+    pub replan_reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum PlannerObservation {
     InitialInput,
     ResumedInput {
-        summary_present: bool,
+        memory_present: bool,
         active_event_count: usize,
         prior_turns_completed: u32,
     },
@@ -200,15 +242,24 @@ pub struct PlannerContextPacket {
     pub request: String,
     pub originating_request: Option<String>,
     pub observation: PlannerObservation,
+    pub memory_packet: Option<SessionMemoryPacket>,
     pub remaining_steps: u32,
     pub remaining_tool_calls: u32,
     pub timeout_secs: u64,
     pub critic_review_mode: CriticReviewMode,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum QueueUpdateAction {
+    Append,
+    Replace,
+    Stop,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelFollowUpDirective {
-    pub next_instruction: String,
+    pub action: QueueUpdateAction,
+    pub steps: Vec<TaskStep>,
     pub summary: Option<String>,
 }
 
@@ -251,6 +302,50 @@ pub struct TimeoutObservation {
     pub originating_request: String,
     pub timeout_kind: String,
     pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionMemoryPacket {
+    pub session_goal: Option<String>,
+    pub completed_steps: Vec<String>,
+    pub open_steps: Vec<String>,
+    pub important_outputs: Vec<String>,
+    pub tool_findings: Vec<String>,
+    pub critic_findings: Vec<String>,
+    pub pending_questions: Vec<String>,
+    pub last_user_intent: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CompactionArtifactV2 {
+    pub memory_packet: SessionMemoryPacket,
+    pub active_events_from_seq: u64,
+    pub source_event_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationRequest {
+    pub parent_step_id: TaskStepId,
+    pub goal: String,
+    pub expected_output: String,
+    pub allowed_tools: Vec<String>,
+    pub budget: ExecutionBudget,
+    pub timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum DelegationStatus {
+    Completed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationResult {
+    pub status: DelegationStatus,
+    pub summary: String,
+    pub produced_output: Option<String>,
+    pub critic_notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -391,11 +486,13 @@ pub enum ExecutionEvent {
     },
     CoordinatorObservationRecorded {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         turn_index: u32,
         observation: PlannerObservation,
     },
     CoordinatorPlanned {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         turn_index: u32,
         next_actor: AgentRole,
         instruction: String,
@@ -405,7 +502,31 @@ pub enum ExecutionEvent {
         trace_id: PlanningTraceId,
         turn_index: u32,
         request: String,
+        planning_artifact: PlanningArtifact,
         decision: PlanDecision,
+    },
+    TaskQueueRecorded {
+        trace_id: Option<PlanningTraceId>,
+        turn_index: u32,
+        queue: TaskQueue,
+        goal: String,
+        done_condition: String,
+        replan_reason: String,
+    },
+    TaskStepStarted {
+        trace_id: Option<PlanningTraceId>,
+        task_step_id: TaskStepId,
+        instruction: String,
+    },
+    TaskStepCompleted {
+        trace_id: Option<PlanningTraceId>,
+        task_step_id: TaskStepId,
+        summary: String,
+    },
+    TaskStepFailed {
+        trace_id: Option<PlanningTraceId>,
+        task_step_id: TaskStepId,
+        reason: String,
     },
     PlannerPromptPrepared {
         turn_index: u32,
@@ -419,34 +540,41 @@ pub enum ExecutionEvent {
     },
     ToolCallRequested {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         call: ToolCall,
     },
     ToolCallApproved {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         call_id: ToolCallId,
     },
     ToolCallDenied {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         call_id: ToolCallId,
         reason: String,
     },
     ToolCallStarted {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         call_id: ToolCallId,
         tool_name: String,
     },
     ToolCallStdoutChunk {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         call_id: ToolCallId,
         chunk: String,
     },
     ToolCallCompleted {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         call_id: ToolCallId,
         result: ToolResult,
     },
     ToolCallFailed {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         call_id: ToolCallId,
         error: ToolError,
     },
@@ -455,6 +583,7 @@ pub enum ExecutionEvent {
     },
     MessageMerged {
         trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
         content: String,
     },
     CompactionRequested {
@@ -486,6 +615,10 @@ impl ExecutionState {
             | ExecutionEvent::CoordinatorObservationRecorded { .. }
             | ExecutionEvent::CoordinatorPlanned { .. }
             | ExecutionEvent::PlannerDecisionRecorded { .. }
+            | ExecutionEvent::TaskQueueRecorded { .. }
+            | ExecutionEvent::TaskStepStarted { .. }
+            | ExecutionEvent::TaskStepCompleted { .. }
+            | ExecutionEvent::TaskStepFailed { .. }
             | ExecutionEvent::PlannerPromptPrepared { .. }
             | ExecutionEvent::ToolCallRequested { .. }
             | ExecutionEvent::ToolCallApproved { .. }
@@ -532,6 +665,7 @@ pub struct SessionCompaction {
     pub active_events_from_seq: u64,
     pub turns_compacted: u32,
     pub summary: String,
+    pub memory_packet: Option<SessionMemoryPacket>,
 }
 
 #[cfg(test)]
@@ -545,6 +679,7 @@ mod tests {
         let idle = ExecutionState::Idle;
         let requested = idle.transition(&ExecutionEvent::ToolCallRequested {
             trace_id: None,
+            task_step_id: None,
             call: ToolCall {
                 id: ToolCallId::new(),
                 tool_name: "shell".to_string(),
@@ -556,6 +691,7 @@ mod tests {
 
         let running_tool = requested.transition(&ExecutionEvent::ToolCallStarted {
             trace_id: None,
+            task_step_id: None,
             call_id: ToolCallId::new(),
             tool_name: "shell".to_string(),
         });
@@ -571,6 +707,7 @@ mod tests {
     fn execution_event_round_trips() {
         let event = ExecutionEvent::ToolCallDenied {
             trace_id: Some(PlanningTraceId::new()),
+            task_step_id: Some(TaskStepId::new()),
             call_id: ToolCallId::new(),
             reason: "blocked".to_string(),
         };
@@ -595,7 +732,14 @@ mod tests {
     #[test]
     fn model_follow_up_directive_round_trips() {
         let directive = ModelFollowUpDirective {
-            next_instruction: "shell:printf 'next\\n'".to_string(),
+            action: QueueUpdateAction::Replace,
+            steps: vec![TaskStep {
+                id: TaskStepId::new(),
+                kind: TaskStepKind::Tool,
+                instruction: "shell:printf 'next\\n'".to_string(),
+                status: TaskStepStatus::Planned,
+                delegatable: false,
+            }],
             summary: Some("observed shell result".to_string()),
         };
 
@@ -692,6 +836,16 @@ mod tests {
                 originating_request: "search for planner".to_string(),
                 tool_name: Some("search".to_string()),
                 result_summary: "found file".to_string(),
+            }),
+            memory_packet: Some(SessionMemoryPacket {
+                session_goal: Some("inspect workspace".to_string()),
+                completed_steps: vec!["search workspace".to_string()],
+                open_steps: vec!["summarize findings".to_string()],
+                important_outputs: vec!["planner file found".to_string()],
+                tool_findings: vec!["search hit".to_string()],
+                critic_findings: vec![],
+                pending_questions: vec![],
+                last_user_intent: Some("inspect workspace".to_string()),
             }),
             remaining_steps: 8,
             remaining_tool_calls: 3,

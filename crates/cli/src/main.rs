@@ -403,6 +403,8 @@ fn format_trace_node_kind(kind: PlanningTraceNodeKind) -> &'static str {
     match kind {
         PlanningTraceNodeKind::Observe => "observe",
         PlanningTraceNodeKind::Plan => "plan",
+        PlanningTraceNodeKind::StepStart => "step-start",
+        PlanningTraceNodeKind::StepComplete => "step-complete",
         PlanningTraceNodeKind::Execute => "execute",
         PlanningTraceNodeKind::Merge => "merge",
     }

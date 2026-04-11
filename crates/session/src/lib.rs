@@ -8,7 +8,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
     ExecutionEvent, PlannedExecutionPath, PlannerObservation, PlanningTraceId, SessionCompaction,
-    SessionId, SessionSnapshot,
+    SessionId, SessionMemoryPacket, SessionSnapshot,
 };
 
 #[derive(Clone, Debug)]
@@ -24,6 +24,7 @@ pub struct SessionRecord {
 #[derive(Clone, Debug)]
 pub struct ResumedContext {
     pub summary: Option<String>,
+    pub memory_packet: Option<SessionMemoryPacket>,
     pub active_window_start_seq: u64,
     pub active_events: Vec<ExecutionEvent>,
     pub turns_completed: u32,
@@ -48,6 +49,8 @@ pub struct PlanningTraceNode {
 pub enum PlanningTraceNodeKind {
     Observe,
     Plan,
+    StepStart,
+    StepComplete,
     Execute,
     Merge,
 }
@@ -147,12 +150,18 @@ impl ResumedContext {
     pub fn planner_prompt_for(&self, request: &str) -> String {
         let summary = self.summary.as_deref().unwrap_or("none");
         let final_output = self.final_output.as_deref().unwrap_or("none");
+        let memory_packet = self
+            .memory_packet
+            .as_ref()
+            .map(|packet| serde_json::to_string(packet).unwrap_or_else(|_| "invalid".to_string()))
+            .unwrap_or_else(|| "none".to_string());
         format!(
-            "resumed planner prompt\ncompleted turns: {}\nactive window start seq: {}\nactive events: {}\nsummary: {}\nlast final output: {}\nnew request: {}",
+            "resumed planner prompt\ncompleted turns: {}\nactive window start seq: {}\nactive events: {}\nsummary: {}\nmemory_packet: {}\nlast final output: {}\nnew request: {}",
             self.turns_completed,
             self.active_window_start_seq,
             self.active_events.len(),
             summary,
+            memory_packet,
             final_output,
             request
         )
@@ -178,9 +187,14 @@ impl SessionRecord {
             .latest_compaction
             .as_ref()
             .map(|compaction| compaction.summary.clone());
+        let memory_packet = self
+            .latest_compaction
+            .as_ref()
+            .and_then(|compaction| compaction.memory_packet.clone());
 
         ResumedContext {
             summary,
+            memory_packet,
             active_window_start_seq,
             active_events: self.active_events.clone(),
             turns_completed,
@@ -290,6 +304,12 @@ impl PlanningTraceSummary {
                     self.instruction = Some(instruction.clone());
                 }
             }
+            ExecutionEvent::TaskStepCompleted { summary, .. } => {
+                self.outcome = Some(format!("task_step_completed:{summary}"));
+            }
+            ExecutionEvent::TaskStepFailed { reason, .. } => {
+                self.outcome = Some(format!("task_step_failed:{reason}"));
+            }
             ExecutionEvent::CoordinatorObservationRecorded { .. } => {
                 self.observation_count += 1;
             }
@@ -353,6 +373,60 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             format!(
                 "next_actor={next_actor:?} instruction={} reason={}",
                 preview_text(instruction),
+                preview_text(reason)
+            ),
+        ),
+        ExecutionEvent::TaskQueueRecorded {
+            queue,
+            goal,
+            done_condition,
+            ..
+        } => (
+            PlanningTraceNodeKind::Plan,
+            "TaskQueueRecorded",
+            format!(
+                "goal={} steps={} done_condition={}",
+                preview_text(goal),
+                queue.steps.len(),
+                preview_text(done_condition)
+            ),
+        ),
+        ExecutionEvent::TaskStepStarted {
+            instruction,
+            task_step_id,
+            ..
+        } => (
+            PlanningTraceNodeKind::StepStart,
+            "TaskStepStarted",
+            format!(
+                "task_step_id={} instruction={}",
+                task_step_id.0,
+                preview_text(instruction)
+            ),
+        ),
+        ExecutionEvent::TaskStepCompleted {
+            task_step_id,
+            summary,
+            ..
+        } => (
+            PlanningTraceNodeKind::StepComplete,
+            "TaskStepCompleted",
+            format!(
+                "task_step_id={} summary={}",
+                task_step_id.0,
+                preview_text(summary)
+            ),
+        ),
+        ExecutionEvent::TaskStepFailed {
+            task_step_id,
+            reason,
+            ..
+        } => (
+            PlanningTraceNodeKind::StepComplete,
+            "TaskStepFailed",
+            format!(
+                "task_step_id={} reason={}",
+                task_step_id.0,
                 preview_text(reason)
             ),
         ),
@@ -425,12 +499,12 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
     match observation {
         PlannerObservation::InitialInput => "initial_input".to_string(),
         PlannerObservation::ResumedInput {
-            summary_present,
+            memory_present,
             active_event_count,
             prior_turns_completed,
         } => format!(
-            "resumed_input summary_present={} active_events={} prior_turns={}",
-            summary_present, active_event_count, prior_turns_completed
+            "resumed_input memory_present={} active_events={} prior_turns={}",
+            memory_present, active_event_count, prior_turns_completed
         ),
         PlannerObservation::ExternalResult(result) => format!(
             "external_result kind={} tool={} request={} result={}",
@@ -497,6 +571,10 @@ fn planning_trace_id_for_event(event: &ExecutionEvent) -> Option<PlanningTraceId
     match event {
         ExecutionEvent::CoordinatorObservationRecorded { trace_id, .. }
         | ExecutionEvent::CoordinatorPlanned { trace_id, .. }
+        | ExecutionEvent::TaskQueueRecorded { trace_id, .. }
+        | ExecutionEvent::TaskStepStarted { trace_id, .. }
+        | ExecutionEvent::TaskStepCompleted { trace_id, .. }
+        | ExecutionEvent::TaskStepFailed { trace_id, .. }
         | ExecutionEvent::ToolCallRequested { trace_id, .. }
         | ExecutionEvent::ToolCallApproved { trace_id, .. }
         | ExecutionEvent::ToolCallDenied { trace_id, .. }
@@ -1131,9 +1209,40 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use xagents_core::{
-        AgentId, AgentRole, ExecutionState, PlanDecision, PlannerObservation, TaskId, ToolCall,
-        ToolCallId,
+        AgentId, AgentRole, ExecutionState, PlanDecision, PlannerObservation, TaskId, TaskQueue,
+        TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, ToolCall, ToolCallId,
     };
+
+    fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
+        let steps = decision
+            .instruction
+            .clone()
+            .map(|instruction| {
+                vec![TaskStep {
+                    id: TaskStepId::new(),
+                    kind: match decision.path {
+                        PlannedExecutionPath::Tool => TaskStepKind::Tool,
+                        PlannedExecutionPath::Model => TaskStepKind::Model,
+                        PlannedExecutionPath::Knowledge => TaskStepKind::Knowledge,
+                        PlannedExecutionPath::Action => TaskStepKind::Action,
+                    },
+                    instruction,
+                    status: TaskStepStatus::Planned,
+                    delegatable: false,
+                }]
+            })
+            .unwrap_or_default();
+        xagents_core::PlanningArtifact {
+            goal: decision
+                .instruction
+                .clone()
+                .unwrap_or_else(|| "test goal".to_string()),
+            queue: TaskQueue { steps },
+            decision: decision.clone(),
+            done_condition: "queue exhausted".to_string(),
+            replan_reason: "test".to_string(),
+        }
+    }
 
     #[tokio::test]
     async fn append_and_resume_round_trip() {
@@ -1167,6 +1276,7 @@ mod tests {
                 active_events_from_seq: 1,
                 turns_compacted: 1,
                 summary: "summary".to_string(),
+                memory_packet: None,
             })
             .await
             .expect("compaction");
@@ -1203,6 +1313,7 @@ mod tests {
             events: vec![
                 ExecutionEvent::CoordinatorObservationRecorded {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     turn_index: 1,
                     observation: xagents_core::PlannerObservation::ExternalResult(
                         xagents_core::ExternalObservationRequest {
@@ -1224,9 +1335,17 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&xagents_core::PlanDecision {
+                        path: xagents_core::PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
                 ExecutionEvent::CoordinatorPlanned {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     turn_index: 1,
                     next_actor: xagents_core::AgentRole::Worker,
                     instruction: "knowledge:docs".to_string(),
@@ -1234,6 +1353,7 @@ mod tests {
                 },
                 ExecutionEvent::MessageMerged {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     content: "knowledge placeholder".to_string(),
                 },
             ],
@@ -1269,6 +1389,7 @@ mod tests {
             events: vec![
                 ExecutionEvent::CoordinatorObservationRecorded {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     turn_index: 1,
                     observation: PlannerObservation::ExternalResult(
                         xagents_core::ExternalObservationRequest {
@@ -1290,9 +1411,17 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "need a knowledge lookup".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
                 ExecutionEvent::CoordinatorPlanned {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     turn_index: 1,
                     next_actor: AgentRole::Worker,
                     instruction: "knowledge:docs".to_string(),
@@ -1300,6 +1429,7 @@ mod tests {
                 },
                 ExecutionEvent::ToolCallRequested {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     call: ToolCall {
                         id: ToolCallId::new(),
                         tool_name: "search".to_string(),
@@ -1309,6 +1439,7 @@ mod tests {
                 },
                 ExecutionEvent::MessageMerged {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     content: "docs merged".to_string(),
                 },
             ],
@@ -1344,6 +1475,7 @@ mod tests {
         let events = [
             ExecutionEvent::CoordinatorObservationRecorded {
                 trace_id: Some(trace_id.clone()),
+                task_step_id: None,
                 turn_index: 1,
                 observation: xagents_core::PlannerObservation::ExternalResult(
                     xagents_core::ExternalObservationRequest {
@@ -1365,9 +1497,17 @@ mod tests {
                     confidence: 0.9,
                     payload: serde_json::json!({}),
                 },
+                planning_artifact: test_planning_artifact(&PlanDecision {
+                    path: PlannedExecutionPath::Knowledge,
+                    instruction: Some("knowledge:docs".to_string()),
+                    reason: "test".to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({}),
+                }),
             },
             ExecutionEvent::CoordinatorPlanned {
                 trace_id: Some(trace_id.clone()),
+                task_step_id: None,
                 turn_index: 1,
                 next_actor: AgentRole::Worker,
                 instruction: "knowledge:docs".to_string(),
@@ -1375,6 +1515,7 @@ mod tests {
             },
             ExecutionEvent::MessageMerged {
                 trace_id: Some(trace_id.clone()),
+                task_step_id: None,
                 content: "knowledge placeholder".to_string(),
             },
         ];
@@ -1416,9 +1557,17 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
                 ExecutionEvent::MessageMerged {
                     trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
                     content: "knowledge placeholder".to_string(),
                 },
             ],
@@ -1470,6 +1619,13 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:first".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: second_trace.clone(),
@@ -1482,9 +1638,17 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Action,
+                        instruction: Some("action:second:{}".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
                 ExecutionEvent::MessageMerged {
                     trace_id: Some(first_trace.clone()),
+                    task_step_id: None,
                     content: "first result".to_string(),
                 },
             ],
@@ -1586,9 +1750,17 @@ mod tests {
                     confidence: 0.9,
                     payload: serde_json::json!({}),
                 },
+                planning_artifact: test_planning_artifact(&PlanDecision {
+                    path: PlannedExecutionPath::Knowledge,
+                    instruction: Some("knowledge:docs".to_string()),
+                    reason: "test".to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({}),
+                }),
             },
             ExecutionEvent::MessageMerged {
                 trace_id: Some(first_trace),
+                task_step_id: None,
                 content: "knowledge result".to_string(),
             },
         ] {
@@ -1607,9 +1779,17 @@ mod tests {
                     confidence: 0.9,
                     payload: serde_json::json!({}),
                 },
+                planning_artifact: test_planning_artifact(&PlanDecision {
+                    path: PlannedExecutionPath::Action,
+                    instruction: Some("action:run:{}".to_string()),
+                    reason: "test".to_string(),
+                    confidence: 0.9,
+                    payload: serde_json::json!({}),
+                }),
             },
             ExecutionEvent::MessageMerged {
                 trace_id: Some(second_trace),
+                task_step_id: None,
                 content: "action result".to_string(),
             },
         ] {
@@ -1676,6 +1856,13 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:old".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
             )
             .await
@@ -1697,6 +1884,13 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:new".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
             )
             .await
@@ -1827,6 +2021,13 @@ mod tests {
                             confidence: 0.9,
                             payload: serde_json::json!({}),
                         },
+                        planning_artifact: test_planning_artifact(&PlanDecision {
+                            path: path.clone(),
+                            instruction: Some("test".to_string()),
+                            reason: "test".to_string(),
+                            confidence: 0.9,
+                            payload: serde_json::json!({}),
+                        }),
                     },
                 )
                 .await
@@ -1835,6 +2036,7 @@ mod tests {
             let follow_up = if outcome == "tool_failed" {
                 ExecutionEvent::ToolCallFailed {
                     trace_id: Some(trace_id),
+                    task_step_id: None,
                     call_id: xagents_core::ToolCallId::new(),
                     error: xagents_core::ToolError {
                         kind: xagents_core::ToolErrorKind::ExecutionFailed,
@@ -1844,6 +2046,7 @@ mod tests {
             } else {
                 ExecutionEvent::MessageMerged {
                     trace_id: Some(trace_id),
+                    task_step_id: None,
                     content: "merged".to_string(),
                 }
             };
@@ -1914,6 +2117,13 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:baseline".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
             )
             .await
@@ -1942,6 +2152,13 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Action,
+                        instruction: Some("action:current:{}".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    }),
                 },
             )
             .await
