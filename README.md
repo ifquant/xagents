@@ -516,7 +516,7 @@ planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue
 - `TaskStepCompleted`
 - `TaskStepFailed`
 
-如果同一个 `PlanningArtifact` 里本来就有多个 `Planned` steps，runtime 现在会在当前 step 成功后优先继续消费后续 pending steps，而不是强制每走一步都重新回到 planner。只有 queue 用完，或者遇到 failure / deny / timeout / review 这类控制分支时，才重新进入 replan。
+如果同一个 `PlanningArtifact` 里本来就有多个 `Planned` steps，runtime 现在会把它们收进显式 active queue state：当前 step 成功后，后续 queue step 会直接继续消费，哪怕中间经过的是 `model` step，也不需要先回 planner 重新生成下一步。只有 queue 用完，或者遇到 failure / deny / timeout / review 这类控制分支时，才重新进入 replan。
 
 另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。
 
