@@ -8,9 +8,9 @@ use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
 use xagents_session::{
-    FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceGroupBy, PlanningTraceQuery,
-    PlanningTraceQueryResult, PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary,
-    SessionTraceSummary,
+    FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceGroupBy, PlanningTraceNodeKind,
+    PlanningTraceQuery, PlanningTraceQueryResult, PlanningTraceRecord, PlanningTraceSort,
+    PlanningTraceSummary, SessionTraceSummary,
 };
 use xagents_tools::BasicToolExecutor;
 
@@ -302,8 +302,16 @@ fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfi
 fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
     println!("trace_id={}", trace.trace_id.0);
     println!("events={}", trace.events.len());
-    for (index, event) in trace.events.iter().enumerate() {
-        println!("event[{index}]={}", serde_json::to_string(event)?);
+    let nodes = trace.nodes();
+    println!("nodes={}", nodes.len());
+    for node in nodes {
+        println!(
+            "node[{}].kind={}",
+            node.index,
+            format_trace_node_kind(node.kind)
+        );
+        println!("node[{}].event={}", node.index, node.event_name);
+        println!("node[{}].summary={}", node.index, node.summary);
     }
     Ok(())
 }
@@ -389,6 +397,15 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
     println!("session_id={}", trace.session_id.0);
     print_trace_summary(&trace.trace);
+}
+
+fn format_trace_node_kind(kind: PlanningTraceNodeKind) -> &'static str {
+    match kind {
+        PlanningTraceNodeKind::Observe => "observe",
+        PlanningTraceNodeKind::Plan => "plan",
+        PlanningTraceNodeKind::Execute => "execute",
+        PlanningTraceNodeKind::Merge => "merge",
+    }
 }
 
 impl From<TracePathFilter> for PlannedExecutionPath {

@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
-    ExecutionEvent, PlannedExecutionPath, PlanningTraceId, SessionCompaction, SessionId,
-    SessionSnapshot,
+    ExecutionEvent, PlannedExecutionPath, PlannerObservation, PlanningTraceId, SessionCompaction,
+    SessionId, SessionSnapshot,
 };
 
 #[derive(Clone, Debug)]
@@ -34,6 +34,22 @@ pub struct ResumedContext {
 pub struct PlanningTraceRecord {
     pub trace_id: PlanningTraceId,
     pub events: Vec<ExecutionEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanningTraceNode {
+    pub index: usize,
+    pub kind: PlanningTraceNodeKind,
+    pub event_name: &'static str,
+    pub summary: String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PlanningTraceNodeKind {
+    Observe,
+    Plan,
+    Execute,
+    Merge,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +235,17 @@ impl SessionRecord {
     }
 }
 
+impl PlanningTraceRecord {
+    #[must_use]
+    pub fn nodes(&self) -> Vec<PlanningTraceNode> {
+        self.events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| PlanningTraceNode::from_event(index, event))
+            .collect()
+    }
+}
+
 impl PlanningTraceSummary {
     #[must_use]
     pub fn from_trace(trace: &PlanningTraceRecord) -> Self {
@@ -283,6 +310,187 @@ impl PlanningTraceSummary {
             _ => {}
         }
     }
+}
+
+impl PlanningTraceNode {
+    fn from_event(index: usize, event: &ExecutionEvent) -> Self {
+        let (kind, event_name, summary) = describe_trace_event(event);
+        Self {
+            index,
+            kind,
+            event_name,
+            summary,
+        }
+    }
+}
+
+fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'static str, String) {
+    match event {
+        ExecutionEvent::CoordinatorObservationRecorded { observation, .. } => (
+            PlanningTraceNodeKind::Observe,
+            "CoordinatorObservationRecorded",
+            describe_planner_observation(observation),
+        ),
+        ExecutionEvent::PlannerDecisionRecorded { decision, .. } => (
+            PlanningTraceNodeKind::Plan,
+            "PlannerDecisionRecorded",
+            format!(
+                "path={:?} instruction={} confidence={:.2} reason={}",
+                decision.path,
+                preview_option(decision.instruction.as_deref()),
+                decision.confidence,
+                preview_text(&decision.reason)
+            ),
+        ),
+        ExecutionEvent::CoordinatorPlanned {
+            next_actor,
+            instruction,
+            reason,
+            ..
+        } => (
+            PlanningTraceNodeKind::Plan,
+            "CoordinatorPlanned",
+            format!(
+                "next_actor={next_actor:?} instruction={} reason={}",
+                preview_text(instruction),
+                preview_text(reason)
+            ),
+        ),
+        ExecutionEvent::ToolCallRequested { call, .. } => (
+            PlanningTraceNodeKind::Execute,
+            "ToolCallRequested",
+            format!(
+                "tool={} call_id={} args={}",
+                call.tool_name,
+                call.id.0,
+                preview_json(&call.arguments)
+            ),
+        ),
+        ExecutionEvent::ToolCallApproved { call_id, .. } => (
+            PlanningTraceNodeKind::Execute,
+            "ToolCallApproved",
+            format!("call_id={}", call_id.0),
+        ),
+        ExecutionEvent::ToolCallDenied {
+            call_id, reason, ..
+        } => (
+            PlanningTraceNodeKind::Execute,
+            "ToolCallDenied",
+            format!("call_id={} reason={}", call_id.0, preview_text(reason)),
+        ),
+        ExecutionEvent::ToolCallStarted {
+            call_id, tool_name, ..
+        } => (
+            PlanningTraceNodeKind::Execute,
+            "ToolCallStarted",
+            format!("tool={tool_name} call_id={}", call_id.0),
+        ),
+        ExecutionEvent::ToolCallStdoutChunk { call_id, chunk, .. } => (
+            PlanningTraceNodeKind::Execute,
+            "ToolCallStdoutChunk",
+            format!("call_id={} chunk={}", call_id.0, preview_text(chunk)),
+        ),
+        ExecutionEvent::ToolCallCompleted {
+            call_id, result, ..
+        } => (
+            PlanningTraceNodeKind::Execute,
+            "ToolCallCompleted",
+            format!(
+                "call_id={} success={} output={}",
+                call_id.0,
+                result.success,
+                preview_json(&result.output)
+            ),
+        ),
+        ExecutionEvent::ToolCallFailed { call_id, error, .. } => (
+            PlanningTraceNodeKind::Execute,
+            "ToolCallFailed",
+            format!(
+                "call_id={} error_kind={:?} message={}",
+                call_id.0,
+                error.kind,
+                preview_text(&error.message)
+            ),
+        ),
+        ExecutionEvent::MessageMerged { content, .. } => (
+            PlanningTraceNodeKind::Merge,
+            "MessageMerged",
+            preview_text(content),
+        ),
+        _ => unreachable!("non-trace event should not be grouped into PlanningTraceRecord"),
+    }
+}
+
+fn describe_planner_observation(observation: &PlannerObservation) -> String {
+    match observation {
+        PlannerObservation::InitialInput => "initial_input".to_string(),
+        PlannerObservation::ResumedInput {
+            summary_present,
+            active_event_count,
+            prior_turns_completed,
+        } => format!(
+            "resumed_input summary_present={} active_events={} prior_turns={}",
+            summary_present, active_event_count, prior_turns_completed
+        ),
+        PlannerObservation::ExternalResult(result) => format!(
+            "external_result kind={} tool={} request={} result={}",
+            result.kind,
+            preview_option(result.tool_name.as_deref()),
+            preview_text(&result.originating_request),
+            preview_text(&result.result_summary)
+        ),
+        PlannerObservation::ToolFailure(failure) => format!(
+            "tool_failure kind={} request={} error={}",
+            failure.failure_kind,
+            preview_text(&failure.originating_request),
+            preview_text(&failure.error_message)
+        ),
+        PlannerObservation::ReviewRequest(review) => format!(
+            "review_request request={} reason={}",
+            preview_text(&review.originating_request),
+            preview_text(&review.review_reason)
+        ),
+        PlannerObservation::CriticReview(review) => format!(
+            "critic_review request={} critique={}",
+            preview_text(&review.originating_request),
+            preview_text(&review.critique)
+        ),
+        PlannerObservation::PermissionDenied(denied) => format!(
+            "permission_denied request={} tool={} reason={}",
+            preview_text(&denied.originating_request),
+            denied.tool_name,
+            preview_text(&denied.denial_reason)
+        ),
+        PlannerObservation::Timeout(timeout) => format!(
+            "timeout request={} kind={} detail={}",
+            preview_text(&timeout.originating_request),
+            timeout.timeout_kind,
+            preview_text(&timeout.detail)
+        ),
+    }
+}
+
+fn preview_option(value: Option<&str>) -> String {
+    value.map_or_else(|| "none".to_string(), preview_text)
+}
+
+fn preview_json(value: &serde_json::Value) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "<invalid-json>".to_string());
+    preview_text(&text)
+}
+
+fn preview_text(value: &str) -> String {
+    const LIMIT: usize = 120;
+    if value.chars().count() <= LIMIT {
+        return value.replace('\n', "\\n");
+    }
+
+    let truncated = value
+        .chars()
+        .take(LIMIT)
+        .collect::<String>()
+        .replace('\n', "\\n");
+    format!("{truncated}...")
 }
 
 fn planning_trace_id_for_event(event: &ExecutionEvent) -> Option<PlanningTraceId> {
@@ -922,7 +1130,10 @@ async fn file_modified_at_ns(path: &Path) -> Result<u128> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    use xagents_core::{AgentRole, ExecutionState, PlanDecision, TaskId};
+    use xagents_core::{
+        AgentId, AgentRole, ExecutionState, PlanDecision, PlannerObservation, TaskId, ToolCall,
+        ToolCallId,
+    };
 
     #[tokio::test]
     async fn append_and_resume_round_trip() {
@@ -1048,6 +1259,79 @@ mod tests {
         assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
         assert_eq!(summaries[0].observation_count, 1);
         assert!(summaries[0].last_updated_at_ns > 0);
+    }
+
+    #[test]
+    fn planning_trace_nodes_expose_observe_plan_execute_merge_sequence() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 1,
+                    observation: PlannerObservation::ExternalResult(
+                        xagents_core::ExternalObservationRequest {
+                            kind: "knowledge".to_string(),
+                            originating_request: "look up docs".to_string(),
+                            tool_name: Some("search".to_string()),
+                            result_summary: "found docs/index.md".to_string(),
+                        },
+                    ),
+                },
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: trace_id.clone(),
+                    turn_index: 1,
+                    request: "look up docs".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "need a knowledge lookup".to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({}),
+                    },
+                },
+                ExecutionEvent::CoordinatorPlanned {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 1,
+                    next_actor: AgentRole::Worker,
+                    instruction: "knowledge:docs".to_string(),
+                    reason: "continue".to_string(),
+                },
+                ExecutionEvent::ToolCallRequested {
+                    trace_id: Some(trace_id.clone()),
+                    call: ToolCall {
+                        id: ToolCallId::new(),
+                        tool_name: "search".to_string(),
+                        arguments: serde_json::json!({ "query": "docs" }),
+                        requested_by: AgentId::new(),
+                    },
+                },
+                ExecutionEvent::MessageMerged {
+                    trace_id: Some(trace_id.clone()),
+                    content: "docs merged".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let nodes = trace.nodes();
+
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::Observe);
+        assert_eq!(nodes[0].event_name, "CoordinatorObservationRecorded");
+        assert!(nodes[0].summary.contains("external_result"));
+        assert_eq!(nodes[1].kind, PlanningTraceNodeKind::Plan);
+        assert_eq!(nodes[2].kind, PlanningTraceNodeKind::Plan);
+        assert_eq!(nodes[3].kind, PlanningTraceNodeKind::Execute);
+        assert_eq!(nodes[4].kind, PlanningTraceNodeKind::Merge);
+        assert_eq!(nodes[4].summary, "docs merged");
     }
 
     #[tokio::test]

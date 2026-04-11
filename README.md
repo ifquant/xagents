@@ -118,6 +118,13 @@ cargo run -p xagents-cli -- trace <session-id>
 cargo run -p xagents-cli -- trace <session-id> <trace-id>
 ```
 
+这条 detail 输出现在会优先按 node 展示：
+
+- `observe`
+- `plan`
+- `execute`
+- `merge`
+
 默认 trace 列表现在会先展示 summary 头部信息，例如：
 
 - `trace_request`
@@ -503,6 +510,15 @@ planner 现在看到的也不再只是零散 observation JSON，而是统一的 
 另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。
 
 `session`/`trace` 这一层也已经跟上了这条变化：`CoordinatorObservationRecorded` 现在会带上 trace id 进入 planning trace，trace summary 里也会额外统计 `trace_observations`。这样 `xagents trace` 展示的不再只是 decision 和 execution，还能直接看出一条 trace 里 observe 节点有多少个。
+
+trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把每个 trace event 归成显式 node：
+
+- `CoordinatorObservationRecorded` -> `observe`
+- `PlannerDecisionRecorded` / `CoordinatorPlanned` -> `plan`
+- `ToolCall*` -> `execute`
+- `MessageMerged` -> `merge`
+
+这样 `xagents trace <session-id> <trace-id>` 会先给出更接近 Claude Code 风格心智模型的 `observe -> plan -> execute -> merge` 序列，再由需要的人继续往下追具体事件。
 
 这一步又补了一层更保守的停止策略：
 
