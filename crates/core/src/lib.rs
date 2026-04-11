@@ -180,11 +180,26 @@ pub struct PlanDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum PlannerObservation {
+    InitialInput,
+    ResumedInput {
+        summary_present: bool,
+        active_event_count: usize,
+        prior_turns_completed: u32,
+    },
+    ExternalResult(ExternalObservationRequest),
+    ToolFailure(ToolFailureObservation),
+    ReviewRequest(ReviewObservation),
+    CriticReview(CriticReviewObservation),
+    PermissionDenied(PermissionDeniedObservation),
+    Timeout(TimeoutObservation),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PlannerContextPacket {
     pub request: String,
     pub originating_request: Option<String>,
-    pub observation_kind: String,
-    pub observation: Value,
+    pub observation: PlannerObservation,
     pub remaining_steps: u32,
     pub remaining_tool_calls: u32,
     pub timeout_secs: u64,
@@ -666,10 +681,11 @@ mod tests {
         let packet = PlannerContextPacket {
             request: "inspect workspace".to_string(),
             originating_request: Some("search for planner".to_string()),
-            observation_kind: "tool-success".to_string(),
-            observation: serde_json::json!({
-                "kind": "tool",
-                "result_summary": "found file"
+            observation: PlannerObservation::ExternalResult(ExternalObservationRequest {
+                kind: "tool".to_string(),
+                originating_request: "search for planner".to_string(),
+                tool_name: Some("search".to_string()),
+                result_summary: "found file".to_string(),
             }),
             remaining_steps: 8,
             remaining_tool_calls: 3,

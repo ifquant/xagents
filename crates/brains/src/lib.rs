@@ -6,7 +6,7 @@ use std::sync::Arc;
 use xagents_core::{
     AgentProfile, CriticReviewObservation, ExternalObservationRequest, Message, MessageRole,
     PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    ReviewObservation, TimeoutObservation, ToolFailureObservation,
+    PlannerObservation, ReviewObservation, TimeoutObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -203,10 +203,7 @@ impl NullBrainProvider {
             .map(|packet| packet.request.trim())
             .unwrap_or_else(|| request.trim());
         let lower = normalized.to_ascii_lowercase();
-        let observation = packet
-            .as_ref()
-            .filter(|packet| !packet.observation.is_null())
-            .and_then(|packet| serde_json::to_string(&packet.observation).ok());
+        let observation = packet.as_ref().map(|packet| &packet.observation);
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -228,9 +225,7 @@ impl NullBrainProvider {
 
         if (lower.starts_with("continue after ")
             || serde_json::from_str::<ExternalObservationRequest>(normalized).is_ok()
-            || observation.as_deref().is_some_and(|payload| {
-                serde_json::from_str::<ExternalObservationRequest>(payload).is_ok()
-            }))
+            || matches!(observation, Some(PlannerObservation::ExternalResult(_))))
             && has_model
         {
             if let Some(original) =
@@ -256,11 +251,12 @@ impl NullBrainProvider {
         if (serde_json::from_str::<ToolFailureObservation>(normalized).is_ok()
             || serde_json::from_str::<ReviewObservation>(normalized).is_ok()
             || serde_json::from_str::<PermissionDeniedObservation>(normalized).is_ok()
-            || observation.as_deref().is_some_and(|payload| {
-                serde_json::from_str::<ToolFailureObservation>(payload).is_ok()
-                    || serde_json::from_str::<ReviewObservation>(payload).is_ok()
-                    || serde_json::from_str::<PermissionDeniedObservation>(payload).is_ok()
-            }))
+            || matches!(
+                observation,
+                Some(PlannerObservation::ToolFailure(_))
+                    | Some(PlannerObservation::ReviewRequest(_))
+                    | Some(PlannerObservation::PermissionDenied(_))
+            ))
             && has_model
         {
             return Self::serialize_plan_decision(PlanDecision {
@@ -273,9 +269,7 @@ impl NullBrainProvider {
         }
 
         if (serde_json::from_str::<TimeoutObservation>(normalized).is_ok()
-            || observation
-                .as_deref()
-                .is_some_and(|payload| serde_json::from_str::<TimeoutObservation>(payload).is_ok()))
+            || matches!(observation, Some(PlannerObservation::Timeout(_))))
             && has_model
         {
             return Self::serialize_plan_decision(PlanDecision {
@@ -287,9 +281,10 @@ impl NullBrainProvider {
             });
         }
 
-        if let Ok(observation) = serde_json::from_str::<CriticReviewObservation>(
-            observation.as_deref().unwrap_or(normalized),
-        ) {
+        if let Some(observation) = match observation {
+            Some(PlannerObservation::CriticReview(observation)) => Some(observation.clone()),
+            _ => serde_json::from_str::<CriticReviewObservation>(normalized).ok(),
+        } {
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: Some(observation.originating_request),
@@ -476,11 +471,26 @@ impl NullBrainProvider {
             {
                 return Some(original.to_string());
             }
-            if !packet.observation.is_null()
-                && let Ok(observation_json) = serde_json::to_string(&packet.observation)
-                && let Some(original) = Self::replan_original_request(&observation_json)
-            {
-                return Some(original);
+            match packet.observation {
+                PlannerObservation::InitialInput | PlannerObservation::ResumedInput { .. } => {}
+                PlannerObservation::ExternalResult(observation) => {
+                    return Some(observation.originating_request);
+                }
+                PlannerObservation::ToolFailure(observation) => {
+                    return Some(observation.originating_request);
+                }
+                PlannerObservation::ReviewRequest(observation) => {
+                    return Some(observation.originating_request);
+                }
+                PlannerObservation::CriticReview(observation) => {
+                    return Some(observation.originating_request);
+                }
+                PlannerObservation::PermissionDenied(observation) => {
+                    return Some(observation.originating_request);
+                }
+                PlannerObservation::Timeout(observation) => {
+                    return Some(observation.originating_request);
+                }
             }
             let request = packet.request.trim();
             if !request.is_empty() {
@@ -537,8 +547,8 @@ mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
         AgentProfile, CriticReviewObservation, ExternalObservationRequest,
-        PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket, ReviewObservation,
-        TimeoutObservation, ToolFailureObservation,
+        PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket,
+        PlannerObservation, ReviewObservation, TimeoutObservation, ToolFailureObservation,
     };
 
     #[test]
@@ -727,13 +737,11 @@ mod tests {
                 &serde_json::to_string(&PlannerContextPacket {
                     request: "inspect workspace".to_string(),
                     originating_request: Some("inspect workspace".to_string()),
-                    observation_kind: "timeout".to_string(),
-                    observation: serde_json::to_value(TimeoutObservation {
+                    observation: PlannerObservation::Timeout(TimeoutObservation {
                         originating_request: "inspect workspace".to_string(),
                         timeout_kind: "brain".to_string(),
                         detail: "brain execution timed out".to_string(),
-                    })
-                    .expect("observation value"),
+                    }),
                     remaining_steps: 7,
                     remaining_tool_calls: 3,
                     timeout_secs: 5,
