@@ -332,6 +332,8 @@ pub struct SessionMemoryPacket {
     pub last_queue_update_action: Option<QueueUpdateAction>,
     #[serde(default)]
     pub active_queue_trace_id: Option<PlanningTraceId>,
+    #[serde(default)]
+    pub delegation_history: Vec<DelegationMemoryEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -356,6 +358,15 @@ pub enum DelegationStatus {
     Completed,
     Failed,
     Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationMemoryEntry {
+    pub task_step_id: TaskStepId,
+    pub goal: String,
+    pub expected_output: String,
+    pub status: Option<DelegationStatus>,
+    pub summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -890,6 +901,13 @@ mod tests {
                 active_queue_done_condition: Some("queue exhausted".to_string()),
                 last_queue_update_action: Some(QueueUpdateAction::Replace),
                 active_queue_trace_id: Some(PlanningTraceId("trace-1".to_string())),
+                delegation_history: vec![DelegationMemoryEntry {
+                    task_step_id: TaskStepId("step-1".to_string()),
+                    goal: "delegate summary".to_string(),
+                    expected_output: "delegated step result".to_string(),
+                    status: Some(DelegationStatus::Completed),
+                    summary: Some("delegated step completed".to_string()),
+                }],
             }),
             remaining_steps: 8,
             remaining_tool_calls: 3,

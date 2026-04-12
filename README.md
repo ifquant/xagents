@@ -213,6 +213,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `resume_context` 会把 `summary + active_events` 组装成恢复后的可消费上下文
 - `resume_context` 现在还会返回 typed `SessionMemoryPacket`
 - `SessionMemoryPacket` 现在不只带 `open_steps` 文本，还会携带 queue-aware memory：`active_queue`、`active_queue_goal`、`active_queue_done_condition`、`last_queue_update_action`
+- `SessionMemoryPacket` 现在也会保留 `delegation_history`，让 compaction / resume 不再丢掉哪些 step 触发过委托、委托结果是什么
 - 当 resumed session 的 memory 里仍然有 unfinished queue，且新输入是明确的 continuation 请求（如 `continue` / `resume` / `继续`），runtime 现在会直接恢复这条 queue，而不是先把它重新交给 planner 改写一遍
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示

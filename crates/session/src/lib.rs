@@ -169,18 +169,35 @@ impl ResumedContext {
                 })
             })
             .unwrap_or_else(|| "none".to_string());
+        let delegation_summary = self
+            .memory_packet
+            .as_ref()
+            .map(|packet| {
+                let completed = packet
+                    .delegation_history
+                    .iter()
+                    .filter(|entry| entry.status.is_some())
+                    .count();
+                format!(
+                    "total={}; completed={}",
+                    packet.delegation_history.len(),
+                    completed
+                )
+            })
+            .unwrap_or_else(|| "none".to_string());
         let memory_packet = self
             .memory_packet
             .as_ref()
             .map(|packet| serde_json::to_string(packet).unwrap_or_else(|_| "invalid".to_string()))
             .unwrap_or_else(|| "none".to_string());
         format!(
-            "resumed planner prompt\ncompleted turns: {}\nactive window start seq: {}\nactive events: {}\nsummary: {}\nactive_queue_memory: {}\nmemory_packet: {}\nlast final output: {}\nnew request: {}",
+            "resumed planner prompt\ncompleted turns: {}\nactive window start seq: {}\nactive events: {}\nsummary: {}\nactive_queue_memory: {}\ndelegation_memory: {}\nmemory_packet: {}\nlast final output: {}\nnew request: {}",
             self.turns_completed,
             self.active_window_start_seq,
             self.active_events.len(),
             summary,
             active_queue_summary,
+            delegation_summary,
             memory_packet,
             final_output,
             request

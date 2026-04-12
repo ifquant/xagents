@@ -10,13 +10,14 @@ use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
-    CriticReviewObservation, DelegationRequest, DelegationResult, DelegationStatus, ExecutionEvent,
-    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction, ReviewObservation,
-    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue,
-    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    CriticReviewObservation, DelegationMemoryEntry, DelegationRequest, DelegationResult,
+    DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest, Message,
+    MessageRole, ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision,
+    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    PlanningTraceId, QueueUpdateAction, ReviewObservation, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
+    TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind,
+    ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -1676,6 +1677,7 @@ impl AgentRuntime {
         let mut current_queue_done_condition = None;
         let mut last_queue_update_action = None;
         let mut current_queue_trace_id = None;
+        let mut delegation_history: HashMap<TaskStepId, DelegationMemoryEntry> = HashMap::new();
 
         for event in events {
             match event {
@@ -1771,6 +1773,39 @@ impl AgentRuntime {
                 {
                     critic_findings.push(content.clone());
                 }
+                ExecutionEvent::DelegationRequested {
+                    task_step_id,
+                    request,
+                    ..
+                } => {
+                    delegation_history.insert(
+                        task_step_id.clone(),
+                        DelegationMemoryEntry {
+                            task_step_id: task_step_id.clone(),
+                            goal: request.goal.clone(),
+                            expected_output: request.expected_output.clone(),
+                            status: None,
+                            summary: None,
+                        },
+                    );
+                }
+                ExecutionEvent::DelegationCompleted {
+                    task_step_id,
+                    result,
+                    ..
+                } => {
+                    let entry = delegation_history
+                        .entry(task_step_id.clone())
+                        .or_insert_with(|| DelegationMemoryEntry {
+                            task_step_id: task_step_id.clone(),
+                            goal: "delegated step".to_string(),
+                            expected_output: "delegated step result".to_string(),
+                            status: None,
+                            summary: None,
+                        });
+                    entry.status = Some(result.status.clone());
+                    entry.summary = Some(result.summary.clone());
+                }
                 _ => {}
             }
         }
@@ -1810,6 +1845,7 @@ impl AgentRuntime {
             active_queue_done_condition: current_queue_done_condition,
             last_queue_update_action,
             active_queue_trace_id: current_queue_trace_id,
+            delegation_history: delegation_history.into_values().collect(),
         }
     }
 
@@ -4806,7 +4842,14 @@ mod tests {
     #[tokio::test]
     async fn delegatable_model_step_emits_worker_delegation_events() {
         let dir = tempdir().expect("tempdir");
-        let runtime = runtime_for(&dir).with_planner_router(Arc::new(DelegatingModelStepRouter));
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(DelegatingModelStepRouter));
 
         let handle = runtime
             .start_task(
@@ -4841,6 +4884,23 @@ mod tests {
                 if result.status == DelegationStatus::Completed
                     && result.summary.contains("delegated step completed")
         )));
+
+        let context = runtime
+            .resume_context(&handle.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.expect("memory packet");
+        assert_eq!(packet.delegation_history.len(), 1);
+        assert_eq!(
+            packet.delegation_history[0].status,
+            Some(DelegationStatus::Completed)
+        );
+        assert!(
+            packet.delegation_history[0]
+                .summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("delegated step completed"))
+        );
     }
 
     #[tokio::test]
