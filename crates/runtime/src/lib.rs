@@ -694,6 +694,20 @@ impl AgentRuntime {
         spawned_children < profile.sub_agent_policy.max_children_per_task
     }
 
+    fn should_delegate_step(
+        profile: &AgentProfile,
+        task_step: &TaskStep,
+        spawned_children: u8,
+    ) -> bool {
+        task_step.delegatable
+            && !matches!(
+                profile.sub_agent_policy.worker_spawn_strategy,
+                WorkerSpawnStrategy::Never
+            )
+            && Self::can_spawn_child(profile, 0)
+            && Self::can_spawn_more_children(profile, spawned_children)
+    }
+
     async fn persist_event(
         &self,
         session_id: &SessionId,
@@ -1823,6 +1837,29 @@ impl AgentRuntime {
         }
     }
 
+    fn worker_delegation_request(
+        task_step: &TaskStep,
+        profile: &AgentProfile,
+    ) -> DelegationRequest {
+        DelegationRequest {
+            parent_step_id: task_step.id.clone(),
+            goal: format!("execute delegated step `{}`", task_step.instruction),
+            expected_output: "delegated step result".to_string(),
+            allowed_tools: profile.tool_allowlist.clone(),
+            budget: profile.budget.clone(),
+            timeout_secs: profile.timeout_secs,
+        }
+    }
+
+    fn worker_delegation_result(status: DelegationStatus, summary: String) -> DelegationResult {
+        DelegationResult {
+            status,
+            summary: summary.clone(),
+            produced_output: Some(summary),
+            critic_notes: Vec::new(),
+        }
+    }
+
     fn summarize_result_output(result: &ToolResult) -> String {
         result
             .output
@@ -2938,6 +2975,38 @@ impl AgentRuntime {
                     | WorkerExecution::Knowledge { .. }
                     | WorkerExecution::Action { .. }
             ) {
+                let delegation_request = current_task_step.as_ref().and_then(|task_step| {
+                    if Self::should_delegate_step(&profile, task_step, spawned_children) {
+                        Some(Self::worker_delegation_request(task_step, &profile))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(request) = &delegation_request {
+                    let child_worker_id = AgentId::new();
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::AgentSpawned {
+                            agent_id: child_worker_id,
+                            role: AgentRole::Worker,
+                            depth: 1,
+                            spawned_by: Some(worker_id.clone()),
+                        },
+                    )
+                    .await?;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::DelegationRequested {
+                            trace_id: planning_trace_id.clone(),
+                            task_step_id: request.parent_step_id.clone(),
+                            request: request.clone(),
+                        },
+                    )
+                    .await?;
+                    spawned_children += 1;
+                }
                 let completion = self.execute_brain_call(
                     &worker_execution,
                     &profile,
@@ -2981,6 +3050,23 @@ impl AgentRuntime {
                             current_task_step_id.as_ref(),
                             TaskStepStatus::Completed,
                         );
+                        if let Some(task_step_id) = &current_task_step_id
+                            && let Some(request) = &delegation_request
+                        {
+                            self.persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::DelegationCompleted {
+                                    trace_id: planning_trace_id.clone(),
+                                    task_step_id: task_step_id.clone(),
+                                    result: Self::worker_delegation_result(
+                                        DelegationStatus::Completed,
+                                        format!("delegated step completed: {}", request.goal),
+                                    ),
+                                },
+                            )
+                            .await?;
+                        }
                         final_output = content;
                         let result_kind = match &worker_execution {
                             WorkerExecution::Knowledge { .. } => "knowledge",
@@ -3065,6 +3151,23 @@ impl AgentRuntime {
                             current_task_step_id.as_ref(),
                             TaskStepStatus::Failed,
                         );
+                        if let Some(task_step_id) = &current_task_step_id
+                            && delegation_request.is_some()
+                        {
+                            self.persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::DelegationCompleted {
+                                    trace_id: planning_trace_id.clone(),
+                                    task_step_id: task_step_id.clone(),
+                                    result: Self::worker_delegation_result(
+                                        DelegationStatus::Failed,
+                                        format!("delegated step failed: {error}"),
+                                    ),
+                                },
+                            )
+                            .await?;
+                        }
                         final_output = format!("brain execution failed: {error}");
                         true
                     }
@@ -3074,6 +3177,23 @@ impl AgentRuntime {
                             current_task_step_id.as_ref(),
                             TaskStepStatus::Failed,
                         );
+                        if let Some(task_step_id) = &current_task_step_id
+                            && delegation_request.is_some()
+                        {
+                            self.persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::DelegationCompleted {
+                                    trace_id: planning_trace_id.clone(),
+                                    task_step_id: task_step_id.clone(),
+                                    result: Self::worker_delegation_result(
+                                        DelegationStatus::Failed,
+                                        "delegated step timed out".to_string(),
+                                    ),
+                                },
+                            )
+                            .await?;
+                        }
                         final_output = "brain execution timed out".to_string();
                         if matches!(
                             profile.sub_agent_policy.critic_review_mode,
@@ -3829,6 +3949,7 @@ mod tests {
     struct MultiStepPlannerRouter;
     struct MixedQueuePlannerRouter;
     struct ResumeQueueGuardRouter;
+    struct DelegatingModelStepRouter;
 
     #[derive(Default)]
     struct ReplanningTestRouter {
@@ -4176,6 +4297,43 @@ mod tests {
                 ),
                 done_condition: "queue exhausted".to_string(),
                 replan_reason: "initial queue".to_string(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PlannerRouter for DelegatingModelStepRouter {
+        async fn route_request(
+            &self,
+            request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
+        ) -> Option<PlanningArtifact> {
+            if AgentRuntime::is_external_result_follow_up(request) {
+                return None;
+            }
+            let step = TaskStep {
+                id: TaskStepId::new(),
+                kind: TaskStepKind::Model,
+                instruction: "summarize delegated work".to_string(),
+                status: TaskStepStatus::Planned,
+                delegatable: true,
+            };
+            Some(PlanningArtifact {
+                goal: "delegate a model step".to_string(),
+                queue: TaskQueue {
+                    steps: vec![step.clone()],
+                },
+                decision: AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Model,
+                    Some(step.instruction.clone()),
+                    "delegate model step",
+                    1.0,
+                    json!({ "source": "delegating-model-step" }),
+                ),
+                done_condition: "queue exhausted".to_string(),
+                replan_reason: "initial delegating queue".to_string(),
             })
         }
     }
@@ -4642,6 +4800,46 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::MessageMerged { content, .. } if content.contains("summarize the current workspace")
+        )));
+    }
+
+    #[tokio::test]
+    async fn delegatable_model_step_emits_worker_delegation_events() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(DelegatingModelStepRouter));
+
+        let handle = runtime
+            .start_task(
+                "delegate this model step".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        assert!(
+            handle
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::AgentSpawned { role, .. } if *role == AgentRole::Worker
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::DelegationRequested { request, .. }
+                if request.goal.contains("execute delegated step")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::DelegationCompleted { result, .. }
+                if result.status == DelegationStatus::Completed
+                    && result.summary.contains("delegated step completed")
         )));
     }
 

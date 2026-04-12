@@ -264,6 +264,8 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `critic_review_mode`
 - `max_children_per_task`
 
+另外，queue 中被标记为 `delegatable` 的非 tool step 现在会显式进入 delegation contract：runtime 会记录 `DelegationRequested` / `DelegationCompleted`，并生成一个 child `Worker` 的 `AgentSpawned` 事件；当前这仍是可审计 delegation，而不是独立 child session 生命周期。
+
 也就是说，profile 现在可以直接声明：
 
 - 当前任务是否允许派生 worker

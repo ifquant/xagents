@@ -547,6 +547,16 @@ pub enum ExecutionEvent {
         task_step_id: TaskStepId,
         reason: String,
     },
+    DelegationRequested {
+        trace_id: Option<PlanningTraceId>,
+        task_step_id: TaskStepId,
+        request: DelegationRequest,
+    },
+    DelegationCompleted {
+        trace_id: Option<PlanningTraceId>,
+        task_step_id: TaskStepId,
+        result: DelegationResult,
+    },
     PlannerPromptPrepared {
         turn_index: u32,
         summary_present: bool,
@@ -638,6 +648,8 @@ impl ExecutionState {
             | ExecutionEvent::TaskStepStarted { .. }
             | ExecutionEvent::TaskStepCompleted { .. }
             | ExecutionEvent::TaskStepFailed { .. }
+            | ExecutionEvent::DelegationRequested { .. }
+            | ExecutionEvent::DelegationCompleted { .. }
             | ExecutionEvent::PlannerPromptPrepared { .. }
             | ExecutionEvent::ToolCallRequested { .. }
             | ExecutionEvent::ToolCallApproved { .. }

@@ -342,6 +342,9 @@ impl PlanningTraceSummary {
             ExecutionEvent::ToolCallDenied { .. } => {
                 self.outcome = Some("tool_denied".to_string());
             }
+            ExecutionEvent::DelegationCompleted { result, .. } => {
+                self.outcome = Some(format!("delegation_{:?}", result.status));
+            }
             ExecutionEvent::MessageMerged { .. } => {
                 if self.outcome.is_none() {
                     self.outcome = Some("message_merged".to_string());
@@ -449,6 +452,34 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
                 "task_step_id={} reason={}",
                 task_step_id.0,
                 preview_text(reason)
+            ),
+        ),
+        ExecutionEvent::DelegationRequested {
+            task_step_id,
+            request,
+            ..
+        } => (
+            PlanningTraceNodeKind::Execute,
+            "DelegationRequested",
+            format!(
+                "task_step_id={} goal={} expected_output={}",
+                task_step_id.0,
+                preview_text(&request.goal),
+                preview_text(&request.expected_output)
+            ),
+        ),
+        ExecutionEvent::DelegationCompleted {
+            task_step_id,
+            result,
+            ..
+        } => (
+            PlanningTraceNodeKind::Execute,
+            "DelegationCompleted",
+            format!(
+                "task_step_id={} status={:?} summary={}",
+                task_step_id.0,
+                result.status,
+                preview_text(&result.summary)
             ),
         ),
         ExecutionEvent::ToolCallRequested { call, .. } => (
@@ -596,6 +627,8 @@ fn planning_trace_id_for_event(event: &ExecutionEvent) -> Option<PlanningTraceId
         | ExecutionEvent::TaskStepStarted { trace_id, .. }
         | ExecutionEvent::TaskStepCompleted { trace_id, .. }
         | ExecutionEvent::TaskStepFailed { trace_id, .. }
+        | ExecutionEvent::DelegationRequested { trace_id, .. }
+        | ExecutionEvent::DelegationCompleted { trace_id, .. }
         | ExecutionEvent::ToolCallRequested { trace_id, .. }
         | ExecutionEvent::ToolCallApproved { trace_id, .. }
         | ExecutionEvent::ToolCallDenied { trace_id, .. }
