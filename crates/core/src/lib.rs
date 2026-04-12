@@ -330,6 +330,8 @@ pub struct SessionMemoryPacket {
     pub active_queue_done_condition: Option<String>,
     #[serde(default)]
     pub last_queue_update_action: Option<QueueUpdateAction>,
+    #[serde(default)]
+    pub active_queue_trace_id: Option<PlanningTraceId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -875,6 +877,7 @@ mod tests {
                 active_queue_goal: Some("inspect workspace".to_string()),
                 active_queue_done_condition: Some("queue exhausted".to_string()),
                 last_queue_update_action: Some(QueueUpdateAction::Replace),
+                active_queue_trace_id: Some(PlanningTraceId("trace-1".to_string())),
             }),
             remaining_steps: 8,
             remaining_tool_calls: 3,

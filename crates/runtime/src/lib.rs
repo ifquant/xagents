@@ -846,10 +846,10 @@ impl AgentRuntime {
             } => {
                 if let Some(memory_packet) = memory_packet
                     && Self::request_prefers_resume_queue(&turn.prompt)
-                    && let Some(artifact) =
+                    && let Some((artifact, restored_trace_id)) =
                         Self::planning_artifact_from_memory(&turn.prompt, memory_packet)
                 {
-                    let planning_trace_id = PlanningTraceId::new();
+                    let planning_trace_id = restored_trace_id.unwrap_or_else(PlanningTraceId::new);
                     let source_request = memory_packet
                         .last_user_intent
                         .clone()
@@ -1473,7 +1473,7 @@ impl AgentRuntime {
     fn planning_artifact_from_memory(
         request: &str,
         memory_packet: &SessionMemoryPacket,
-    ) -> Option<PlanningArtifact> {
+    ) -> Option<(PlanningArtifact, Option<PlanningTraceId>)> {
         let queue = memory_packet.active_queue.as_ref()?;
         let mut resumed_steps: Vec<TaskStep> = queue
             .steps
@@ -1495,32 +1495,36 @@ impl AgentRuntime {
             }
         }
         let first_step = resumed_steps.first()?.clone();
-        Some(PlanningArtifact {
-            goal: memory_packet
-                .active_queue_goal
-                .clone()
-                .or_else(|| memory_packet.session_goal.clone())
-                .unwrap_or_else(|| request.to_string()),
-            queue: TaskQueue {
-                steps: resumed_steps,
+        Some((
+            PlanningArtifact {
+                goal: memory_packet
+                    .active_queue_goal
+                    .clone()
+                    .or_else(|| memory_packet.session_goal.clone())
+                    .unwrap_or_else(|| request.to_string()),
+                queue: TaskQueue {
+                    steps: resumed_steps,
+                },
+                decision: Self::plan_decision(
+                    Self::planned_path_for_prompt(&first_step.instruction),
+                    Some(first_step.instruction.clone()),
+                    "resume unfinished queue from session memory",
+                    0.91,
+                    json!({
+                        "kind": "resume-active-queue",
+                        "request": request,
+                        "last_queue_update_action": memory_packet.last_queue_update_action,
+                        "active_queue_trace_id": memory_packet.active_queue_trace_id,
+                    }),
+                ),
+                done_condition: memory_packet
+                    .active_queue_done_condition
+                    .clone()
+                    .unwrap_or_else(|| "queue exhausted".to_string()),
+                replan_reason: "resume active queue from session memory".to_string(),
             },
-            decision: Self::plan_decision(
-                Self::planned_path_for_prompt(&first_step.instruction),
-                Some(first_step.instruction.clone()),
-                "resume unfinished queue from session memory",
-                0.91,
-                json!({
-                    "kind": "resume-active-queue",
-                    "request": request,
-                    "last_queue_update_action": memory_packet.last_queue_update_action,
-                }),
-            ),
-            done_condition: memory_packet
-                .active_queue_done_condition
-                .clone()
-                .unwrap_or_else(|| "queue exhausted".to_string()),
-            replan_reason: "resume active queue from session memory".to_string(),
-        })
+            memory_packet.active_queue_trace_id.clone(),
+        ))
     }
 
     fn routed_prompt_from_artifact(request: &str, artifact: &PlanningArtifact) -> String {
@@ -1657,6 +1661,7 @@ impl AgentRuntime {
         let mut current_queue_goal = None;
         let mut current_queue_done_condition = None;
         let mut last_queue_update_action = None;
+        let mut current_queue_trace_id = None;
 
         for event in events {
             match event {
@@ -1672,12 +1677,14 @@ impl AgentRuntime {
                     }
                 }
                 ExecutionEvent::TaskQueueRecorded {
+                    trace_id,
                     queue_update_action,
                     queue,
                     goal,
                     done_condition,
                     ..
                 } => {
+                    current_queue_trace_id = trace_id.clone();
                     last_queue_update_action = Some(queue_update_action.clone());
                     current_queue_goal = Some(goal.clone());
                     current_queue_done_condition = Some(done_condition.clone());
@@ -1788,6 +1795,7 @@ impl AgentRuntime {
             active_queue_goal: current_queue_goal,
             active_queue_done_condition: current_queue_done_condition,
             last_queue_update_action,
+            active_queue_trace_id: current_queue_trace_id,
         }
     }
 
@@ -4129,7 +4137,9 @@ mod tests {
         ) -> Option<PlanningArtifact> {
             let resumed = serde_json::from_str::<PlannerContextPacket>(request)
                 .ok()
-                .is_some_and(|packet| matches!(packet.observation, PlannerObservation::ResumedInput { .. }));
+                .is_some_and(|packet| {
+                    matches!(packet.observation, PlannerObservation::ResumedInput { .. })
+                });
             if resumed {
                 return Some(test_artifact(
                     PlannedExecutionPath::Tool,
@@ -4483,10 +4493,16 @@ mod tests {
             .resume_session(&first.session_id)
             .await
             .expect("resume");
+        let initial_trace_id = resumed.events.iter().find_map(|event| match event {
+            ExecutionEvent::TaskQueueRecorded { trace_id, .. } => trace_id.clone(),
+            _ => None,
+        });
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+            ExecutionEvent::CoordinatorPlanned { trace_id, instruction, reason, .. }
                 if instruction == "shell:printf 'second queue step\\n'"
+                    && initial_trace_id.is_some()
+                    && *trace_id == initial_trace_id
                     && reason.contains("resume unfinished queue directly from session memory")
         )));
         assert!(!resumed.events.iter().any(|event| matches!(
@@ -5626,6 +5642,7 @@ mod tests {
             packet.last_queue_update_action,
             Some(QueueUpdateAction::Replace)
         );
+        assert!(packet.active_queue_trace_id.is_some());
         let active_queue = packet.active_queue.expect("active queue snapshot");
         assert_eq!(active_queue.steps.len(), 2);
         assert!(
@@ -5636,6 +5653,7 @@ mod tests {
         );
         let planner_prompt = context.planner_prompt_for("what next");
         assert!(planner_prompt.contains("active_queue_memory:"));
+        assert!(planner_prompt.contains("trace_id="));
         assert!(planner_prompt.contains("action=Some(Replace)"));
     }
 }

@@ -156,7 +156,12 @@ impl ResumedContext {
             .and_then(|packet| {
                 packet.active_queue.as_ref().map(|queue| {
                     format!(
-                        "action={:?}; goal={}; steps={}",
+                        "trace_id={}; action={:?}; goal={}; steps={}",
+                        packet
+                            .active_queue_trace_id
+                            .as_ref()
+                            .map(|trace_id| trace_id.0.as_str())
+                            .unwrap_or("none"),
                         packet.last_queue_update_action,
                         packet.active_queue_goal.as_deref().unwrap_or("none"),
                         queue.steps.len()
