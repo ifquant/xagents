@@ -289,7 +289,7 @@ impl NullBrainProvider {
         } {
             if matches!(
                 observation.result_contract.kind,
-                DelegationResultKind::ActionResult
+                DelegationResultKind::KnowledgeResult | DelegationResultKind::ActionResult
             ) && let Some(merge_directive) = observation.merge_directive.as_ref()
                 && let Some(first_step) = merge_directive.steps.first()
             {
@@ -301,11 +301,11 @@ impl NullBrainProvider {
                     decision: PlanDecision {
                         path: Self::path_for_instruction(&first_step.instruction),
                         instruction: Some(first_step.instruction.clone()),
-                        reason: "planner accepted structured action delegation merge directive"
+                        reason: "planner accepted structured delegation merge directive"
                             .to_string(),
                         confidence: 0.9,
                         payload: serde_json::json!({
-                            "kind": "delegation-action-merge-directive",
+                            "kind": "delegation-merge-directive",
                             "delegation_kind": format!("{:?}", observation.result_contract.kind),
                             "queue_update_action": match merge_directive.action {
                                 QueueUpdateAction::Append => "Append",
@@ -317,7 +317,7 @@ impl NullBrainProvider {
                     done_condition: merge_directive.summary.clone().unwrap_or_else(|| {
                         "delegation merge queue exhausted or planner stops".to_string()
                     }),
-                    replan_reason: "structured action delegation merge directive".to_string(),
+                    replan_reason: "structured delegation merge directive".to_string(),
                 });
             }
             if matches!(
@@ -976,6 +976,59 @@ mod tests {
         assert_eq!(
             artifact.decision.payload.get("queue_update_action"),
             Some(&serde_json::Value::String("Replace".to_string()))
+        );
+    }
+
+    #[test]
+    fn planner_route_uses_structured_knowledge_delegation_merge_directive() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&DelegationObservation {
+                originating_request: "delegate look up workspace layout".to_string(),
+                task_step_id: TaskStepId("step-1".to_string()),
+                goal: "execute delegated step `knowledge:workspace layout`".to_string(),
+                expected_output: "delegated step result".to_string(),
+                result_contract: xagents_core::DelegationResultContract {
+                    kind: xagents_core::DelegationResultKind::KnowledgeResult,
+                    format: "application/json".to_string(),
+                },
+                status: xagents_core::DelegationStatus::Completed,
+                summary: "delegated step completed".to_string(),
+                produced_output: Some("{\"query\":\"workspace layout\"}".to_string()),
+                result_payload: Some(xagents_core::DelegationResultPayload {
+                    kind: xagents_core::DelegationResultKind::KnowledgeResult,
+                    content: serde_json::json!({
+                        "query": "workspace layout",
+                        "status": "placeholder",
+                    }),
+                }),
+                merge_directive: Some(xagents_core::DelegationMergeDirective {
+                    action: xagents_core::QueueUpdateAction::Append,
+                    steps: vec![xagents_core::TaskStep {
+                        id: TaskStepId("step-merge".to_string()),
+                        kind: xagents_core::TaskStepKind::Tool,
+                        instruction: "shell:printf 'merged from knowledge directive\\n'"
+                            .to_string(),
+                        status: xagents_core::TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
+                    summary: Some("execute knowledge merge directive".to_string()),
+                }),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Tool);
+        assert_eq!(
+            artifact.decision.instruction.as_deref(),
+            Some("shell:printf 'merged from knowledge directive\\n'")
+        );
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Tool);
+        assert_eq!(
+            artifact.decision.payload.get("queue_update_action"),
+            Some(&serde_json::Value::String("Append".to_string()))
         );
     }
 

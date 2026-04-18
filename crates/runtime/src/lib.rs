@@ -2046,11 +2046,13 @@ impl AgentRuntime {
         payload_source: &str,
     ) -> Value {
         match result_contract.kind {
-            DelegationResultKind::ActionResult => serde_json::from_str(payload_source)
-                .unwrap_or_else(|_| Value::String(payload_source.to_string())),
-            DelegationResultKind::SummaryText
-            | DelegationResultKind::KnowledgeResult
-            | DelegationResultKind::CriticReview => Value::String(payload_source.to_string()),
+            DelegationResultKind::KnowledgeResult | DelegationResultKind::ActionResult => {
+                serde_json::from_str(payload_source)
+                    .unwrap_or_else(|_| Value::String(payload_source.to_string()))
+            }
+            DelegationResultKind::SummaryText | DelegationResultKind::CriticReview => {
+                Value::String(payload_source.to_string())
+            }
         }
     }
 
@@ -2067,7 +2069,10 @@ impl AgentRuntime {
         result_contract: &DelegationResultContract,
         payload_source: &str,
     ) -> Option<DelegationMergeDirective> {
-        if !matches!(result_contract.kind, DelegationResultKind::ActionResult) {
+        if !matches!(
+            result_contract.kind,
+            DelegationResultKind::ActionResult | DelegationResultKind::KnowledgeResult
+        ) {
             return None;
         }
         let value = serde_json::from_str::<Value>(payload_source).ok()?;
@@ -4274,7 +4279,9 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Mutex;
     use tempfile::tempdir;
-    use xagents_brains::{ActionProvider, BrainRegistry, ModelProvider, NullBrainProvider};
+    use xagents_brains::{
+        ActionProvider, BrainRegistry, KnowledgeProvider, ModelProvider, NullBrainProvider,
+    };
     use xagents_core::ExecutionState;
     use xagents_session::FileSessionStore;
     use xagents_tools::BasicToolExecutor;
@@ -4296,6 +4303,7 @@ mod tests {
     struct FollowUpDirectiveModelProvider;
     struct AppendFollowUpDirectiveModelProvider;
     struct DirectiveActionProvider;
+    struct DirectiveKnowledgeProvider;
 
     fn test_artifact(
         path: PlannedExecutionPath,
@@ -4393,6 +4401,29 @@ mod tests {
                         }
                     ],
                     "summary": "apply action merge directive"
+                }
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl KnowledgeProvider for DirectiveKnowledgeProvider {
+        async fn retrieve(&self, query: &str, _profile: &AgentProfile) -> Result<Value> {
+            Ok(json!({
+                "query": query,
+                "status": "placeholder",
+                "merge_directive": {
+                    "action": "Append",
+                    "steps": [
+                        {
+                            "id": TaskStepId::new(),
+                            "kind": "Tool",
+                            "instruction": "shell:printf 'knowledge directive merged\\n'",
+                            "status": "Planned",
+                            "delegatable": false
+                        }
+                    ],
+                    "summary": "apply knowledge merge directive"
                 }
             }))
         }
@@ -5324,7 +5355,7 @@ mod tests {
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::PlannerDecisionRecorded { decision, .. }
-                if decision.reason == "planner accepted structured action delegation merge directive"
+                if decision.reason == "planner accepted structured delegation merge directive"
                     && decision.instruction.as_deref()
                         == Some("shell:printf 'action directive merged\\n'")
         )));
@@ -5352,6 +5383,69 @@ mod tests {
             packet.delegation_history[0].result_contract.kind,
             DelegationResultKind::ActionResult
         );
+    }
+
+    #[tokio::test]
+    async fn knowledge_delegation_merge_directive_can_append_parent_queue() {
+        let dir = tempdir().expect("tempdir");
+        let mut brain_registry = BrainRegistry::default();
+        brain_registry.register_model("model.stub", || Arc::new(NullBrainProvider));
+        brain_registry.register_knowledge("knowledge.directive", || {
+            Arc::new(DirectiveKnowledgeProvider)
+        });
+        let runtime = runtime_for(&dir)
+            .with_brain_registry(brain_registry)
+            .with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile.brain_bindings = vec!["model.stub".to_string(), "knowledge.directive".to_string()];
+
+        let handle = runtime
+            .start_task("delegate look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::DelegationCompleted { result, .. }
+                if result.status == DelegationStatus::Completed
+                    && result.result_payload.as_ref().is_some_and(|payload| {
+                        payload.kind == DelegationResultKind::KnowledgeResult
+                            && payload.content.get("query").and_then(|value| value.as_str())
+                                == Some("workspace layout")
+                            && payload.content.get("status").and_then(|value| value.as_str())
+                                == Some("placeholder")
+                    })
+                    && result.merge_directive.as_ref().is_some_and(|directive| {
+                        directive.action == QueueUpdateAction::Append
+                            && directive.steps.first().is_some_and(|step| {
+                                step.instruction == "shell:printf 'knowledge directive merged\\n'"
+                            })
+                    })
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { decision, .. }
+                if decision.reason == "planner accepted structured delegation merge directive"
+                    && decision.instruction.as_deref()
+                        == Some("shell:printf 'knowledge directive merged\\n'")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, queue, .. }
+                if *queue_update_action == QueueUpdateAction::Append
+                    && queue.steps.first().is_some_and(|step| {
+                        step.instruction == "shell:printf 'knowledge directive merged\\n'"
+                    })
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("knowledge directive merged")
+        )));
     }
 
     #[tokio::test]
