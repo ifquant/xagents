@@ -832,6 +832,8 @@ impl AgentRuntime {
         spawned_children: u8,
         turns_completed: u32,
         tool_calls_used: u32,
+        planner_rounds_used: &mut u32,
+        critic_reviews_used: u32,
     ) -> Option<CoordinatorDecision> {
         let resolved_brains = self.resolve_brains_for_profile(profile).ok();
         match &turn.observation {
@@ -846,8 +848,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&planner_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &planner_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 let reason = if let Some(ref artifact) = routed {
                     format!(
@@ -938,12 +945,12 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(
+                    .route_request_with_policy(
                         &planner_request,
                         Some(planner_prompt),
                         profile,
                         resolved_brains.as_ref(),
+                        planner_rounds_used,
                     )
                     .await;
                 let reason = if let Some(ref artifact) = routed {
@@ -1028,8 +1035,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&replan_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &replan_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 routed.and_then(|artifact| {
                     let routed_prompt = Self::routed_prompt_from_artifact(&replan_request, &artifact);
@@ -1058,7 +1070,8 @@ impl AgentRuntime {
                 })
             }
             CoordinatorObservation::ReviewRequest { observation } => {
-                if Self::can_spawn_child(profile, 0)
+                if critic_reviews_used < profile.control_plane_policy.max_critic_reviews
+                    && Self::can_spawn_child(profile, 0)
                     && Self::can_spawn_more_children(profile, spawned_children)
                 {
                     return Some(CoordinatorDecision {
@@ -1090,8 +1103,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&review_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &review_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 routed.and_then(|artifact| {
                     let routed_prompt =
@@ -1131,8 +1149,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&review_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &review_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 routed.and_then(|artifact| {
                     let routed_prompt =
@@ -1172,8 +1195,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&delegation_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &delegation_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 routed.and_then(|artifact| {
                     let routed_prompt =
@@ -1226,7 +1254,8 @@ impl AgentRuntime {
                 };
 
                 if should_spawn_critic {
-                    if Self::can_spawn_child(profile, 0)
+                    if critic_reviews_used < profile.control_plane_policy.max_critic_reviews
+                        && Self::can_spawn_child(profile, 0)
                         && Self::can_spawn_more_children(profile, spawned_children)
                     {
                         return Some(CoordinatorDecision {
@@ -1260,8 +1289,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&failure_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &failure_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 routed.and_then(|artifact| {
                     let routed_prompt =
@@ -1300,7 +1334,8 @@ impl AgentRuntime {
                 };
 
                 if should_spawn_critic {
-                    if Self::can_spawn_child(profile, 0)
+                    if critic_reviews_used < profile.control_plane_policy.max_critic_reviews
+                        && Self::can_spawn_child(profile, 0)
                         && Self::can_spawn_more_children(profile, spawned_children)
                     {
                         return Some(CoordinatorDecision {
@@ -1334,8 +1369,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&timeout_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &timeout_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 routed.and_then(|artifact| {
                     let routed_prompt =
@@ -1386,8 +1426,13 @@ impl AgentRuntime {
                     tool_calls_used,
                 );
                 let routed = self
-                    .planner_router
-                    .route_request(&replan_request, None, profile, resolved_brains.as_ref())
+                    .route_request_with_policy(
+                        &replan_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
                     .await;
                 routed.and_then(|artifact| {
                     let routed_prompt = Self::routed_prompt_from_artifact(&replan_request, &artifact);
@@ -2681,6 +2726,54 @@ impl AgentRuntime {
         })
     }
 
+    async fn route_request_with_policy(
+        &self,
+        planner_request: &str,
+        planner_prompt: Option<&str>,
+        profile: &AgentProfile,
+        resolved_brains: Option<&BrainProviders>,
+        planner_rounds_used: &mut u32,
+    ) -> Option<PlanningArtifact> {
+        if *planner_rounds_used >= profile.control_plane_policy.max_planner_rounds {
+            return None;
+        }
+        *planner_rounds_used += 1;
+        timeout(
+            Duration::from_secs(profile.control_plane_policy.planner_timeout_secs),
+            self.planner_router.route_request(
+                planner_request,
+                planner_prompt,
+                profile,
+                resolved_brains,
+            ),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn count_prior_planner_rounds(events: &[ExecutionEvent]) -> u32 {
+        events
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::PlannerDecisionRecorded { .. }))
+            .count() as u32
+    }
+
+    fn count_prior_critic_reviews(events: &[ExecutionEvent]) -> u32 {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::TurnStarted {
+                        actor: AgentRole::Critic,
+                        ..
+                    }
+                )
+            })
+            .count() as u32
+    }
+
     #[instrument(skip(self, profile))]
     pub async fn start_task(&self, input: String, profile: AgentProfile) -> Result<SessionHandle> {
         let session_id = SessionId::new();
@@ -2903,6 +2996,8 @@ impl AgentRuntime {
 
         let mut last_state = ExecutionState::Running;
         let mut final_output = String::new();
+        let mut planner_rounds_used = Self::count_prior_planner_rounds(&events);
+        let mut critic_reviews_used = Self::count_prior_critic_reviews(&events);
 
         while let Some(turn) = turn_queue.pop_front() {
             if turns_completed >= profile.budget.max_steps {
@@ -2945,6 +3040,8 @@ impl AgentRuntime {
                             spawned_children,
                             turns_completed,
                             tool_calls_used,
+                            &mut planner_rounds_used,
+                            critic_reviews_used,
                         )
                         .await;
                     self.persist_event(
@@ -3103,6 +3200,7 @@ impl AgentRuntime {
                     continue;
                 }
                 PlannedTurn::Critic { prompt, task_step } => {
+                    critic_reviews_used += 1;
                     let _delegation_request = Self::critic_delegation_request(
                         task_step.as_ref().map(|step| &step.id),
                         &prompt,
@@ -3110,9 +3208,11 @@ impl AgentRuntime {
                     );
                     let critique = if let Ok(providers) = self.resolve_brains_for_profile(&profile)
                     {
-                        if providers.model.is_some() {
+                        if providers.critic_model.is_some() {
                             match timeout(
-                                Duration::from_secs(profile.timeout_secs),
+                                Duration::from_secs(
+                                    profile.control_plane_policy.critic_timeout_secs,
+                                ),
                                 self.execute_critic_review(&profile, &providers, &prompt),
                             )
                             .await
@@ -3157,6 +3257,8 @@ impl AgentRuntime {
                             spawned_children,
                             turns_completed,
                             tool_calls_used,
+                            &mut planner_rounds_used,
+                            critic_reviews_used,
                         )
                         .await
                         .is_some();
@@ -3423,6 +3525,8 @@ impl AgentRuntime {
                                     spawned_children,
                                     turns_completed,
                                     tool_calls_used,
+                                    &mut planner_rounds_used,
+                                    critic_reviews_used,
                                 )
                                 .await
                                 .is_some()
@@ -3461,6 +3565,8 @@ impl AgentRuntime {
                                     spawned_children,
                                     turns_completed,
                                     tool_calls_used,
+                                    &mut planner_rounds_used,
+                                    critic_reviews_used,
                                 )
                                 .await
                                 .is_some()
@@ -3577,6 +3683,8 @@ impl AgentRuntime {
                                     spawned_children,
                                     turns_completed,
                                     tool_calls_used,
+                                    &mut planner_rounds_used,
+                                    critic_reviews_used,
                                 )
                                 .await
                                 .is_some()
@@ -3610,6 +3718,8 @@ impl AgentRuntime {
                                     spawned_children,
                                     turns_completed,
                                     tool_calls_used,
+                                    &mut planner_rounds_used,
+                                    critic_reviews_used,
                                 )
                                 .await
                                 .is_some()
@@ -3631,6 +3741,8 @@ impl AgentRuntime {
                             spawned_children,
                             turns_completed,
                             tool_calls_used,
+                            &mut planner_rounds_used,
+                            critic_reviews_used,
                         )
                         .await
                         .is_some()
@@ -3669,6 +3781,8 @@ impl AgentRuntime {
                             spawned_children,
                             turns_completed,
                             tool_calls_used,
+                            &mut planner_rounds_used,
+                            critic_reviews_used,
                         )
                         .await
                         .is_some()
@@ -3766,8 +3880,13 @@ impl AgentRuntime {
                     ));
                     let next_turn = if let Some(deny_request) = deny_request.as_deref() {
                         let routed = self
-                            .planner_router
-                            .route_request(deny_request, None, &profile, resolved_brains.as_ref())
+                            .route_request_with_policy(
+                                deny_request,
+                                None,
+                                &profile,
+                                resolved_brains.as_ref(),
+                                &mut planner_rounds_used,
+                            )
                             .await;
                         routed.and_then(|artifact| {
                             let routed_prompt =
@@ -4027,6 +4146,8 @@ impl AgentRuntime {
                                 spawned_children,
                                 turns_completed,
                                 tool_calls_used,
+                                &mut planner_rounds_used,
+                                critic_reviews_used,
                             )
                             .await
                             .is_some()
@@ -4147,6 +4268,8 @@ impl AgentRuntime {
                                 spawned_children,
                                 turns_completed,
                                 tool_calls_used,
+                                &mut planner_rounds_used,
+                                critic_reviews_used,
                             )
                             .await
                             .is_some()
@@ -4182,6 +4305,8 @@ impl AgentRuntime {
                         spawned_children,
                         turns_completed,
                         tool_calls_used,
+                        &mut planner_rounds_used,
+                        critic_reviews_used,
                     )
                     .await
                     .is_some()
@@ -4369,6 +4494,8 @@ mod tests {
     struct AppendFollowUpDirectiveModelProvider;
     struct TypedPlannerArtifactModelProvider;
     struct TypedCriticReviewModelProvider;
+    struct SlowCriticModelProvider;
+    struct SlowPlannerRouter;
     struct DirectiveActionProvider;
     struct DirectiveKnowledgeProvider;
 
@@ -4494,6 +4621,22 @@ mod tests {
 
         async fn critique(&self, _prompt: &str, _profile: &AgentProfile) -> Result<Option<String>> {
             Ok(Some("typed critic review".to_string()))
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for SlowCriticModelProvider {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _profile: &AgentProfile,
+        ) -> Result<ModelResponse> {
+            Ok(ModelResponse::new("plain model completion"))
+        }
+
+        async fn critique(&self, _prompt: &str, _profile: &AgentProfile) -> Result<Option<String>> {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(Some("slow critic review".to_string()))
         }
     }
 
@@ -4804,6 +4947,24 @@ mod tests {
             } else {
                 None
             }
+        }
+    }
+
+    #[async_trait]
+    impl PlannerRouter for SlowPlannerRouter {
+        async fn route_request(
+            &self,
+            _request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
+        ) -> Option<PlanningArtifact> {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Some(test_artifact(
+                PlannedExecutionPath::Tool,
+                Some("shell:printf 'slow planner route\\n'".to_string()),
+                "slow planner route",
+            ))
         }
     }
 
@@ -6508,6 +6669,86 @@ mod tests {
             .expect("critic review");
 
         assert_eq!(critique, "typed critic review");
+    }
+
+    #[tokio::test]
+    async fn planner_timeout_policy_skips_slow_planner_route() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(SlowPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile.control_plane_policy.planner_timeout_secs = 0;
+
+        let handle = runtime
+            .start_task("summarize workspace".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert!(handle.final_output.contains("model provider placeholder"));
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(
+            !resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::PlannerDecisionRecorded { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn critic_timeout_policy_uses_control_plane_timeout() {
+        let dir = tempdir().expect("tempdir");
+        let mut brain_registry = BrainRegistry::default();
+        brain_registry.register_model("model.slow-critic", || Arc::new(SlowCriticModelProvider));
+        let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
+        let mut profile = AgentProfile::coding_default();
+        profile.brain_bindings = vec!["model.slow-critic".to_string()];
+        profile.planner_brain_binding = Some("model.slow-critic".to_string());
+        profile.critic_brain_binding = Some("model.slow-critic".to_string());
+        profile.control_plane_policy.critic_timeout_secs = 0;
+        profile.timeout_secs = 5;
+
+        let handle = runtime
+            .start_task("shell:false".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert!(
+            handle
+                .final_output
+                .contains("critic review: investigate failure path")
+        );
+    }
+
+    #[tokio::test]
+    async fn max_critic_reviews_policy_forces_review_fallback_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = AgentProfile::coding_default();
+        profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Always;
+        profile.control_plane_policy.max_critic_reviews = 0;
+
+        let handle = runtime
+            .start_task("shell:printf 'review me\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "review follow-up");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnStarted {
+                actor: AgentRole::Critic,
+                ..
+            }
+        )));
     }
 
     #[tokio::test]

@@ -115,6 +115,25 @@ impl Default for ExecutionBudget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlPlanePolicy {
+    pub planner_timeout_secs: u64,
+    pub critic_timeout_secs: u64,
+    pub max_planner_rounds: u32,
+    pub max_critic_reviews: u32,
+}
+
+impl Default for ControlPlanePolicy {
+    fn default() -> Self {
+        Self {
+            planner_timeout_secs: 5,
+            critic_timeout_secs: 5,
+            max_planner_rounds: 12,
+            max_critic_reviews: 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum WorkerSpawnStrategy {
     Never,
     ToolCalls,
@@ -429,6 +448,8 @@ pub struct AgentProfile {
     pub name: String,
     pub role_policy: Vec<AgentRole>,
     pub sub_agent_policy: SubAgentPolicy,
+    #[serde(default)]
+    pub control_plane_policy: ControlPlanePolicy,
     pub planner_router_binding: String,
     pub tool_allowlist: Vec<String>,
     #[serde(default)]
@@ -449,6 +470,7 @@ impl AgentProfile {
             name: "coding-default".to_string(),
             role_policy: vec![AgentRole::Coordinator, AgentRole::Worker, AgentRole::Critic],
             sub_agent_policy: SubAgentPolicy::default(),
+            control_plane_policy: ControlPlanePolicy::default(),
             planner_router_binding: "model-backed".to_string(),
             tool_allowlist: vec![
                 "shell".to_string(),
@@ -481,6 +503,10 @@ impl AgentProfile {
                 worker_spawn_strategy: WorkerSpawnStrategy::Never,
                 critic_review_mode: CriticReviewMode::Never,
                 max_children_per_task: 0,
+            },
+            control_plane_policy: ControlPlanePolicy {
+                max_critic_reviews: 0,
+                ..ControlPlanePolicy::default()
             },
             planner_router_binding: "disabled".to_string(),
             tool_allowlist: Vec::new(),

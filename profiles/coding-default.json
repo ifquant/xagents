@@ -10,6 +10,12 @@
     "critic_review_mode": "OnFailure",
     "max_children_per_task": 2
   },
+  "control_plane_policy": {
+    "planner_timeout_secs": 5,
+    "critic_timeout_secs": 5,
+    "max_planner_rounds": 12,
+    "max_critic_reviews": 2
+  },
   "planner_router_binding": "model-backed",
   "planner_brain_binding": "model.stub",
   "critic_brain_binding": "model.stub",

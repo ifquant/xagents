@@ -9,6 +9,12 @@
     "critic_review_mode": "Never",
     "max_children_per_task": 0
   },
+  "control_plane_policy": {
+    "planner_timeout_secs": 5,
+    "critic_timeout_secs": 5,
+    "max_planner_rounds": 12,
+    "max_critic_reviews": 0
+  },
   "planner_router_binding": "disabled",
   "planner_brain_binding": null,
   "critic_brain_binding": null,
