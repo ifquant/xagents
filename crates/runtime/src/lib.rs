@@ -137,6 +137,7 @@ struct CoordinatorDecision {
     queue_update_action: Option<QueueUpdateAction>,
     control_plane_budget: ControlPlaneBudgetSnapshot,
     preplanned: bool,
+    consumed_planner_round: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -911,6 +912,7 @@ impl AgentRuntime {
                     queue_update_action: Some(QueueUpdateAction::Replace),
                     control_plane_budget,
                     preplanned: false,
+                    consumed_planner_round: true,
                 })
             }
             CoordinatorObservation::ResumedInput {
@@ -949,6 +951,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Resume),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: memory_packet.active_queue_preplanned.unwrap_or(false),
+                        consumed_planner_round: false,
                     });
                 }
                 let planner_request = Self::planner_context_packet(
@@ -1016,6 +1019,7 @@ impl AgentRuntime {
                     queue_update_action: Some(QueueUpdateAction::Replace),
                     control_plane_budget,
                     preplanned: false,
+                    consumed_planner_round: true,
                 })
             }
             CoordinatorObservation::ToolSuccess {
@@ -1046,6 +1050,7 @@ impl AgentRuntime {
                             queue_update_action: None,
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
+                            consumed_planner_round: false,
                         });
                     }
                 }
@@ -1096,6 +1101,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1122,6 +1128,7 @@ impl AgentRuntime {
                         queue_update_action: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: false,
                     });
                 }
 
@@ -1171,6 +1178,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1221,6 +1229,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1287,6 +1296,7 @@ impl AgentRuntime {
                         queue_update_action: Some(queue_update_action),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1336,6 +1346,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1369,6 +1380,7 @@ impl AgentRuntime {
                             queue_update_action: None,
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
+                            consumed_planner_round: false,
                         });
                     }
                     return None;
@@ -1422,6 +1434,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1455,6 +1468,7 @@ impl AgentRuntime {
                             queue_update_action: None,
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
+                            consumed_planner_round: false,
                         });
                     }
                     return None;
@@ -1508,6 +1522,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1566,6 +1581,7 @@ impl AgentRuntime {
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
+                        consumed_planner_round: true,
                     })
                 })
             }
@@ -1620,6 +1636,7 @@ impl AgentRuntime {
                     queue_update_action: Some(directive.action.clone()),
                     control_plane_budget: control_plane_budget.clone(),
                     preplanned: false,
+                    consumed_planner_round: false,
                 })
             }
         }
@@ -2997,6 +3014,7 @@ impl AgentRuntime {
                         .expect("planner decision should have a trace id"),
                     turn_index,
                     preplanned,
+                    consumed_planner_round: decision.consumed_planner_round,
                     request: decision
                         .planner_request
                         .clone()
@@ -3055,7 +3073,15 @@ impl AgentRuntime {
     fn count_prior_planner_rounds(events: &[ExecutionEvent]) -> u32 {
         events
             .iter()
-            .filter(|event| matches!(event, ExecutionEvent::PlannerDecisionRecorded { .. }))
+            .filter(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::PlannerDecisionRecorded {
+                        consumed_planner_round: true,
+                        ..
+                    }
+                )
+            })
             .count() as u32
     }
 
@@ -7333,6 +7359,66 @@ mod tests {
         assert_eq!(directive.action, QueueUpdateAction::Replace);
         assert_eq!(directive.steps[0].instruction, "knowledge:workspace layout");
         assert_eq!(directive.summary.as_deref(), Some("tool observed"));
+    }
+
+    #[test]
+    fn count_prior_planner_rounds_ignores_non_consuming_decisions() {
+        let planner_decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("model step".to_string()),
+            reason: "planner route".to_string(),
+            confidence: 0.9,
+            payload: json!({}),
+        };
+        let resume_decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("resume step".to_string()),
+            reason: "resume queue".to_string(),
+            confidence: 0.8,
+            payload: json!({}),
+        };
+        let budget = ControlPlaneBudgetSnapshot {
+            remaining_planner_rounds: 1,
+            remaining_critic_reviews: 1,
+            planner_timeout_secs: 5,
+            critic_timeout_secs: 5,
+        };
+        let events = vec![
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id: PlanningTraceId::new(),
+                turn_index: 1,
+                preplanned: false,
+                consumed_planner_round: true,
+                request: "initial".to_string(),
+                planning_artifact: PlanningArtifact {
+                    goal: "initial".to_string(),
+                    queue: TaskQueue { steps: Vec::new() },
+                    decision: planner_decision.clone(),
+                    done_condition: "done".to_string(),
+                    replan_reason: "initial route".to_string(),
+                },
+                decision: planner_decision,
+                control_plane_budget: budget.clone(),
+            },
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id: PlanningTraceId::new(),
+                turn_index: 2,
+                preplanned: true,
+                consumed_planner_round: false,
+                request: "continue".to_string(),
+                planning_artifact: PlanningArtifact {
+                    goal: "resume".to_string(),
+                    queue: TaskQueue { steps: Vec::new() },
+                    decision: resume_decision.clone(),
+                    done_condition: "done".to_string(),
+                    replan_reason: "resume".to_string(),
+                },
+                decision: resume_decision,
+                control_plane_budget: budget,
+            },
+        ];
+
+        assert_eq!(AgentRuntime::count_prior_planner_rounds(&events), 1);
     }
 
     #[tokio::test]

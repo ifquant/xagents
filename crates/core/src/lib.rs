@@ -627,6 +627,7 @@ pub enum ExecutionEvent {
         trace_id: PlanningTraceId,
         turn_index: u32,
         preplanned: bool,
+        consumed_planner_round: bool,
         request: String,
         planning_artifact: PlanningArtifact,
         decision: PlanDecision,

@@ -425,6 +425,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             decision,
             control_plane_budget,
             preplanned,
+            consumed_planner_round,
             ..
         } => (
             if *preplanned {
@@ -434,11 +435,12 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             },
             "PlannerDecisionRecorded",
             format!(
-                "path={:?} instruction={} confidence={:.2} reason={} {}",
+                "path={:?} instruction={} confidence={:.2} reason={} planner_round_consumed={} {}",
                 decision.path,
                 preview_option(decision.instruction.as_deref()),
                 decision.confidence,
                 preview_text(&decision.reason),
+                consumed_planner_round,
                 describe_control_plane_budget(control_plane_budget)
             ),
         ),
@@ -1516,6 +1518,7 @@ mod tests {
                     trace_id: trace_id.clone(),
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "look up docs".to_string(),
                     decision: xagents_core::PlanDecision {
                         path: xagents_core::PlannedExecutionPath::Knowledge,
@@ -1597,6 +1600,7 @@ mod tests {
                     trace_id: trace_id.clone(),
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "look up docs".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -1705,6 +1709,7 @@ mod tests {
                     trace_id: trace_id.clone(),
                     turn_index: 2,
                     preplanned: true,
+                    consumed_planner_round: true,
                     request: "deny".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Model,
@@ -1842,6 +1847,7 @@ mod tests {
                 trace_id: trace_id.clone(),
                 turn_index: 1,
                 preplanned: false,
+                consumed_planner_round: true,
                 request: "look up docs".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Knowledge,
@@ -1905,6 +1911,7 @@ mod tests {
                     trace_id: trace_id.clone(),
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "look up docs".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -1969,6 +1976,7 @@ mod tests {
                     trace_id: first_trace.clone(),
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "first".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -1990,6 +1998,7 @@ mod tests {
                     trace_id: second_trace.clone(),
                     turn_index: 2,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "second".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Action,
@@ -2107,6 +2116,7 @@ mod tests {
                 trace_id: first_trace.clone(),
                 turn_index: 1,
                 preplanned: false,
+                consumed_planner_round: true,
                 request: "look up docs".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Knowledge,
@@ -2138,6 +2148,7 @@ mod tests {
                 trace_id: second_trace.clone(),
                 turn_index: 1,
                 preplanned: false,
+                consumed_planner_round: true,
                 request: "run action".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Action,
@@ -2217,6 +2228,7 @@ mod tests {
                     trace_id: older_trace,
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "old".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2247,6 +2259,7 @@ mod tests {
                     trace_id: newer_trace,
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "new".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2388,6 +2401,7 @@ mod tests {
                         trace_id: trace_id.clone(),
                         turn_index: 1,
                         preplanned: false,
+                        consumed_planner_round: true,
                         request: trace_name.to_string(),
                         decision: PlanDecision {
                             path: path.clone(),
@@ -2486,6 +2500,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-baseline".to_string()),
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "baseline".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2523,6 +2538,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-current".to_string()),
                     turn_index: 1,
                     preplanned: false,
+                    consumed_planner_round: true,
                     request: "current".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Action,

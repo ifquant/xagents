@@ -219,6 +219,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - direct resume 产生的 `TaskQueueRecorded` 现在会显式使用 `QueueUpdateAction::Resume`，不再把“继续旧 queue”伪装成一次新的 `Replace`
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
 - `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，trace summary 也会记录 `resume_count`
+- `PlannerDecisionRecorded` 现在还会显式区分这次 decision 是否真的消耗了一轮 planner budget；direct resume 和 model follow-up 这类“有 artifact 但没走 planner router”的决策不会再污染后续 control-plane 预算
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示
 - 恢复后的自然语言输入现在会先重建一个 planner prompt，并通过 `PlannerPromptPrepared` 事件落盘
 - coordinator 现在会对部分恢复后的自然语言请求做轻量路由，例如转成 `search:`、`fs:*` 或基于上次输出生成 `shell:`
