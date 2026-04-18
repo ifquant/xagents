@@ -10,9 +10,9 @@ use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
-    CriticReviewObservation, DelegationMemoryEntry, DelegationRequest, DelegationResult,
-    DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest, Message,
-    MessageRole, ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision,
+    CriticReviewObservation, DelegationMemoryEntry, DelegationObservation, DelegationRequest,
+    DelegationResult, DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest,
+    Message, MessageRole, ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision,
     PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
     PlanningTraceId, QueueUpdateAction, ReviewObservation, SessionCompaction, SessionId,
     SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
@@ -86,6 +86,9 @@ enum CoordinatorObservation {
     },
     CriticReviewCompleted {
         observation: CriticReviewObservation,
+    },
+    DelegationCompleted {
+        observation: DelegationObservation,
     },
     ToolFailure {
         observation: ToolFailureObservation,
@@ -756,6 +759,9 @@ impl AgentRuntime {
             CoordinatorObservation::CriticReviewCompleted { observation } => {
                 PlannerObservation::CriticReview(observation.clone())
             }
+            CoordinatorObservation::DelegationCompleted { observation } => {
+                PlannerObservation::DelegationCompleted(observation.clone())
+            }
             CoordinatorObservation::ToolFailure { observation } => {
                 PlannerObservation::ToolFailure(observation.clone())
             }
@@ -1119,6 +1125,53 @@ impl AgentRuntime {
                             artifact.decision.confidence, artifact.decision.reason
                         ),
                         planner_request: Some(review_request),
+                        planner_artifact: Some(artifact),
+                        planning_trace_id: Some(planning_trace_id),
+                        queue_update_action: Some(QueueUpdateAction::Replace),
+                    })
+                })
+            }
+            CoordinatorObservation::DelegationCompleted { observation } => {
+                let delegation_request = Self::planner_context_packet(
+                    &observation.originating_request,
+                    Some(&observation.originating_request),
+                    PlannerObservation::DelegationCompleted(observation.clone()),
+                    None,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                );
+                let routed = self
+                    .planner_router
+                    .route_request(&delegation_request, None, profile, resolved_brains.as_ref())
+                    .await;
+                routed.and_then(|artifact| {
+                    let routed_prompt =
+                        Self::routed_prompt_from_artifact(&delegation_request, &artifact);
+                    if matches!(
+                        observation.status,
+                        DelegationStatus::Completed | DelegationStatus::Skipped
+                    ) && routed_prompt == observation.originating_request
+                    {
+                        return None;
+                    }
+                    let planning_trace_id = PlanningTraceId::new();
+                    Some(CoordinatorDecision {
+                        next_turn: Self::worker_turn_from_artifact(
+                            &delegation_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
+                        reason: format!(
+                            "replan after delegation {:?}; confidence={:.2}; reason={}",
+                            observation.status,
+                            artifact.decision.confidence,
+                            artifact.decision.reason
+                        ),
+                        planner_request: Some(delegation_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
@@ -1999,6 +2052,22 @@ impl AgentRuntime {
         }
     }
 
+    fn delegation_observation(
+        originating_request: &str,
+        request: &DelegationRequest,
+        result: &DelegationResult,
+    ) -> DelegationObservation {
+        DelegationObservation {
+            originating_request: originating_request.to_string(),
+            task_step_id: request.parent_step_id.clone(),
+            goal: request.goal.clone(),
+            expected_output: request.expected_output.clone(),
+            status: result.status.clone(),
+            summary: result.summary.clone(),
+            produced_output: result.produced_output.clone(),
+        }
+    }
+
     fn permission_denied_observation(
         originating_request: &str,
         tool_name: &str,
@@ -2044,6 +2113,9 @@ impl AgentRuntime {
                 PlannerObservation::CriticReview(observation) => {
                     return Some(observation.originating_request);
                 }
+                PlannerObservation::DelegationCompleted(observation) => {
+                    return Some(observation.originating_request);
+                }
                 PlannerObservation::PermissionDenied(observation) => {
                     return Some(observation.originating_request);
                 }
@@ -2070,6 +2142,12 @@ impl AgentRuntime {
             }
         }
         if let Ok(observation) = serde_json::from_str::<ReviewObservation>(replan_request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
+        if let Ok(observation) = serde_json::from_str::<DelegationObservation>(replan_request) {
             let original = observation.originating_request.trim();
             if !original.is_empty() {
                 return Some(original.to_string());
@@ -3056,6 +3134,7 @@ impl AgentRuntime {
                 let completion_result =
                     timeout(Duration::from_secs(profile.timeout_secs), completion).await;
                 let mut should_continue = false;
+                let mut delegation_follow_up: Option<CoordinatorTurn> = None;
                 let failed = match completion_result {
                     Ok(Ok(content)) => {
                         last_state = self
@@ -3089,19 +3168,30 @@ impl AgentRuntime {
                         if let Some(task_step_id) = &current_task_step_id
                             && let Some(request) = &delegation_request
                         {
+                            let result = Self::worker_delegation_result(
+                                DelegationStatus::Completed,
+                                format!("delegated step completed: {}", request.goal),
+                            );
                             self.persist_event(
                                 &session_id,
                                 &mut events,
                                 ExecutionEvent::DelegationCompleted {
                                     trace_id: planning_trace_id.clone(),
                                     task_step_id: task_step_id.clone(),
-                                    result: Self::worker_delegation_result(
-                                        DelegationStatus::Completed,
-                                        format!("delegated step completed: {}", request.goal),
-                                    ),
+                                    result: result.clone(),
                                 },
                             )
                             .await?;
+                            delegation_follow_up = Some(CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::DelegationCompleted {
+                                    observation: Self::delegation_observation(
+                                        &worker_source_request,
+                                        request,
+                                        &result,
+                                    ),
+                                },
+                            });
                         }
                         final_output = content;
                         let result_kind = match &worker_execution {
@@ -3126,6 +3216,26 @@ impl AgentRuntime {
                                         content: final_output.clone(),
                                     },
                                 }));
+                                should_continue = true;
+                            }
+                        } else if let Some(next_coord_turn) = delegation_follow_up.take() {
+                            if self
+                                .plan_next_turn(
+                                    &next_coord_turn,
+                                    &profile,
+                                    spawned_children,
+                                    turns_completed,
+                                    tool_calls_used,
+                                )
+                                .await
+                                .is_some()
+                            {
+                                turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
+                                should_continue = true;
+                            } else if let Some(next_turn) =
+                                Self::queue_follow_up_turn(&mut active_queue)
+                            {
+                                turn_queue.push_back(next_turn);
                                 should_continue = true;
                             }
                         } else if let Some(next_turn) =
@@ -3188,21 +3298,32 @@ impl AgentRuntime {
                             TaskStepStatus::Failed,
                         );
                         if let Some(task_step_id) = &current_task_step_id
-                            && delegation_request.is_some()
+                            && let Some(request) = &delegation_request
                         {
+                            let result = Self::worker_delegation_result(
+                                DelegationStatus::Failed,
+                                format!("delegated step failed: {error}"),
+                            );
                             self.persist_event(
                                 &session_id,
                                 &mut events,
                                 ExecutionEvent::DelegationCompleted {
                                     trace_id: planning_trace_id.clone(),
                                     task_step_id: task_step_id.clone(),
-                                    result: Self::worker_delegation_result(
-                                        DelegationStatus::Failed,
-                                        format!("delegated step failed: {error}"),
-                                    ),
+                                    result: result.clone(),
                                 },
                             )
                             .await?;
+                            delegation_follow_up = Some(CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::DelegationCompleted {
+                                    observation: Self::delegation_observation(
+                                        &worker_source_request,
+                                        request,
+                                        &result,
+                                    ),
+                                },
+                            });
                         }
                         final_output = format!("brain execution failed: {error}");
                         true
@@ -3214,24 +3335,50 @@ impl AgentRuntime {
                             TaskStepStatus::Failed,
                         );
                         if let Some(task_step_id) = &current_task_step_id
-                            && delegation_request.is_some()
+                            && let Some(request) = &delegation_request
                         {
+                            let result = Self::worker_delegation_result(
+                                DelegationStatus::Failed,
+                                "delegated step timed out".to_string(),
+                            );
                             self.persist_event(
                                 &session_id,
                                 &mut events,
                                 ExecutionEvent::DelegationCompleted {
                                     trace_id: planning_trace_id.clone(),
                                     task_step_id: task_step_id.clone(),
-                                    result: Self::worker_delegation_result(
-                                        DelegationStatus::Failed,
-                                        "delegated step timed out".to_string(),
-                                    ),
+                                    result: result.clone(),
                                 },
                             )
                             .await?;
+                            delegation_follow_up = Some(CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::DelegationCompleted {
+                                    observation: Self::delegation_observation(
+                                        &worker_source_request,
+                                        request,
+                                        &result,
+                                    ),
+                                },
+                            });
                         }
                         final_output = "brain execution timed out".to_string();
-                        if matches!(
+                        if let Some(next_coord_turn) = delegation_follow_up.take() {
+                            if self
+                                .plan_next_turn(
+                                    &next_coord_turn,
+                                    &profile,
+                                    spawned_children,
+                                    turns_completed,
+                                    tool_calls_used,
+                                )
+                                .await
+                                .is_some()
+                            {
+                                turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
+                                should_continue = true;
+                            }
+                        } else if matches!(
                             profile.sub_agent_policy.critic_review_mode,
                             CriticReviewMode::Never
                         ) {
@@ -3269,6 +3416,24 @@ impl AgentRuntime {
                     }
                 };
                 if failed
+                    && !should_continue
+                    && let Some(next_coord_turn) = delegation_follow_up.take()
+                    && self
+                        .plan_next_turn(
+                            &next_coord_turn,
+                            &profile,
+                            spawned_children,
+                            turns_completed,
+                            tool_calls_used,
+                        )
+                        .await
+                        .is_some()
+                {
+                    turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
+                    should_continue = true;
+                }
+                if failed
+                    && !should_continue
                     && matches!(
                         profile.sub_agent_policy.critic_review_mode,
                         CriticReviewMode::OnFailure | CriticReviewMode::Always
@@ -3986,6 +4151,7 @@ mod tests {
     struct MixedQueuePlannerRouter;
     struct ResumeQueueGuardRouter;
     struct DelegatingModelStepRouter;
+    struct DelegationReplanningRouter;
 
     #[derive(Default)]
     struct ReplanningTestRouter {
@@ -4367,6 +4533,57 @@ mod tests {
                     "delegate model step",
                     1.0,
                     json!({ "source": "delegating-model-step" }),
+                ),
+                done_condition: "queue exhausted".to_string(),
+                replan_reason: "initial delegating queue".to_string(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PlannerRouter for DelegationReplanningRouter {
+        async fn route_request(
+            &self,
+            request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
+        ) -> Option<PlanningArtifact> {
+            let packet = serde_json::from_str::<PlannerContextPacket>(request).ok();
+            let observation = packet.as_ref().map(|packet| &packet.observation);
+            if matches!(
+                observation,
+                Some(PlannerObservation::DelegationCompleted(observation))
+                    if observation.status == DelegationStatus::Completed
+                        && observation.originating_request == "delegate this model step"
+            ) {
+                return Some(test_artifact(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'delegation follow-up\\n'".to_string()),
+                    "test delegation replanning route",
+                ));
+            }
+            if AgentRuntime::is_external_result_follow_up(request) {
+                return None;
+            }
+            let step = TaskStep {
+                id: TaskStepId::new(),
+                kind: TaskStepKind::Model,
+                instruction: "summarize delegated work".to_string(),
+                status: TaskStepStatus::Planned,
+                delegatable: true,
+            };
+            Some(PlanningArtifact {
+                goal: "delegate a model step".to_string(),
+                queue: TaskQueue {
+                    steps: vec![step.clone()],
+                },
+                decision: AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Model,
+                    Some(step.instruction.clone()),
+                    "delegate model step with replanning",
+                    1.0,
+                    json!({ "source": "delegation-replanning-test" }),
                 ),
                 done_condition: "queue exhausted".to_string(),
                 replan_reason: "initial delegating queue".to_string(),
@@ -4904,6 +5121,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegation_completion_can_trigger_replanning() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(DelegationReplanningRouter));
+
+        let handle = runtime
+            .start_task(
+                "delegate this model step".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "delegation follow-up");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded { observation, .. }
+                if matches!(
+                    observation,
+                    PlannerObservation::DelegationCompleted(observation)
+                        if observation.originating_request == "delegate this model step"
+                            && observation.status == DelegationStatus::Completed
+                )
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { planning_artifact, .. }
+                if planning_artifact.decision.reason == "test delegation replanning route"
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("delegation follow-up")
+        )));
+    }
+
+    #[tokio::test]
     async fn knowledge_prompt_uses_bound_knowledge_provider() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -4943,8 +5208,12 @@ mod tests {
                 .final_output
                 .contains("model provider placeholder for coding-default")
         );
-        assert!(handle.final_output.contains("\"ExternalResult\""));
-        assert!(handle.final_output.contains("\"kind\":\"knowledge\""));
+        assert!(handle.final_output.contains("\"DelegationCompleted\""));
+        assert!(
+            handle
+                .final_output
+                .contains("execute delegated step `knowledge:workspace layout`")
+        );
         assert!(
             handle
                 .final_output

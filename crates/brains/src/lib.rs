@@ -4,10 +4,10 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
-    AgentProfile, CriticReviewObservation, ExternalObservationRequest, Message, MessageRole,
-    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    PlannerObservation, PlanningArtifact, ReviewObservation, TaskQueue, TaskStep, TaskStepId,
-    TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
+    AgentProfile, CriticReviewObservation, DelegationObservation, ExternalObservationRequest,
+    Message, MessageRole, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
+    PlannerContextPacket, PlannerObservation, PlanningArtifact, ReviewObservation, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -251,11 +251,13 @@ impl NullBrainProvider {
 
         if (serde_json::from_str::<ToolFailureObservation>(normalized).is_ok()
             || serde_json::from_str::<ReviewObservation>(normalized).is_ok()
+            || serde_json::from_str::<DelegationObservation>(normalized).is_ok()
             || serde_json::from_str::<PermissionDeniedObservation>(normalized).is_ok()
             || matches!(
                 observation,
                 Some(PlannerObservation::ToolFailure(_))
                     | Some(PlannerObservation::ReviewRequest(_))
+                    | Some(PlannerObservation::DelegationCompleted(_))
                     | Some(PlannerObservation::PermissionDenied(_))
             ))
             && has_model
@@ -517,6 +519,9 @@ impl NullBrainProvider {
                 PlannerObservation::CriticReview(observation) => {
                     return Some(observation.originating_request);
                 }
+                PlannerObservation::DelegationCompleted(observation) => {
+                    return Some(observation.originating_request);
+                }
                 PlannerObservation::PermissionDenied(observation) => {
                     return Some(observation.originating_request);
                 }
@@ -542,6 +547,12 @@ impl NullBrainProvider {
             }
         }
         if let Ok(observation) = serde_json::from_str::<ReviewObservation>(request) {
+            let original = observation.originating_request.trim();
+            if !original.is_empty() {
+                return Some(original.to_string());
+            }
+        }
+        if let Ok(observation) = serde_json::from_str::<DelegationObservation>(request) {
             let original = observation.originating_request.trim();
             if !original.is_empty() {
                 return Some(original.to_string());
@@ -578,9 +589,9 @@ impl NullBrainProvider {
 mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
-        AgentProfile, CriticReviewObservation, ExternalObservationRequest,
+        AgentProfile, CriticReviewObservation, DelegationObservation, ExternalObservationRequest,
         PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket,
-        PlannerObservation, PlanningArtifact, ReviewObservation, TimeoutObservation,
+        PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId, TimeoutObservation,
         ToolFailureObservation,
     };
 
@@ -697,6 +708,27 @@ mod tests {
             &serde_json::to_string(&ReviewObservation {
                 originating_request: "inspect workspace".to_string(),
                 review_reason: "review successful worker turn".to_string(),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ));
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_understands_structured_delegation_observation() {
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&DelegationObservation {
+                originating_request: "summarize delegated work".to_string(),
+                task_step_id: TaskStepId("step-1".to_string()),
+                goal: "execute delegated step `summarize delegated work`".to_string(),
+                expected_output: "delegated step result".to_string(),
+                status: xagents_core::DelegationStatus::Completed,
+                summary: "delegated step completed".to_string(),
+                produced_output: Some("delegated step completed".to_string()),
             })
             .expect("serialize observation"),
             &AgentProfile::coding_default(),

@@ -233,6 +233,7 @@ pub enum PlannerObservation {
     ToolFailure(ToolFailureObservation),
     ReviewRequest(ReviewObservation),
     CriticReview(CriticReviewObservation),
+    DelegationCompleted(DelegationObservation),
     PermissionDenied(PermissionDeniedObservation),
     Timeout(TimeoutObservation),
 }
@@ -288,6 +289,17 @@ pub struct ReviewObservation {
 pub struct CriticReviewObservation {
     pub originating_request: String,
     pub critique: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationObservation {
+    pub originating_request: String,
+    pub task_step_id: TaskStepId,
+    pub goal: String,
+    pub expected_output: String,
+    pub status: DelegationStatus,
+    pub summary: String,
+    pub produced_output: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -865,6 +877,23 @@ mod tests {
 
         let json = serde_json::to_string(&observation).expect("serialize");
         let decoded: CriticReviewObservation = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn delegation_observation_round_trips() {
+        let observation = DelegationObservation {
+            originating_request: "summarize delegated work".to_string(),
+            task_step_id: TaskStepId("step-1".to_string()),
+            goal: "execute delegated step `summarize delegated work`".to_string(),
+            expected_output: "delegated step result".to_string(),
+            status: DelegationStatus::Completed,
+            summary: "delegated step completed".to_string(),
+            produced_output: Some("delegated step completed".to_string()),
+        };
+
+        let json = serde_json::to_string(&observation).expect("serialize");
+        let decoded: DelegationObservation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, observation);
     }
 

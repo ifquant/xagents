@@ -598,6 +598,13 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&review.originating_request),
             preview_text(&review.critique)
         ),
+        PlannerObservation::DelegationCompleted(observation) => format!(
+            "delegation_completed request={} goal={} status={:?} summary={}",
+            preview_text(&observation.originating_request),
+            preview_text(&observation.goal),
+            observation.status,
+            preview_text(&observation.summary)
+        ),
         PlannerObservation::PermissionDenied(denied) => format!(
             "permission_denied request={} tool={} reason={}",
             preview_text(&denied.originating_request),

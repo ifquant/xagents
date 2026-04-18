@@ -265,7 +265,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `critic_review_mode`
 - `max_children_per_task`
 
-另外，queue 中被标记为 `delegatable` 的非 tool step 现在会显式进入 delegation contract：runtime 会记录 `DelegationRequested` / `DelegationCompleted`，并生成一个 child `Worker` 的 `AgentSpawned` 事件；当前这仍是可审计 delegation，而不是独立 child session 生命周期。
+另外，queue 中被标记为 `delegatable` 的非 tool step 现在会显式进入 delegation contract：runtime 会记录 `DelegationRequested` / `DelegationCompleted`，并生成一个 child `Worker` 的 `AgentSpawned` 事件；delegation 完成后，这个结果还会继续被收成 typed observation 回流给 planner。当前这仍然不是独立 child session 生命周期。
 
 也就是说，profile 现在可以直接声明：
 
@@ -502,10 +502,13 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 - `ToolFailureObservation`
 - `ReviewObservation`
+- `DelegationObservation`
 
 当 profile 不要求 `critic` 审查时，runtime 现在也会尝试把 `ToolFailureObservation` 重新交给 planner 做一次 failure-aware follow-up，而不是默认直接停在失败分支。
 
 同样地，当 profile 要求 review，但 `critic` 因为 child budget / depth 约束无法参与时，`ReviewObservation` 现在也会回落到 planner follow-up，而不是被静默丢掉。
+
+对于 delegation，runtime 现在也会在 child step 完成后把 `DelegationCompleted` 进一步包装成 `DelegationObservation`，再走一次 delegation-aware follow-up。这样 parent queue 的下一步不再只能依赖 memory/history，而是可以直接建立在刚刚完成的 delegation result 上。
 
 对于 `permission deny`，runtime 现在也会在 planner 给得出恢复动作时继续走 deny-aware follow-up，而不是把审批拒绝一律当成硬终止。
 
