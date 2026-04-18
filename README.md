@@ -221,6 +221,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，trace summary 也会记录 `resume_count`
 - `PlannerDecisionRecorded` 现在还会显式区分这次 decision 是否真的消耗了一轮 planner budget；direct resume 和 model follow-up 这类“有 artifact 但没走 planner router”的决策不会再污染后续 control-plane 预算
 - `PlanningTraceSummary` 和跨 session aggregate 现在也会记录 `planner_rounds_consumed`，所以 trace 列表和全局搜索都能直接看出哪些 traces 真正花掉了 planner budget
+- `xagents trace` / `xagents trace-search` 现在还支持按 `planner_rounds_consumed` 做最小过滤和排序，可以直接筛出“零成本 continuation”与“高 planner 成本”的 traces
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示
 - 恢复后的自然语言输入现在会先重建一个 planner prompt，并通过 `PlannerPromptPrepared` 事件落盘
 - coordinator 现在会对部分恢复后的自然语言请求做轻量路由，例如转成 `search:`、`fs:*` 或基于上次输出生成 `shell:`

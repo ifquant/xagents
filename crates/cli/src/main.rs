@@ -52,6 +52,10 @@ enum Commands {
         #[arg(long)]
         outcome: Option<String>,
         #[arg(long)]
+        planner_rounds_consumed_min: Option<usize>,
+        #[arg(long)]
+        planner_rounds_consumed_max: Option<usize>,
+        #[arg(long)]
         updated_after_ns: Option<u128>,
         #[arg(long)]
         updated_before_ns: Option<u128>,
@@ -73,6 +77,10 @@ enum Commands {
         path: Option<TracePathFilter>,
         #[arg(long)]
         outcome: Option<String>,
+        #[arg(long)]
+        planner_rounds_consumed_min: Option<usize>,
+        #[arg(long)]
+        planner_rounds_consumed_max: Option<usize>,
         #[arg(long)]
         updated_after_ns: Option<u128>,
         #[arg(long)]
@@ -109,6 +117,7 @@ enum TracePathFilter {
 enum CliTraceSort {
     Recent,
     Events,
+    PlannerRoundsConsumed,
     TraceId,
 }
 
@@ -192,6 +201,8 @@ async fn main() -> Result<()> {
             trace_id,
             path,
             outcome,
+            planner_rounds_consumed_min,
+            planner_rounds_consumed_max,
             updated_after_ns,
             updated_before_ns,
             group_by,
@@ -214,6 +225,8 @@ async fn main() -> Result<()> {
                 let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
                     outcome,
+                    planner_rounds_consumed_min,
+                    planner_rounds_consumed_max,
                     updated_after_ns,
                     updated_before_ns,
                     compare_updated_after_ns: None,
@@ -235,6 +248,8 @@ async fn main() -> Result<()> {
         Commands::TraceSearch {
             path,
             outcome,
+            planner_rounds_consumed_min,
+            planner_rounds_consumed_max,
             updated_after_ns,
             updated_before_ns,
             compare_updated_after_ns,
@@ -251,6 +266,8 @@ async fn main() -> Result<()> {
                 .search_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
                     outcome,
+                    planner_rounds_consumed_min,
+                    planner_rounds_consumed_max,
                     updated_after_ns,
                     updated_before_ns,
                     compare_updated_after_ns,
@@ -448,6 +465,7 @@ impl From<CliTraceSort> for PlanningTraceSort {
         match value {
             CliTraceSort::Recent => PlanningTraceSort::Recent,
             CliTraceSort::Events => PlanningTraceSort::Events,
+            CliTraceSort::PlannerRoundsConsumed => PlanningTraceSort::PlannerRoundsConsumed,
             CliTraceSort::TraceId => PlanningTraceSort::TraceId,
         }
     }

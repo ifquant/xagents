@@ -82,6 +82,7 @@ pub struct PlanningTraceSummary {
 pub enum PlanningTraceSort {
     Recent,
     Events,
+    PlannerRoundsConsumed,
     TraceId,
 }
 
@@ -89,6 +90,8 @@ pub enum PlanningTraceSort {
 pub struct PlanningTraceQuery {
     pub path: Option<PlannedExecutionPath>,
     pub outcome: Option<String>,
+    pub planner_rounds_consumed_min: Option<usize>,
+    pub planner_rounds_consumed_max: Option<usize>,
     pub updated_after_ns: Option<u128>,
     pub updated_before_ns: Option<u128>,
     pub compare_updated_after_ns: Option<u128>,
@@ -1220,11 +1223,22 @@ fn trace_matches_query(
         .outcome
         .as_deref()
         .is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
+    let planner_rounds_min_matches = query
+        .planner_rounds_consumed_min
+        .is_none_or(|expected| trace.planner_rounds_consumed >= expected);
+    let planner_rounds_max_matches = query
+        .planner_rounds_consumed_max
+        .is_none_or(|expected| trace.planner_rounds_consumed <= expected);
     let updated_after_matches =
         updated_after_ns.is_none_or(|expected| trace.last_updated_at_ns >= expected);
     let updated_before_matches =
         updated_before_ns.is_none_or(|expected| trace.last_updated_at_ns <= expected);
-    path_matches && outcome_matches && updated_after_matches && updated_before_matches
+    path_matches
+        && outcome_matches
+        && planner_rounds_min_matches
+        && planner_rounds_max_matches
+        && updated_after_matches
+        && updated_before_matches
 }
 
 fn sort_trace_summaries(traces: &mut [PlanningTraceSummary], sort: &PlanningTraceSort) {
@@ -1239,6 +1253,13 @@ fn sort_trace_summaries(traces: &mut [PlanningTraceSummary], sort: &PlanningTrac
             right
                 .event_count
                 .cmp(&left.event_count)
+                .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
+        }),
+        PlanningTraceSort::PlannerRoundsConsumed => traces.sort_by(|left, right| {
+            right
+                .planner_rounds_consumed
+                .cmp(&left.planner_rounds_consumed)
+                .then_with(|| right.last_updated_at_ns.cmp(&left.last_updated_at_ns))
                 .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
         }),
         PlanningTraceSort::TraceId => {
@@ -1262,6 +1283,20 @@ fn sort_global_trace_summaries(traces: &mut [SessionTraceSummary], sort: &Planni
                 .trace
                 .event_count
                 .cmp(&left.trace.event_count)
+                .then_with(|| right.session_id.0.cmp(&left.session_id.0))
+                .then_with(|| left.trace.trace_id.0.cmp(&right.trace.trace_id.0))
+        }),
+        PlanningTraceSort::PlannerRoundsConsumed => traces.sort_by(|left, right| {
+            right
+                .trace
+                .planner_rounds_consumed
+                .cmp(&left.trace.planner_rounds_consumed)
+                .then_with(|| {
+                    right
+                        .trace
+                        .last_updated_at_ns
+                        .cmp(&left.trace.last_updated_at_ns)
+                })
                 .then_with(|| right.session_id.0.cmp(&left.session_id.0))
                 .then_with(|| left.trace.trace_id.0.cmp(&right.trace.trace_id.0))
         }),
@@ -2112,6 +2147,8 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: Some(PlannedExecutionPath::Knowledge),
             outcome: Some("message_merged".to_string()),
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -2127,6 +2164,77 @@ mod tests {
         assert_eq!(result.total, 2);
         assert_eq!(result.returned, 1);
         assert_eq!(result.traces[0].trace_id.0, "trace-003");
+    }
+
+    #[test]
+    fn session_trace_query_filters_and_sorts_by_planner_rounds_consumed() {
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-001".to_string()),
+                    request: Some("light".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    planner_rounds_consumed: 0,
+                    event_count: 2,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-002".to_string()),
+                    request: Some("medium".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    planner_rounds_consumed: 1,
+                    event_count: 4,
+                    last_updated_at_ns: 20,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-003".to_string()),
+                    request: Some("heavy".to_string()),
+                    path: Some(PlannedExecutionPath::Action),
+                    instruction: None,
+                    outcome: Some("tool_failed".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    planner_rounds_consumed: 3,
+                    event_count: 6,
+                    last_updated_at_ns: 30,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            outcome: None,
+            planner_rounds_consumed_min: Some(1),
+            planner_rounds_consumed_max: Some(3),
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            sort: PlanningTraceSort::PlannerRoundsConsumed,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(result.total, 2);
+        assert_eq!(result.returned, 2);
+        assert_eq!(result.traces[0].trace_id.0, "trace-003");
+        assert_eq!(result.traces[1].trace_id.0, "trace-002");
     }
 
     #[tokio::test]
@@ -2206,6 +2314,8 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: Some("message_merged".to_string()),
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -2312,6 +2422,8 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -2372,6 +2484,8 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
             outcome: None,
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
             updated_after_ns: Some(200),
             updated_before_ns: Some(400),
             compare_updated_after_ns: None,
@@ -2480,6 +2594,8 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: None,
                 outcome: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -2602,6 +2718,8 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: None,
                 outcome: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
                 updated_after_ns: Some(current_ns.saturating_sub(1)),
                 updated_before_ns: Some(current_ns + 1),
                 compare_updated_after_ns: Some(baseline_ns.saturating_sub(1)),
