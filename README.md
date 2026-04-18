@@ -251,6 +251,14 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 这意味着 runtime 不再只依赖把 provider 输出 stringify 后再反解析控制语义；`model / knowledge / action` 三条 brain path 现在都具备正式的 provider-to-runtime continuation contract。
 
+最新一轮里，`ModelResponse` 也不再只是“普通 completion + 可选 follow-up directive”：
+
+- planner mode 会返回 typed `PlannerArtifact`
+- critic mode 会返回 typed `CriticReview`
+- 普通 worker model path 仍然走普通 `Completion`
+
+因此 planner router 和 critic review 现在优先消费显式 mode-specific payload，而不是继续把 model provider 当成“返回一段字符串，再由 runtime 猜它是不是 planner/critic 输出”。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：

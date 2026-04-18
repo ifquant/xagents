@@ -9,6 +9,7 @@ use tokio::time::{Duration, timeout};
 use tracing::instrument;
 use xagents_brains::{
     ActionResponse, BrainProviders, BrainRegistry, KnowledgeResponse, ModelResponse,
+    ModelResponseKind,
 };
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
@@ -606,23 +607,26 @@ impl PlannerRouter for ModelBackedPlannerRouter {
             },
         ];
         let completion = model_provider.complete(&messages, profile).await.ok()?;
-        serde_json::from_str::<PlanningArtifact>(&completion.content)
-            .ok()
-            .or_else(|| {
-                serde_json::from_str::<PlanDecision>(&completion.content)
-                    .ok()
-                    .map(|decision| {
-                        AgentRuntime::planning_artifact(
-                            logical_request.clone(),
-                            decision.path.clone(),
-                            decision.instruction.clone(),
-                            decision.reason.clone(),
-                            decision.confidence,
-                            decision.payload.clone(),
-                            "model-backed fallback artifact",
-                        )
-                    })
-            })
+        match completion.kind {
+            ModelResponseKind::PlannerArtifact(artifact) => Some(artifact),
+            _ => serde_json::from_str::<PlanningArtifact>(&completion.content)
+                .ok()
+                .or_else(|| {
+                    serde_json::from_str::<PlanDecision>(&completion.content)
+                        .ok()
+                        .map(|decision| {
+                            AgentRuntime::planning_artifact(
+                                logical_request.clone(),
+                                decision.path.clone(),
+                                decision.instruction.clone(),
+                                decision.reason.clone(),
+                                decision.confidence,
+                                decision.payload.clone(),
+                                "model-backed fallback artifact",
+                            )
+                        })
+                }),
+        }
     }
 }
 
@@ -2650,10 +2654,13 @@ impl AgentRuntime {
                 profile.name
             )
         })?;
-        model_provider
+        let response = model_provider
             .complete(&Self::critic_messages(prompt), profile)
-            .await
-            .map(|response| response.content)
+            .await?;
+        Ok(match response.kind {
+            ModelResponseKind::CriticReview { critique } => critique,
+            _ => response.content,
+        })
     }
 
     #[instrument(skip(self, profile))]
@@ -4342,6 +4349,8 @@ mod tests {
 
     struct FollowUpDirectiveModelProvider;
     struct AppendFollowUpDirectiveModelProvider;
+    struct TypedPlannerArtifactModelProvider;
+    struct TypedCriticReviewModelProvider;
     struct DirectiveActionProvider;
     struct DirectiveKnowledgeProvider;
 
@@ -4388,6 +4397,7 @@ mod tests {
                         }],
                         summary: Some("observed tool output".to_string()),
                     }),
+                    kind: ModelResponseKind::Completion,
                 })
             } else {
                 Ok(ModelResponse::new("plain model answer"))
@@ -4422,10 +4432,47 @@ mod tests {
                         }],
                         summary: Some("append after observation".to_string()),
                     }),
+                    kind: ModelResponseKind::Completion,
                 })
             } else {
                 Ok(ModelResponse::new("plain model answer"))
             }
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for TypedPlannerArtifactModelProvider {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _profile: &AgentProfile,
+        ) -> Result<ModelResponse> {
+            Ok(ModelResponse {
+                content: "not-json".to_string(),
+                follow_up_directive: None,
+                kind: ModelResponseKind::PlannerArtifact(test_artifact(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'typed planner artifact\\n'".to_string()),
+                    "typed planner artifact route",
+                )),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for TypedCriticReviewModelProvider {
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _profile: &AgentProfile,
+        ) -> Result<ModelResponse> {
+            Ok(ModelResponse {
+                content: "not-a-critique".to_string(),
+                follow_up_directive: None,
+                kind: ModelResponseKind::CriticReview {
+                    critique: "typed critic review".to_string(),
+                },
+            })
         }
     }
 
@@ -6311,6 +6358,59 @@ mod tests {
             decision.decision.instruction.as_deref(),
             Some("shell:exit 1")
         );
+    }
+
+    #[tokio::test]
+    async fn model_backed_router_prefers_typed_planner_artifact_response() {
+        let mut registry = BrainRegistry::default();
+        registry.register_model("model.typed-planner", || {
+            Arc::new(TypedPlannerArtifactModelProvider)
+        });
+        let profile = AgentProfile {
+            brain_bindings: vec!["model.typed-planner".to_string()],
+            ..AgentProfile::coding_default()
+        };
+        let brains = registry
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let router = ModelBackedPlannerRouter;
+
+        let decision = router
+            .route_request("summarize workspace", None, &profile, Some(&brains))
+            .await
+            .expect("route typed planner artifact");
+
+        assert_eq!(decision.decision.path, PlannedExecutionPath::Tool);
+        assert_eq!(
+            decision.decision.instruction.as_deref(),
+            Some("shell:printf 'typed planner artifact\\n'")
+        );
+    }
+
+    #[tokio::test]
+    async fn critic_review_prefers_typed_critic_response() {
+        let dir = tempdir().expect("tempdir");
+        let mut brain_registry = BrainRegistry::default();
+        brain_registry.register_model("model.typed-critic", || {
+            Arc::new(TypedCriticReviewModelProvider)
+        });
+        let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
+        let mut profile = AgentProfile::coding_default();
+        profile.brain_bindings = vec!["model.typed-critic".to_string()];
+
+        let critique = runtime
+            .execute_critic_review(
+                &profile,
+                &runtime
+                    .brain_registry
+                    .resolve_for_profile(&profile)
+                    .expect("resolve brains"),
+                "shell:false",
+            )
+            .await
+            .expect("critic review");
+
+        assert_eq!(critique, "typed critic review");
     }
 
     #[tokio::test]

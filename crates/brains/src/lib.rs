@@ -44,9 +44,17 @@ impl ActionResponse {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ModelResponseKind {
+    Completion,
+    PlannerArtifact(PlanningArtifact),
+    CriticReview { critique: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelResponse {
     pub content: String,
     pub follow_up_directive: Option<ModelFollowUpDirective>,
+    pub kind: ModelResponseKind,
 }
 
 impl ModelResponse {
@@ -55,6 +63,25 @@ impl ModelResponse {
         Self {
             content: content.into(),
             follow_up_directive: None,
+            kind: ModelResponseKind::Completion,
+        }
+    }
+
+    pub fn planner_artifact(artifact: &PlanningArtifact) -> Result<Self> {
+        Ok(Self {
+            content: serde_json::to_string(artifact)?,
+            follow_up_directive: None,
+            kind: ModelResponseKind::PlannerArtifact(artifact.clone()),
+        })
+    }
+
+    #[must_use]
+    pub fn critic_review(critique: impl Into<String>) -> Self {
+        let critique = critique.into();
+        Self {
+            content: critique.clone(),
+            follow_up_directive: None,
+            kind: ModelResponseKind::CriticReview { critique },
         }
     }
 }
@@ -216,15 +243,13 @@ impl ModelProvider for NullBrainProvider {
             .unwrap_or("none");
 
         if planner_context.starts_with("planner router mode: model-backed") {
-            return Ok(ModelResponse::new(Self::planner_route(
-                planner_context,
-                last_user_message,
-                profile,
-            )));
+            return ModelResponse::planner_artifact(&serde_json::from_str::<PlanningArtifact>(
+                &Self::planner_route(planner_context, last_user_message, profile),
+            )?);
         }
 
         if planner_context.starts_with("critic review mode:") {
-            return Ok(ModelResponse::new(format!(
+            return Ok(ModelResponse::critic_review(format!(
                 "critic review placeholder for {} | request: {}",
                 profile.name, last_user_message
             )));
@@ -801,9 +826,9 @@ mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
         AgentProfile, CriticReviewObservation, DelegationObservation, ExternalObservationRequest,
-        PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket,
-        PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId, TaskStepKind,
-        TimeoutObservation, ToolFailureObservation,
+        Message, MessageRole, PermissionDeniedObservation, PlannedExecutionPath,
+        PlannerContextPacket, PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId,
+        TaskStepKind, TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -1195,5 +1220,61 @@ mod tests {
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
+    }
+
+    #[tokio::test]
+    async fn null_brain_provider_returns_typed_planner_artifact_response() {
+        let provider = NullBrainProvider;
+        let response = <NullBrainProvider as super::ModelProvider>::complete(
+            &provider,
+            &[
+                Message {
+                    role: MessageRole::System,
+                    content: "planner router mode: model-backed".to_string(),
+                },
+                Message {
+                    role: MessageRole::User,
+                    content: "look up workspace layout".to_string(),
+                },
+            ],
+            &AgentProfile::coding_default(),
+        )
+        .await
+        .expect("planner completion");
+
+        match response.kind {
+            super::ModelResponseKind::PlannerArtifact(artifact) => {
+                assert_eq!(artifact.decision.path, PlannedExecutionPath::Model);
+            }
+            other => panic!("expected planner artifact response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn null_brain_provider_returns_typed_critic_review_response() {
+        let provider = NullBrainProvider;
+        let response = <NullBrainProvider as super::ModelProvider>::complete(
+            &provider,
+            &[
+                Message {
+                    role: MessageRole::System,
+                    content: "critic review mode: review the request".to_string(),
+                },
+                Message {
+                    role: MessageRole::User,
+                    content: "shell:false".to_string(),
+                },
+            ],
+            &AgentProfile::coding_default(),
+        )
+        .await
+        .expect("critic completion");
+
+        match response.kind {
+            super::ModelResponseKind::CriticReview { critique } => {
+                assert!(critique.contains("critic review placeholder"));
+            }
+            other => panic!("expected critic review response, got {other:?}"),
+        }
     }
 }
