@@ -362,12 +362,9 @@ impl NullBrainProvider {
             .unwrap_or_else(|| request.trim());
         let lower = normalized.to_ascii_lowercase();
         let observation = packet.as_ref().map(|packet| &packet.observation);
-        let should_frontload_follow_up = packet.as_ref().is_some_and(|packet| {
-            matches!(
-                packet.observation,
-                PlannerObservation::InitialInput | PlannerObservation::ResumedInput { .. }
-            ) && packet.control_plane_budget.remaining_planner_rounds <= 1
-        });
+        let should_frontload_follow_up = packet
+            .as_ref()
+            .is_some_and(|packet| packet.control_plane_budget.remaining_planner_rounds <= 1);
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -487,6 +484,14 @@ impl NullBrainProvider {
                 DelegationResultKind::KnowledgeResult | DelegationResultKind::ActionResult
             ) && has_model
             {
+                if should_frontload_follow_up {
+                    return Self::serialize_frontloaded_control_follow_up_artifact(
+                        request,
+                        &observation.originating_request,
+                        "integrate the delegated result and finish the task",
+                        "delegation-result-merge",
+                    );
+                }
                 return Self::serialize_planning_artifact(PlanningArtifact {
                     goal: observation.originating_request.clone(),
                     queue: TaskQueue {
@@ -528,6 +533,16 @@ impl NullBrainProvider {
             ))
             && has_model
         {
+            if should_frontload_follow_up {
+                let original_request = Self::replan_original_request(request)
+                    .unwrap_or_else(|| normalized.to_string());
+                return Self::serialize_frontloaded_control_follow_up_artifact(
+                    request,
+                    &original_request,
+                    "finish the control-path recovery",
+                    "control-follow-up",
+                );
+            }
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: None,
@@ -541,6 +556,16 @@ impl NullBrainProvider {
             || matches!(observation, Some(PlannerObservation::Timeout(_))))
             && has_model
         {
+            if should_frontload_follow_up {
+                let original_request = Self::replan_original_request(request)
+                    .unwrap_or_else(|| normalized.to_string());
+                return Self::serialize_frontloaded_control_follow_up_artifact(
+                    request,
+                    &original_request,
+                    "recover from the timeout and finish the task",
+                    "timeout-follow-up",
+                );
+            }
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: None,
@@ -554,6 +579,14 @@ impl NullBrainProvider {
             Some(PlannerObservation::CriticReview(observation)) => Some(observation.clone()),
             _ => serde_json::from_str::<CriticReviewObservation>(normalized).ok(),
         } {
+            if should_frontload_follow_up {
+                return Self::serialize_frontloaded_control_follow_up_artifact(
+                    request,
+                    &observation.originating_request,
+                    "integrate the critic review and finish the task",
+                    "critic-review-noop",
+                );
+            }
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: Some(observation.originating_request),
@@ -856,6 +889,51 @@ impl NullBrainProvider {
             },
             done_condition: "primary step and follow-up merge step completed".to_string(),
             replan_reason: "low planner budget front-loaded a follow-up step".to_string(),
+        };
+        Self::serialize_planning_artifact(artifact)
+    }
+
+    fn serialize_frontloaded_control_follow_up_artifact(
+        request: &str,
+        logical_request: &str,
+        follow_up_goal: &str,
+        kind: &str,
+    ) -> String {
+        let artifact = PlanningArtifact {
+            goal: logical_request.to_string(),
+            queue: TaskQueue {
+                steps: vec![
+                    TaskStep {
+                        id: TaskStepId::new(),
+                        kind: TaskStepKind::Model,
+                        instruction: request.to_string(),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    },
+                    TaskStep {
+                        id: TaskStepId::new(),
+                        kind: TaskStepKind::Model,
+                        instruction: format!("{follow_up_goal} for request `{logical_request}`"),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    },
+                ],
+            },
+            decision: PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: Some(request.to_string()),
+                reason: "planner front-loaded a control-path follow-up due to low planner budget"
+                    .to_string(),
+                confidence: 0.79,
+                payload: serde_json::json!({
+                    "kind": kind,
+                    "frontloaded": true,
+                    "queue_update_action": "Replace",
+                    "follow_up_goal": follow_up_goal,
+                }),
+            },
+            done_condition: "control recovery and follow-up steps completed".to_string(),
+            replan_reason: "low planner budget front-loaded a control-path follow-up".to_string(),
         };
         Self::serialize_planning_artifact(artifact)
     }
@@ -1498,6 +1576,55 @@ mod tests {
 
         assert_eq!(artifact.queue.steps.len(), 1);
         assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Knowledge);
+    }
+
+    #[test]
+    fn planner_route_frontloads_permission_denied_follow_up_when_budget_is_low() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "shell:printf 'deny recovery\\n'".to_string(),
+                originating_request: Some("shell:printf 'deny recovery\\n'".to_string()),
+                observation: PlannerObservation::PermissionDenied(PermissionDeniedObservation {
+                    originating_request: "shell:printf 'deny recovery\\n'".to_string(),
+                    tool_name: "shell".to_string(),
+                    denial_reason: "tool shell is not auto-approved".to_string(),
+                }),
+                memory_packet: None,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 1,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(artifact.queue.steps.len(), 2);
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Model);
+        assert!(
+            artifact.queue.steps[0]
+                .instruction
+                .contains("\"PermissionDenied\"")
+        );
+        assert_eq!(artifact.queue.steps[1].kind, TaskStepKind::Model);
+        assert!(
+            artifact.queue.steps[1]
+                .instruction
+                .contains("finish the control-path recovery")
+        );
+        assert_eq!(
+            artifact.decision.payload.get("frontloaded"),
+            Some(&serde_json::Value::Bool(true))
+        );
     }
 
     #[tokio::test]

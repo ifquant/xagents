@@ -297,6 +297,8 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 而且这组字段现在已经不只是“看得见”。built-in `model-backed` planner 也开始真的读取它：当 `remaining_planner_rounds <= 1`，且当前请求能明确路由到 `tool` / `knowledge` / `action` 时，planner 会倾向于直接前置一个 follow-up `model` step，把“执行显式动作”与“整理结果并收束”打包进同一个 `TaskQueue`，减少对下一轮 replanning 的依赖。
 
+这套 low-budget 行为现在也开始扩到 control observations：对于 `tool failure`、`review request`、`timeout`、`permission denied`，以及没有显式 `merge_directive` 的 delegation result，built-in planner 会在最后一轮 planning budget 下直接产出两步 `Model` queue，把“理解控制观察输入”和“完成收尾”打包进同一个 artifact，而不是继续只给一个松散的 model follow-up。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：
