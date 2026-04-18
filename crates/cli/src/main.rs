@@ -60,6 +60,10 @@ enum Commands {
         #[arg(long)]
         non_consuming_resumed_max: Option<usize>,
         #[arg(long)]
+        status_answer_min: Option<usize>,
+        #[arg(long)]
+        status_answer_max: Option<usize>,
+        #[arg(long)]
         updated_after_ns: Option<u128>,
         #[arg(long)]
         updated_before_ns: Option<u128>,
@@ -89,6 +93,10 @@ enum Commands {
         non_consuming_resumed_min: Option<usize>,
         #[arg(long)]
         non_consuming_resumed_max: Option<usize>,
+        #[arg(long)]
+        status_answer_min: Option<usize>,
+        #[arg(long)]
+        status_answer_max: Option<usize>,
         #[arg(long)]
         updated_after_ns: Option<u128>,
         #[arg(long)]
@@ -127,6 +135,7 @@ enum CliTraceSort {
     Events,
     PlannerRoundsConsumed,
     NonConsumingResumed,
+    StatusAnswers,
     TraceId,
 }
 
@@ -214,6 +223,8 @@ async fn main() -> Result<()> {
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
             non_consuming_resumed_max,
+            status_answer_min,
+            status_answer_max,
             updated_after_ns,
             updated_before_ns,
             group_by,
@@ -240,6 +251,8 @@ async fn main() -> Result<()> {
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
                     non_consuming_resumed_max,
+                    status_answer_min,
+                    status_answer_max,
                     updated_after_ns,
                     updated_before_ns,
                     compare_updated_after_ns: None,
@@ -265,6 +278,8 @@ async fn main() -> Result<()> {
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
             non_consuming_resumed_max,
+            status_answer_min,
+            status_answer_max,
             updated_after_ns,
             updated_before_ns,
             compare_updated_after_ns,
@@ -285,6 +300,8 @@ async fn main() -> Result<()> {
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
                     non_consuming_resumed_max,
+                    status_answer_min,
+                    status_answer_max,
                     updated_after_ns,
                     updated_before_ns,
                     compare_updated_after_ns,
@@ -374,6 +391,7 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
         "trace_non_consuming_resumed={}",
         trace.non_consuming_resumed_count
     );
+    println!("trace_status_answers={}", trace.status_answer_count);
     println!("trace_events={}", trace.event_count);
     println!("trace_last_updated_at_ns={}", trace.last_updated_at_ns);
 }
@@ -402,6 +420,14 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     println!(
         "stats_non_consuming_resumed_traces={}",
         result.stats.non_consuming_resumed_traces
+    );
+    println!(
+        "stats_status_answer_total={}",
+        result.stats.status_answer_total
+    );
+    println!(
+        "stats_status_answer_traces={}",
+        result.stats.status_answer_traces
     );
     if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
         println!("stats_bucket_size_ns={bucket_size_ns}");
@@ -506,6 +532,7 @@ impl From<CliTraceSort> for PlanningTraceSort {
             CliTraceSort::Events => PlanningTraceSort::Events,
             CliTraceSort::PlannerRoundsConsumed => PlanningTraceSort::PlannerRoundsConsumed,
             CliTraceSort::NonConsumingResumed => PlanningTraceSort::NonConsumingResumed,
+            CliTraceSort::StatusAnswers => PlanningTraceSort::StatusAnswers,
             CliTraceSort::TraceId => PlanningTraceSort::TraceId,
         }
     }
