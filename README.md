@@ -216,7 +216,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `SessionMemoryPacket` 现在也会保留 `delegation_history`，让 compaction / resume 不再丢掉哪些 step 触发过委托、委托结果是什么
 - 当 resumed session 的 memory 里仍然有 unfinished queue，且新输入是明确的 continuation 请求（如 `continue` / `resume` / `继续`），runtime 现在会直接恢复这条 queue，而不是先把它重新交给 planner 改写一遍
 - 如果这条 unfinished queue 来自 `preplanned` control-path continuation，而且 planner budget 已经很低，像 `finish it` / `wrap up` / `收尾` 这类低信息量收尾请求也会直接续跑 active queue，避免恢复时再白白消耗一轮 planner
-- 恢复后的 `status-check` 类请求（如 `what next`、`what should we do next`、`当前状态`）现在会直接走 resumed model path，利用重建好的 planner prompt 回答当前进度，而不是误触发 queue 续跑或再消耗一轮 planner routing
+- 恢复后的 `status-check` 类请求（如 `what next`、`what should we do next`、`当前状态`）现在会优先直接用 resumed planner prompt 里的 `SessionMemoryPacket` 和 queue 线索生成状态答复，不再默认调用 model provider；它仍然不会误触发 queue 续跑或再消耗一轮 planner routing
 - 这类 resumed status-check，以及 direct resume unfinished queue 这类“不消耗 planner round 的恢复回合”，现在也会显式写进 coordinator 事件协议：`CoordinatorObservationRecorded`、`PlannerDecisionRecorded`、`CoordinatorPlanned` 都会带 `non_consuming_resumed`
 - 如果这条 unfinished queue 原本来自 `preplanned` control-path continuation，direct resume 现在会继续把它当成 prepared continuation 落盘，而不是在恢复时退化回普通 coordinator planning
 - direct resume 产生的 `TaskQueueRecorded` 现在会显式使用 `QueueUpdateAction::Resume`，不再把“继续旧 queue”伪装成一次新的 `Replace`

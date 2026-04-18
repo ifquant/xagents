@@ -229,6 +229,19 @@ impl ActiveQueueState {
             )
         })
     }
+
+    fn unfinished_step_count(&self) -> usize {
+        self.queue
+            .steps
+            .iter()
+            .filter(|step| {
+                matches!(
+                    step.status,
+                    TaskStepStatus::Planned | TaskStepStatus::InProgress
+                )
+            })
+            .count()
+    }
 }
 
 #[async_trait]
@@ -1714,6 +1727,88 @@ impl AgentRuntime {
             .find_map(|line| line.strip_prefix(prefix))
             .map(str::trim)
             .filter(|value| !value.is_empty() && *value != "none")
+    }
+
+    fn resumed_status_reply_from_memory(
+        active_queue: Option<&ActiveQueueState>,
+        planner_prompt: &str,
+    ) -> Option<String> {
+        let parsed_memory_packet = Self::planner_prompt_line(planner_prompt, "memory_packet: ")
+            .and_then(|payload| serde_json::from_str::<SessionMemoryPacket>(payload).ok());
+        let next_step = active_queue
+            .map(|queue| queue.unfinished_steps())
+            .or_else(|| {
+                parsed_memory_packet.as_ref().and_then(|packet| {
+                    packet.active_queue.as_ref().map(|queue| {
+                        queue
+                            .steps
+                            .iter()
+                            .filter(|step| {
+                                matches!(
+                                    step.status,
+                                    TaskStepStatus::Planned | TaskStepStatus::InProgress
+                                )
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                })
+            })
+            .and_then(|steps| steps.into_iter().next())
+            .map(|step| step.instruction)
+            .unwrap_or_else(|| "none".to_string());
+        let goal = active_queue
+            .map(|queue| queue.source_request.clone())
+            .or_else(|| {
+                parsed_memory_packet
+                    .as_ref()
+                    .and_then(|packet| packet.active_queue_goal.clone())
+                    .or_else(|| {
+                        parsed_memory_packet
+                            .as_ref()
+                            .and_then(|packet| packet.session_goal.clone())
+                    })
+            })
+            .unwrap_or_else(|| "none".to_string());
+        let remaining_queue_steps = active_queue
+            .map(|queue| queue.unfinished_step_count())
+            .or_else(|| {
+                parsed_memory_packet.as_ref().and_then(|packet| {
+                    packet.active_queue.as_ref().map(|queue| {
+                        queue
+                            .steps
+                            .iter()
+                            .filter(|step| {
+                                matches!(
+                                    step.status,
+                                    TaskStepStatus::Planned | TaskStepStatus::InProgress
+                                )
+                            })
+                            .count()
+                    })
+                })
+            })
+            .unwrap_or(0);
+        let summary = Self::planner_prompt_line(planner_prompt, "summary: ")
+            .unwrap_or("none")
+            .to_string();
+        let last_final_output = Self::planner_prompt_line(planner_prompt, "last final output: ")
+            .unwrap_or("none")
+            .to_string();
+        let trace_id = active_queue
+            .and_then(|queue| queue.planning_trace_id.as_ref())
+            .map(|trace_id| trace_id.0.clone())
+            .or_else(|| {
+                parsed_memory_packet
+                    .as_ref()
+                    .and_then(|packet| packet.active_queue_trace_id.as_ref())
+                    .map(|trace_id| trace_id.0.clone())
+            })
+            .unwrap_or_else(|| "none".to_string());
+        Some(format!(
+            "status-check answer from session memory\nactive_queue_goal: {}\nremaining_queue_steps: {}\nnext_step: {}\nactive_trace_id: {}\nlast_summary: {}\nlast_final_output: {}",
+            goal, remaining_queue_steps, next_step, trace_id, summary, last_final_output
+        ))
     }
 
     fn plan_decision(
@@ -3760,6 +3855,38 @@ impl AgentRuntime {
                     },
                 )
                 .await?;
+            }
+            if suppress_active_queue_follow_up
+                && Self::request_prefers_resumed_status_check(&worker_prompt)
+                && let Some(planner_prompt) = resumed_planner_prompt
+                && let Some(status_reply) =
+                    Self::resumed_status_reply_from_memory(active_queue.as_ref(), planner_prompt)
+            {
+                last_state = self
+                    .persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::MessageMerged {
+                            trace_id: planning_trace_id.clone(),
+                            task_step_id: current_task_step_id.clone(),
+                            content: status_reply.clone(),
+                        },
+                    )
+                    .await?;
+                final_output = status_reply;
+                self.persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::TurnCompleted {
+                        turn_index,
+                        actor: AgentRole::Worker,
+                        outcome: "memory_status".to_string(),
+                        continue_to_next: false,
+                    },
+                )
+                .await?;
+                turns_completed += 1;
+                continue;
             }
             let parsed_tool_call = self.parse_tool_call(&worker_prompt, worker_id.clone());
             let resolved_brains = if parsed_tool_call.is_none() {
@@ -5936,14 +6063,10 @@ mod tests {
         assert!(
             second
                 .final_output
-                .contains("model provider placeholder for coding-default")
+                .contains("status-check answer from session memory")
         );
-        assert!(second.final_output.contains("resumed planner prompt"));
-        assert!(
-            second
-                .final_output
-                .contains("request: what should we do next")
-        );
+        assert!(second.final_output.contains("remaining_queue_steps:"));
+        assert!(second.final_output.contains("next_step:"));
 
         let resumed = runtime
             .resume_session(&first.session_id)
@@ -6009,9 +6132,9 @@ mod tests {
         assert!(
             second
                 .final_output
-                .contains("model provider placeholder for coding-default")
+                .contains("status-check answer from session memory")
         );
-        assert!(second.final_output.contains("request: what next"));
+        assert!(second.final_output.contains("next_step:"));
 
         let resumed = runtime
             .resume_session(&first.session_id)
@@ -6082,15 +6205,10 @@ mod tests {
         assert!(
             continued
                 .final_output
-                .contains("model provider placeholder for coding-default")
+                .contains("status-check answer from session memory")
         );
-        assert!(continued.final_output.contains("active events:"));
-        assert!(
-            continued
-                .final_output
-                .contains("request: what should we do next")
-        );
-        assert!(continued.final_output.contains("resumed planner prompt"));
+        assert!(continued.final_output.contains("last_summary:"));
+        assert!(continued.final_output.contains("last_final_output:"));
 
         let resumed = runtime
             .resume_session(&initial.session_id)
@@ -6100,6 +6218,44 @@ mod tests {
             event,
             ExecutionEvent::PlannerPromptPrepared { preview, .. } if preview == "resumed planner prompt"
         )));
+    }
+
+    #[tokio::test]
+    async fn resumed_status_check_without_active_queue_uses_memory_summary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let content_dir = dir.path().join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("create content dir");
+        tokio::fs::write(content_dir.join("sample.txt"), "needle value")
+            .await
+            .expect("write");
+
+        let initial = runtime
+            .start_task(
+                "search:needle:content".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+
+        let continued = runtime
+            .continue_session(
+                initial.session_id.clone(),
+                "what next".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert!(
+            continued
+                .final_output
+                .contains("status-check answer from session memory")
+        );
+        assert!(continued.final_output.contains("remaining_queue_steps: 0"));
+        assert!(continued.final_output.contains("next_step: none"));
     }
 
     #[tokio::test]
