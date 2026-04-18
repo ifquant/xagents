@@ -922,8 +922,15 @@ impl AgentRuntime {
                 prior_turns_completed,
                 planner_prompt,
             } => {
+                let low_budget_preplanned_wrap_up =
+                    memory_packet.as_ref().is_some_and(|memory_packet| {
+                        control_plane_budget.remaining_planner_rounds <= 1
+                            && memory_packet.active_queue_preplanned.unwrap_or(false)
+                            && Self::request_prefers_preplanned_queue_wrap_up(&turn.prompt)
+                    });
                 if let Some(memory_packet) = memory_packet
-                    && Self::request_prefers_resume_queue(&turn.prompt)
+                    && (Self::request_prefers_resume_queue(&turn.prompt)
+                        || low_budget_preplanned_wrap_up)
                     && let Some((artifact, restored_trace_id)) =
                         Self::planning_artifact_from_memory(&turn.prompt, memory_packet)
                 {
@@ -943,7 +950,7 @@ impl AgentRuntime {
                             Some(*active_event_count),
                         ),
                         reason: format!(
-                            "resume unfinished queue directly from session memory; active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                            "resume unfinished queue directly from session memory; active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}, low_budget_preplanned_wrap_up={low_budget_preplanned_wrap_up}"
                         ),
                         planner_request: Some(turn.prompt.clone()),
                         planner_artifact: Some(artifact),
@@ -1759,6 +1766,24 @@ impl AgentRuntime {
         ) || matches!(
             request.trim(),
             "继续" | "继续执行" | "继续任务" | "接着" | "接着做" | "继续上次任务"
+        )
+    }
+
+    fn request_prefers_preplanned_queue_wrap_up(request: &str) -> bool {
+        let normalized = request.trim().to_ascii_lowercase();
+        matches!(
+            normalized.as_str(),
+            "finish it"
+                | "wrap up"
+                | "wrap it up"
+                | "finish the task"
+                | "finish this"
+                | "complete it"
+                | "finalize it"
+                | "close it out"
+        ) || matches!(
+            request.trim(),
+            "收尾" | "收个尾" | "做完它" | "完成它" | "把它做完" | "把这个收掉"
         )
     }
 
@@ -5655,6 +5680,116 @@ mod tests {
                     && instruction.contains("finish the control-path recovery for request `shell:printf 'deny recovery\\n'`")
                     && reason.contains("resume unfinished queue directly from session memory")
         )));
+    }
+
+    #[tokio::test]
+    async fn low_budget_preplanned_wrap_up_request_resumes_queue_directly() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        initial_profile.permission_policy.auto_allow = true;
+        initial_profile.control_plane_policy.max_planner_rounds = 1;
+        initial_profile.budget.max_steps = 4;
+
+        let first = runtime
+            .start_task(
+                "shell:printf 'deny recovery\\n'".to_string(),
+                initial_profile,
+            )
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let mut continue_profile = AgentProfile::coding_default();
+        continue_profile.control_plane_policy.max_planner_rounds = 1;
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "finish it".to_string(),
+                continue_profile,
+            )
+            .await
+            .expect("continue task");
+
+        assert!(!second.final_output.trim().is_empty());
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, .. }
+                if *queue_update_action == QueueUpdateAction::Resume
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { preplanned, request, consumed_planner_round, .. }
+                if *preplanned
+                    && request == "finish it"
+                    && !consumed_planner_round
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { reason, preplanned, .. }
+                if *preplanned
+                    && reason.contains("low_budget_preplanned_wrap_up=true")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'wrong resumed planner route\\n'"
+                    && reason.contains("route resumed request via planner")
+        )));
+    }
+
+    #[tokio::test]
+    async fn non_preplanned_wrap_up_request_still_uses_planner_route() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.budget.max_steps = 2;
+        initial_profile.control_plane_policy.max_planner_rounds = 1;
+        let first = runtime
+            .start_task("run a guarded queue".to_string(), initial_profile)
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "finish it".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'wrong resumed planner route\\n'"
+                    && reason.contains("route resumed request via planner")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { reason, .. }
+                if reason.contains("low_budget_preplanned_wrap_up=true")
+        )));
+        assert!(!second.final_output.trim().is_empty());
     }
 
     #[tokio::test]

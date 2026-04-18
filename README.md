@@ -215,6 +215,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `SessionMemoryPacket` 现在不只带 `open_steps` 文本，还会携带 queue-aware memory：`active_queue`、`active_queue_goal`、`active_queue_done_condition`、`last_queue_update_action`、`active_queue_trace_id`、`active_queue_preplanned`
 - `SessionMemoryPacket` 现在也会保留 `delegation_history`，让 compaction / resume 不再丢掉哪些 step 触发过委托、委托结果是什么
 - 当 resumed session 的 memory 里仍然有 unfinished queue，且新输入是明确的 continuation 请求（如 `continue` / `resume` / `继续`），runtime 现在会直接恢复这条 queue，而不是先把它重新交给 planner 改写一遍
+- 如果这条 unfinished queue 来自 `preplanned` control-path continuation，而且 planner budget 已经很低，像 `finish it` / `wrap up` / `收尾` 这类低信息量收尾请求也会直接续跑 active queue，避免恢复时再白白消耗一轮 planner
 - 如果这条 unfinished queue 原本来自 `preplanned` control-path continuation，direct resume 现在会继续把它当成 prepared continuation 落盘，而不是在恢复时退化回普通 coordinator planning
 - direct resume 产生的 `TaskQueueRecorded` 现在会显式使用 `QueueUpdateAction::Resume`，不再把“继续旧 queue”伪装成一次新的 `Replace`
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
