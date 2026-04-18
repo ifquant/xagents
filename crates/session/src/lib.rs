@@ -48,7 +48,9 @@ pub struct PlanningTraceNode {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PlanningTraceNodeKind {
     Observe,
+    PreparedObserve,
     Plan,
+    PreparedPlan,
     StepStart,
     StepComplete,
     Execute,
@@ -389,9 +391,14 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
         ExecutionEvent::CoordinatorObservationRecorded {
             observation,
             control_plane_budget,
+            preplanned,
             ..
         } => (
-            PlanningTraceNodeKind::Observe,
+            if *preplanned {
+                PlanningTraceNodeKind::PreparedObserve
+            } else {
+                PlanningTraceNodeKind::Observe
+            },
             "CoordinatorObservationRecorded",
             format!(
                 "{} {}",
@@ -402,9 +409,14 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
         ExecutionEvent::PlannerDecisionRecorded {
             decision,
             control_plane_budget,
+            preplanned,
             ..
         } => (
-            PlanningTraceNodeKind::Plan,
+            if *preplanned {
+                PlanningTraceNodeKind::PreparedPlan
+            } else {
+                PlanningTraceNodeKind::Plan
+            },
             "PlannerDecisionRecorded",
             format!(
                 "path={:?} instruction={} confidence={:.2} reason={} {}",
@@ -419,9 +431,14 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             next_actor,
             instruction,
             reason,
+            preplanned,
             ..
         } => (
-            PlanningTraceNodeKind::Plan,
+            if *preplanned {
+                PlanningTraceNodeKind::PreparedPlan
+            } else {
+                PlanningTraceNodeKind::Plan
+            },
             "CoordinatorPlanned",
             format!(
                 "next_actor={next_actor:?} instruction={} reason={}",
@@ -434,9 +451,14 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             queue,
             goal,
             done_condition,
+            preplanned,
             ..
         } => (
-            PlanningTraceNodeKind::Plan,
+            if *preplanned {
+                PlanningTraceNodeKind::PreparedPlan
+            } else {
+                PlanningTraceNodeKind::Plan
+            },
             "TaskQueueRecorded",
             format!(
                 "action={queue_update_action:?} goal={} steps={} done_condition={}",
@@ -1456,6 +1478,7 @@ mod tests {
                     trace_id: Some(trace_id.clone()),
                     task_step_id: None,
                     turn_index: 1,
+                    preplanned: false,
                     observation: xagents_core::PlannerObservation::ExternalResult(
                         xagents_core::ExternalObservationRequest {
                             kind: "knowledge".to_string(),
@@ -1469,6 +1492,7 @@ mod tests {
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: trace_id.clone(),
                     turn_index: 1,
+                    preplanned: false,
                     request: "look up docs".to_string(),
                     decision: xagents_core::PlanDecision {
                         path: xagents_core::PlannedExecutionPath::Knowledge,
@@ -1490,6 +1514,7 @@ mod tests {
                     trace_id: Some(trace_id.clone()),
                     task_step_id: None,
                     turn_index: 1,
+                    preplanned: false,
                     next_actor: xagents_core::AgentRole::Worker,
                     instruction: "knowledge:docs".to_string(),
                     reason: "test".to_string(),
@@ -1534,6 +1559,7 @@ mod tests {
                     trace_id: Some(trace_id.clone()),
                     task_step_id: None,
                     turn_index: 1,
+                    preplanned: false,
                     observation: PlannerObservation::ExternalResult(
                         xagents_core::ExternalObservationRequest {
                             kind: "knowledge".to_string(),
@@ -1547,6 +1573,7 @@ mod tests {
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: trace_id.clone(),
                     turn_index: 1,
+                    preplanned: false,
                     request: "look up docs".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -1568,6 +1595,7 @@ mod tests {
                     trace_id: Some(trace_id.clone()),
                     task_step_id: None,
                     turn_index: 1,
+                    preplanned: false,
                     next_actor: AgentRole::Worker,
                     instruction: "knowledge:docs".to_string(),
                     reason: "continue".to_string(),
@@ -1575,6 +1603,7 @@ mod tests {
                 ExecutionEvent::TaskQueueRecorded {
                     trace_id: Some(trace_id.clone()),
                     turn_index: 1,
+                    preplanned: false,
                     queue_update_action: QueueUpdateAction::Replace,
                     queue: TaskQueue {
                         steps: vec![TaskStep {
@@ -1629,6 +1658,75 @@ mod tests {
         assert_eq!(nodes[5].summary, "docs merged");
     }
 
+    #[test]
+    fn planning_trace_nodes_expose_preplanned_coordinator_nodes() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    turn_index: 2,
+                    preplanned: true,
+                    observation: PlannerObservation::PermissionDenied(
+                        xagents_core::PermissionDeniedObservation {
+                            originating_request: "shell:printf 'deny recovery\\n'".to_string(),
+                            tool_name: "shell".to_string(),
+                            denial_reason: "tool shell is not auto-approved".to_string(),
+                        },
+                    ),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: trace_id.clone(),
+                    turn_index: 2,
+                    preplanned: true,
+                    request: "deny".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Model,
+                        instruction: Some("{\"kind\":\"PermissionDenied\"}".to_string()),
+                        reason: "planner front-loaded a control-path follow-up due to low planner budget"
+                            .to_string(),
+                        confidence: 0.79,
+                        payload: serde_json::json!({ "frontloaded": true }),
+                    },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Model,
+                        instruction: Some("{\"kind\":\"PermissionDenied\"}".to_string()),
+                        reason: "planner front-loaded a control-path follow-up due to low planner budget"
+                            .to_string(),
+                        confidence: 0.79,
+                        payload: serde_json::json!({ "frontloaded": true }),
+                    }),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+                ExecutionEvent::CoordinatorPlanned {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    turn_index: 2,
+                    preplanned: true,
+                    next_actor: AgentRole::Worker,
+                    instruction: "{\"kind\":\"PermissionDenied\"}".to_string(),
+                    reason: "replan after permission denial".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let nodes = trace.nodes();
+
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::PreparedObserve);
+        assert_eq!(nodes[1].kind, PlanningTraceNodeKind::PreparedPlan);
+        assert_eq!(nodes[2].kind, PlanningTraceNodeKind::PreparedPlan);
+    }
+
     #[tokio::test]
     async fn append_persists_trace_summary_index() {
         let dir = tempdir().expect("tempdir");
@@ -1641,6 +1739,7 @@ mod tests {
                 trace_id: Some(trace_id.clone()),
                 task_step_id: None,
                 turn_index: 1,
+                preplanned: false,
                 observation: xagents_core::PlannerObservation::ExternalResult(
                     xagents_core::ExternalObservationRequest {
                         kind: "knowledge".to_string(),
@@ -1654,6 +1753,7 @@ mod tests {
             ExecutionEvent::PlannerDecisionRecorded {
                 trace_id: trace_id.clone(),
                 turn_index: 1,
+                preplanned: false,
                 request: "look up docs".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Knowledge,
@@ -1675,6 +1775,7 @@ mod tests {
                 trace_id: Some(trace_id.clone()),
                 task_step_id: None,
                 turn_index: 1,
+                preplanned: false,
                 next_actor: AgentRole::Worker,
                 instruction: "knowledge:docs".to_string(),
                 reason: "test".to_string(),
@@ -1715,6 +1816,7 @@ mod tests {
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: trace_id.clone(),
                     turn_index: 1,
+                    preplanned: false,
                     request: "look up docs".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -1778,6 +1880,7 @@ mod tests {
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: first_trace.clone(),
                     turn_index: 1,
+                    preplanned: false,
                     request: "first".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -1798,6 +1901,7 @@ mod tests {
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: second_trace.clone(),
                     turn_index: 2,
+                    preplanned: false,
                     request: "second".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Action,
@@ -1911,6 +2015,7 @@ mod tests {
             ExecutionEvent::PlannerDecisionRecorded {
                 trace_id: first_trace.clone(),
                 turn_index: 1,
+                preplanned: false,
                 request: "look up docs".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Knowledge,
@@ -1941,6 +2046,7 @@ mod tests {
             ExecutionEvent::PlannerDecisionRecorded {
                 trace_id: second_trace.clone(),
                 turn_index: 1,
+                preplanned: false,
                 request: "run action".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Action,
@@ -2019,6 +2125,7 @@ mod tests {
                 &ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: older_trace,
                     turn_index: 1,
+                    preplanned: false,
                     request: "old".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2048,6 +2155,7 @@ mod tests {
                 &ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: newer_trace,
                     turn_index: 1,
+                    preplanned: false,
                     request: "new".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2186,6 +2294,7 @@ mod tests {
                     &ExecutionEvent::PlannerDecisionRecorded {
                         trace_id: trace_id.clone(),
                         turn_index: 1,
+                        preplanned: false,
                         request: trace_name.to_string(),
                         decision: PlanDecision {
                             path: path.clone(),
@@ -2283,6 +2392,7 @@ mod tests {
                 &ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: PlanningTraceId("trace-baseline".to_string()),
                     turn_index: 1,
+                    preplanned: false,
                     request: "baseline".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2319,6 +2429,7 @@ mod tests {
                 &ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: PlanningTraceId("trace-current".to_string()),
                     turn_index: 1,
+                    preplanned: false,
                     request: "current".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Action,

@@ -303,6 +303,8 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 再往前一层，runtime 现在也不再对同一个 control observation 做“先 probe 一次 planner，再在下一轮 coordinator turn 里真 plan 一次”的双重规划。`permission denied`、`timeout`、`brain/tool failure`、`delegation completed` 等分支会把第一次算出来的 `CoordinatorDecision` 带进一个显式的 prepared coordinator turn，保留 trace / event 的 coordinator 边界，但不再把最后几轮 planner budget 浪费在重复 planning 上。对于 low-budget frontloaded 的 control `Model` step，如果它没有额外的 `ModelFollowUpDirective`，runtime 现在也会直接继续消费 active queue，而不是停在第一步。
 
+这组 prepared coordinator 语义现在也进入了 trace/replay 协议：`CoordinatorObservationRecorded`、`PlannerDecisionRecorded`、`TaskQueueRecorded`、`CoordinatorPlanned` 都会显式标记 `preplanned`，`session` trace node 会把它们显示成 `prepared-observe` / `prepared-plan`，而不是继续和普通 coordinator planning 混在一起。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：

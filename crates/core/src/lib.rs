@@ -607,6 +607,7 @@ pub enum ExecutionEvent {
         trace_id: Option<PlanningTraceId>,
         task_step_id: Option<TaskStepId>,
         turn_index: u32,
+        preplanned: bool,
         observation: PlannerObservation,
         control_plane_budget: ControlPlaneBudgetSnapshot,
     },
@@ -614,6 +615,7 @@ pub enum ExecutionEvent {
         trace_id: Option<PlanningTraceId>,
         task_step_id: Option<TaskStepId>,
         turn_index: u32,
+        preplanned: bool,
         next_actor: AgentRole,
         instruction: String,
         reason: String,
@@ -621,6 +623,7 @@ pub enum ExecutionEvent {
     PlannerDecisionRecorded {
         trace_id: PlanningTraceId,
         turn_index: u32,
+        preplanned: bool,
         request: String,
         planning_artifact: PlanningArtifact,
         decision: PlanDecision,
@@ -629,6 +632,7 @@ pub enum ExecutionEvent {
     TaskQueueRecorded {
         trace_id: Option<PlanningTraceId>,
         turn_index: u32,
+        preplanned: bool,
         queue_update_action: QueueUpdateAction,
         queue: TaskQueue,
         goal: String,

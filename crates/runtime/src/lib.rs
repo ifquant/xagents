@@ -2913,6 +2913,7 @@ impl AgentRuntime {
         coordinator_prompt: &str,
         decision: CoordinatorDecision,
         spawned_by: AgentId,
+        preplanned: bool,
     ) -> Result<()> {
         let mut next_turn = decision.next_turn;
         if let Some(planning_artifact) = decision.planner_artifact.clone()
@@ -2972,6 +2973,7 @@ impl AgentRuntime {
                         .clone()
                         .expect("planner decision should have a trace id"),
                     turn_index,
+                    preplanned,
                     request: decision
                         .planner_request
                         .clone()
@@ -2988,6 +2990,7 @@ impl AgentRuntime {
                 ExecutionEvent::TaskQueueRecorded {
                     trace_id: decision.planning_trace_id.clone(),
                     turn_index,
+                    preplanned,
                     queue_update_action: decision
                         .queue_update_action
                         .clone()
@@ -3015,6 +3018,7 @@ impl AgentRuntime {
                     PlannedTurn::Coordinator(_) | PlannedTurn::PreparedCoordinator { .. } => None,
                 },
                 turn_index,
+                preplanned,
                 next_actor,
                 instruction: next_prompt,
                 reason: decision.reason,
@@ -3340,6 +3344,7 @@ impl AgentRuntime {
                                 _ => None,
                             },
                             turn_index,
+                            preplanned: false,
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
                             ),
@@ -3368,6 +3373,7 @@ impl AgentRuntime {
                             &coordinator.prompt,
                             decision,
                             coordinator_id.clone(),
+                            false,
                         )
                         .await?;
                     }
@@ -3404,6 +3410,7 @@ impl AgentRuntime {
                                 _ => None,
                             },
                             turn_index,
+                            preplanned: true,
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
                             ),
@@ -3421,6 +3428,7 @@ impl AgentRuntime {
                         &coordinator.prompt,
                         *decision,
                         coordinator_id.clone(),
+                        true,
                     )
                     .await?;
                     self.persist_event(

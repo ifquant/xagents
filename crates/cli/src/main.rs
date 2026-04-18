@@ -402,7 +402,9 @@ fn print_session_trace_summary(trace: &SessionTraceSummary) {
 fn format_trace_node_kind(kind: PlanningTraceNodeKind) -> &'static str {
     match kind {
         PlanningTraceNodeKind::Observe => "observe",
+        PlanningTraceNodeKind::PreparedObserve => "prepared-observe",
         PlanningTraceNodeKind::Plan => "plan",
+        PlanningTraceNodeKind::PreparedPlan => "prepared-plan",
         PlanningTraceNodeKind::StepStart => "step-start",
         PlanningTraceNodeKind::StepComplete => "step-complete",
         PlanningTraceNodeKind::Execute => "execute",
