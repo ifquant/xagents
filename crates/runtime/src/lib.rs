@@ -56,6 +56,7 @@ enum PlannedTurn {
         resumed_active_event_count: Option<usize>,
         planning_trace_id: Option<PlanningTraceId>,
         task_step: Option<TaskStep>,
+        suppress_active_queue_follow_up: bool,
     },
     Critic {
         prompt: String,
@@ -204,6 +205,7 @@ impl ActiveQueueState {
             resumed_active_event_count: self.resumed_active_event_count.take(),
             planning_trace_id: self.planning_trace_id.clone(),
             task_step: Some(task_step),
+            suppress_active_queue_follow_up: false,
         })
     }
 
@@ -893,6 +895,7 @@ impl AgentRuntime {
                             resumed_active_event_count: None,
                             planning_trace_id: planning_trace_id.clone(),
                             task_step: None,
+                            suppress_active_queue_follow_up: false,
                         },
                         |artifact| {
                             Self::worker_turn_from_artifact(
@@ -922,6 +925,29 @@ impl AgentRuntime {
                 prior_turns_completed,
                 planner_prompt,
             } => {
+                if Self::request_prefers_resumed_status_check(&turn.prompt) {
+                    return Some(CoordinatorDecision {
+                        next_turn: PlannedTurn::Worker {
+                            prompt: turn.prompt.clone(),
+                            source_request: turn.prompt.clone(),
+                            resumed_planner_prompt: Some(planner_prompt.clone()),
+                            resumed_active_event_count: Some(*active_event_count),
+                            planning_trace_id: None,
+                            task_step: None,
+                            suppress_active_queue_follow_up: true,
+                        },
+                        reason: format!(
+                            "dispatch resumed status-check worker turn from session context; memory_present={memory_present}, active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}"
+                        ),
+                        planner_request: None,
+                        planner_artifact: None,
+                        planning_trace_id: None,
+                        queue_update_action: None,
+                        control_plane_budget,
+                        preplanned: false,
+                        consumed_planner_round: false,
+                    });
+                }
                 let low_budget_preplanned_wrap_up =
                     memory_packet.as_ref().is_some_and(|memory_packet| {
                         control_plane_budget.remaining_planner_rounds <= 1
@@ -1007,6 +1033,7 @@ impl AgentRuntime {
                             resumed_active_event_count: Some(*active_event_count),
                             planning_trace_id: planning_trace_id.clone(),
                             task_step: None,
+                            suppress_active_queue_follow_up: false,
                         },
                         |artifact| {
                             Self::worker_turn_from_artifact(
@@ -1047,6 +1074,7 @@ impl AgentRuntime {
                                 resumed_active_event_count: None,
                                 planning_trace_id: None,
                                 task_step: None,
+                                suppress_active_queue_follow_up: false,
                             },
                             reason: format!(
                                 "inspect first search hit produced by `{originating_prompt}`"
@@ -1762,10 +1790,29 @@ impl AgentRuntime {
                 | "go on"
                 | "proceed"
                 | "keep going"
-                | "what next"
         ) || matches!(
             request.trim(),
             "继续" | "继续执行" | "继续任务" | "接着" | "接着做" | "继续上次任务"
+        )
+    }
+
+    fn request_prefers_resumed_status_check(request: &str) -> bool {
+        let normalized = request.trim().to_ascii_lowercase();
+        matches!(
+            normalized.as_str(),
+            "what next"
+                | "what's next"
+                | "what should we do next"
+                | "current state"
+                | "summarize the current state"
+                | "where are we"
+                | "status"
+                | "status update"
+                | "what's left"
+                | "what is left"
+        ) || matches!(
+            request.trim(),
+            "现在到哪了" | "当前状态" | "还剩什么" | "接下来做什么" | "现在什么情况"
         )
     }
 
@@ -1893,6 +1940,7 @@ impl AgentRuntime {
             resumed_active_event_count,
             planning_trace_id,
             task_step,
+            suppress_active_queue_follow_up: false,
         }
     }
 
@@ -3623,22 +3671,28 @@ impl AgentRuntime {
                 | PlannedTurn::PreparedCoordinator { .. }
                 | PlannedTurn::Critic { .. } => unreachable!(),
             };
-            let (worker_source_request, resumed_planner_prompt, resumed_active_event_count) =
-                match &turn {
-                    PlannedTurn::Worker {
-                        source_request,
-                        resumed_planner_prompt,
-                        resumed_active_event_count,
-                        ..
-                    } => (
-                        source_request.clone(),
-                        resumed_planner_prompt.as_deref(),
-                        *resumed_active_event_count,
-                    ),
-                    PlannedTurn::Coordinator(_)
-                    | PlannedTurn::PreparedCoordinator { .. }
-                    | PlannedTurn::Critic { .. } => unreachable!(),
-                };
+            let (
+                worker_source_request,
+                resumed_planner_prompt,
+                resumed_active_event_count,
+                suppress_active_queue_follow_up,
+            ) = match &turn {
+                PlannedTurn::Worker {
+                    source_request,
+                    resumed_planner_prompt,
+                    resumed_active_event_count,
+                    suppress_active_queue_follow_up,
+                    ..
+                } => (
+                    source_request.clone(),
+                    resumed_planner_prompt.as_deref(),
+                    *resumed_active_event_count,
+                    *suppress_active_queue_follow_up,
+                ),
+                PlannedTurn::Coordinator(_)
+                | PlannedTurn::PreparedCoordinator { .. }
+                | PlannedTurn::Critic { .. } => unreachable!(),
+            };
             let current_task_step = match &turn {
                 PlannedTurn::Worker { task_step, .. } => task_step.clone(),
                 PlannedTurn::Coordinator(_)
@@ -3842,8 +3896,9 @@ impl AgentRuntime {
                                     },
                                 }));
                                 should_continue = true;
-                            } else if let Some(next_turn) =
-                                Self::queue_follow_up_turn(&mut active_queue)
+                            } else if !suppress_active_queue_follow_up
+                                && let Some(next_turn) =
+                                    Self::queue_follow_up_turn(&mut active_queue)
                             {
                                 turn_queue.push_back(next_turn);
                                 should_continue = true;
@@ -3863,14 +3918,15 @@ impl AgentRuntime {
                             {
                                 turn_queue.push_back(prepared_turn);
                                 should_continue = true;
-                            } else if let Some(next_turn) =
-                                Self::queue_follow_up_turn(&mut active_queue)
+                            } else if !suppress_active_queue_follow_up
+                                && let Some(next_turn) =
+                                    Self::queue_follow_up_turn(&mut active_queue)
                             {
                                 turn_queue.push_back(next_turn);
                                 should_continue = true;
                             }
-                        } else if let Some(next_turn) =
-                            Self::queue_follow_up_turn(&mut active_queue)
+                        } else if !suppress_active_queue_follow_up
+                            && let Some(next_turn) = Self::queue_follow_up_turn(&mut active_queue)
                         {
                             turn_queue.push_back(next_turn);
                             should_continue = true;
@@ -4300,7 +4356,9 @@ impl AgentRuntime {
                         TaskStepStatus::Completed,
                     );
                     final_output = merged;
-                    if let Some(next_turn) = Self::queue_follow_up_turn(&mut active_queue) {
+                    if !suppress_active_queue_follow_up
+                        && let Some(next_turn) = Self::queue_follow_up_turn(&mut active_queue)
+                    {
                         turn_queue.push_back(next_turn);
                         should_continue = true;
                     } else if matches!(
@@ -5600,7 +5658,7 @@ mod tests {
         let second = runtime
             .continue_session(
                 first.session_id.clone(),
-                "summarize the current state".to_string(),
+                "summarize the queue contents".to_string(),
                 AgentProfile::coding_default(),
             )
             .await
@@ -5790,6 +5848,122 @@ mod tests {
                 if reason.contains("low_budget_preplanned_wrap_up=true")
         )));
         assert!(!second.final_output.trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resumed_status_check_skips_planner_route_and_uses_context_summary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.budget.max_steps = 2;
+        let first = runtime
+            .start_task("run a guarded queue".to_string(), initial_profile)
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "what should we do next".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert!(
+            second
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
+        assert!(second.final_output.contains("resumed planner prompt"));
+        assert!(
+            second
+                .final_output
+                .contains("request: what should we do next")
+        );
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'wrong resumed planner route\\n'"
+                    && reason.contains("route resumed request via planner")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { reason, .. }
+                if reason.contains("resume unfinished queue directly from session memory")
+        )));
+    }
+
+    #[tokio::test]
+    async fn what_next_status_check_does_not_resume_unfinished_queue_directly() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.budget.max_steps = 2;
+        let first = runtime
+            .start_task("run a guarded queue".to_string(), initial_profile)
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "what next".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert!(
+            second
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
+        assert!(second.final_output.contains("request: what next"));
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, .. }
+                if *queue_update_action == QueueUpdateAction::Resume
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { reason, .. }
+                if reason.contains("resume unfinished queue directly from session memory")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "shell:printf 'wrong resumed planner route\\n'"
+                    && reason.contains("route resumed request via planner")
+        )));
     }
 
     #[tokio::test]
