@@ -4,12 +4,44 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
-    AgentProfile, CriticReviewObservation, DelegationObservation, DelegationResultKind,
-    ExternalObservationRequest, Message, MessageRole, PermissionDeniedObservation, PlanDecision,
-    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-    QueueUpdateAction, ReviewObservation, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
-    TaskStepStatus, TimeoutObservation, ToolFailureObservation,
+    AgentProfile, CriticReviewObservation, DelegationMergeDirective, DelegationObservation,
+    DelegationResultKind, ExternalObservationRequest, Message, MessageRole,
+    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
+    PlannerObservation, PlanningArtifact, QueueUpdateAction, ReviewObservation, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
 };
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnowledgeResponse {
+    pub content: Value,
+    pub merge_directive: Option<DelegationMergeDirective>,
+}
+
+impl KnowledgeResponse {
+    #[must_use]
+    pub fn new(content: Value) -> Self {
+        Self {
+            content,
+            merge_directive: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionResponse {
+    pub content: Value,
+    pub merge_directive: Option<DelegationMergeDirective>,
+}
+
+impl ActionResponse {
+    #[must_use]
+    pub fn new(content: Value) -> Self {
+        Self {
+            content,
+            merge_directive: None,
+        }
+    }
+}
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
@@ -18,12 +50,17 @@ pub trait ModelProvider: Send + Sync {
 
 #[async_trait]
 pub trait KnowledgeProvider: Send + Sync {
-    async fn retrieve(&self, query: &str, profile: &AgentProfile) -> Result<Value>;
+    async fn retrieve(&self, query: &str, profile: &AgentProfile) -> Result<KnowledgeResponse>;
 }
 
 #[async_trait]
 pub trait ActionProvider: Send + Sync {
-    async fn invoke(&self, action: &str, payload: Value, profile: &AgentProfile) -> Result<Value>;
+    async fn invoke(
+        &self,
+        action: &str,
+        payload: Value,
+        profile: &AgentProfile,
+    ) -> Result<ActionResponse>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,19 +218,26 @@ impl ModelProvider for NullBrainProvider {
 
 #[async_trait]
 impl KnowledgeProvider for NullBrainProvider {
-    async fn retrieve(&self, query: &str, _profile: &AgentProfile) -> Result<Value> {
-        Ok(Value::String(format!("knowledge placeholder for {query}")))
+    async fn retrieve(&self, query: &str, _profile: &AgentProfile) -> Result<KnowledgeResponse> {
+        Ok(KnowledgeResponse::new(Value::String(format!(
+            "knowledge placeholder for {query}"
+        ))))
     }
 }
 
 #[async_trait]
 impl ActionProvider for NullBrainProvider {
-    async fn invoke(&self, action: &str, payload: Value, _profile: &AgentProfile) -> Result<Value> {
-        Ok(serde_json::json!({
+    async fn invoke(
+        &self,
+        action: &str,
+        payload: Value,
+        _profile: &AgentProfile,
+    ) -> Result<ActionResponse> {
+        Ok(ActionResponse::new(serde_json::json!({
             "action": action,
             "payload": payload,
             "status": "placeholder",
-        }))
+        })))
     }
 }
 

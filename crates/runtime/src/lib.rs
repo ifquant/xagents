@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
-use xagents_brains::{BrainProviders, BrainRegistry};
+use xagents_brains::{ActionResponse, BrainProviders, BrainRegistry, KnowledgeResponse};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
     CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
@@ -29,6 +29,13 @@ pub struct SessionHandle {
     pub task_id: TaskId,
     pub final_output: String,
     pub state: ExecutionState,
+}
+
+#[derive(Clone, Debug)]
+struct BrainCallOutput {
+    display_output: String,
+    delegation_payload: Option<Value>,
+    merge_directive: Option<DelegationMergeDirective>,
 }
 
 #[derive(Clone, Debug)]
@@ -2018,16 +2025,16 @@ impl AgentRuntime {
         summary: String,
         produced_output: Option<String>,
         result_contract: &DelegationResultContract,
+        delegation_payload: Option<Value>,
+        merge_directive: Option<DelegationMergeDirective>,
     ) -> DelegationResult {
-        let payload_source = produced_output
-            .as_deref()
-            .filter(|output| !output.trim().is_empty())
-            .unwrap_or(summary.as_str())
-            .to_string();
-        let payload_content =
-            Self::delegation_result_payload_content(result_contract, payload_source.as_str());
-        let merge_directive =
-            Self::delegation_merge_directive(result_contract, payload_source.as_str());
+        let payload_content = delegation_payload.unwrap_or_else(|| {
+            let payload_source = produced_output
+                .as_deref()
+                .filter(|output| !output.trim().is_empty())
+                .unwrap_or(summary.as_str());
+            Self::delegation_result_payload_content(result_contract, payload_source)
+        });
         DelegationResult {
             status,
             summary: summary.clone(),
@@ -2063,21 +2070,6 @@ impl AgentRuntime {
             Some("Stop") => Some(QueueUpdateAction::Stop),
             _ => None,
         }
-    }
-
-    fn delegation_merge_directive(
-        result_contract: &DelegationResultContract,
-        payload_source: &str,
-    ) -> Option<DelegationMergeDirective> {
-        if !matches!(
-            result_contract.kind,
-            DelegationResultKind::ActionResult | DelegationResultKind::KnowledgeResult
-        ) {
-            return None;
-        }
-        let value = serde_json::from_str::<Value>(payload_source).ok()?;
-        let directive = value.get("merge_directive")?.clone();
-        serde_json::from_value::<DelegationMergeDirective>(directive).ok()
     }
 
     fn summarize_result_output(result: &ToolResult) -> String {
@@ -2551,7 +2543,7 @@ impl AgentRuntime {
         worker_prompt: &str,
         resumed_planner_prompt: Option<&str>,
         resumed_active_event_count: Option<usize>,
-    ) -> Result<String> {
+    ) -> Result<BrainCallOutput> {
         match execution {
             WorkerExecution::Model => {
                 let messages = Self::worker_messages(
@@ -2565,7 +2557,11 @@ impl AgentRuntime {
                         profile.name
                     )
                 })?;
-                model_provider.complete(&messages, profile).await
+                Ok(BrainCallOutput {
+                    display_output: model_provider.complete(&messages, profile).await?,
+                    delegation_payload: None,
+                    merge_directive: None,
+                })
             }
             WorkerExecution::Knowledge { query } => {
                 let provider = brains.knowledge.first().ok_or_else(|| {
@@ -2574,11 +2570,8 @@ impl AgentRuntime {
                         profile.name
                     )
                 })?;
-                let value = provider.retrieve(query, profile).await?;
-                Ok(match value {
-                    serde_json::Value::String(content) => content,
-                    other => serde_json::to_string_pretty(&other)?,
-                })
+                let response = provider.retrieve(query, profile).await?;
+                Ok(Self::brain_call_output_from_knowledge_response(response)?)
             }
             WorkerExecution::Action { name, payload } => {
                 let provider = brains.action.first().ok_or_else(|| {
@@ -2587,16 +2580,38 @@ impl AgentRuntime {
                         profile.name
                     )
                 })?;
-                let value = provider.invoke(name, payload.clone(), profile).await?;
-                Ok(match value {
-                    serde_json::Value::String(content) => content,
-                    other => serde_json::to_string_pretty(&other)?,
-                })
+                let response = provider.invoke(name, payload.clone(), profile).await?;
+                Ok(Self::brain_call_output_from_action_response(response)?)
             }
             WorkerExecution::Tool(_) | WorkerExecution::PlaceholderTool(_) => Err(anyhow!(
                 "brain execution requested for non-brain worker path"
             )),
         }
+    }
+
+    fn brain_call_output_from_knowledge_response(
+        response: KnowledgeResponse,
+    ) -> Result<BrainCallOutput> {
+        Ok(BrainCallOutput {
+            display_output: Self::display_output_from_value(&response.content)?,
+            delegation_payload: Some(response.content),
+            merge_directive: response.merge_directive,
+        })
+    }
+
+    fn brain_call_output_from_action_response(response: ActionResponse) -> Result<BrainCallOutput> {
+        Ok(BrainCallOutput {
+            display_output: Self::display_output_from_value(&response.content)?,
+            delegation_payload: Some(response.content),
+            merge_directive: response.merge_directive,
+        })
+    }
+
+    fn display_output_from_value(value: &Value) -> Result<String> {
+        Ok(match value {
+            Value::String(content) => content.clone(),
+            other => serde_json::to_string_pretty(other)?,
+        })
     }
 
     fn critic_messages(prompt: &str) -> Vec<Message> {
@@ -3271,6 +3286,7 @@ impl AgentRuntime {
                 let mut delegation_follow_up: Option<CoordinatorTurn> = None;
                 let failed = match completion_result {
                     Ok(Ok(content)) => {
+                        let display_output = content.display_output.clone();
                         last_state = self
                             .persist_event(
                                 &session_id,
@@ -3278,7 +3294,7 @@ impl AgentRuntime {
                                 ExecutionEvent::MessageMerged {
                                     trace_id: planning_trace_id.clone(),
                                     task_step_id: current_task_step_id.clone(),
-                                    content: content.clone(),
+                                    content: display_output.clone(),
                                 },
                             )
                             .await?;
@@ -3289,7 +3305,11 @@ impl AgentRuntime {
                                 ExecutionEvent::TaskStepCompleted {
                                     trace_id: planning_trace_id.clone(),
                                     task_step_id: task_step_id.clone(),
-                                    summary: content.lines().next().unwrap_or_default().to_string(),
+                                    summary: display_output
+                                        .lines()
+                                        .next()
+                                        .unwrap_or_default()
+                                        .to_string(),
                                 },
                             )
                             .await?;
@@ -3305,8 +3325,10 @@ impl AgentRuntime {
                             let result = Self::worker_delegation_result(
                                 DelegationStatus::Completed,
                                 format!("delegated step completed: {}", request.goal),
-                                Some(content.clone()),
+                                Some(display_output.clone()),
                                 &request.result_contract,
+                                content.delegation_payload.clone(),
+                                content.merge_directive.clone(),
                             );
                             self.persist_event(
                                 &session_id,
@@ -3329,7 +3351,7 @@ impl AgentRuntime {
                                 },
                             });
                         }
-                        final_output = content;
+                        final_output = display_output;
                         let result_kind = match &worker_execution {
                             WorkerExecution::Knowledge { .. } => "knowledge",
                             WorkerExecution::Action { .. } => "action",
@@ -3442,6 +3464,8 @@ impl AgentRuntime {
                                 format!("delegated step failed: {error}"),
                                 Some(failure_output.clone()),
                                 &request.result_contract,
+                                None,
+                                None,
                             );
                             self.persist_event(
                                 &session_id,
@@ -3481,6 +3505,8 @@ impl AgentRuntime {
                                 "delegated step timed out".to_string(),
                                 None,
                                 &request.result_contract,
+                                None,
+                                None,
                             );
                             self.persist_event(
                                 &session_id,
@@ -4384,48 +4410,52 @@ mod tests {
             action: &str,
             payload: Value,
             _profile: &AgentProfile,
-        ) -> Result<Value> {
-            Ok(json!({
-                "action": action,
-                "payload": payload,
-                "status": "placeholder",
-                "merge_directive": {
-                    "action": "Replace",
-                    "steps": [
-                        {
-                            "id": TaskStepId::new(),
-                            "kind": "Tool",
-                            "instruction": "shell:printf 'action directive merged\\n'",
-                            "status": "Planned",
-                            "delegatable": false
-                        }
-                    ],
-                    "summary": "apply action merge directive"
-                }
-            }))
+        ) -> Result<ActionResponse> {
+            Ok(ActionResponse {
+                content: json!({
+                    "action": action,
+                    "payload": payload,
+                    "status": "placeholder",
+                }),
+                merge_directive: Some(DelegationMergeDirective {
+                    action: QueueUpdateAction::Replace,
+                    steps: vec![TaskStep {
+                        id: TaskStepId::new(),
+                        kind: TaskStepKind::Tool,
+                        instruction: "shell:printf 'action directive merged\\n'".to_string(),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
+                    summary: Some("apply action merge directive".to_string()),
+                }),
+            })
         }
     }
 
     #[async_trait]
     impl KnowledgeProvider for DirectiveKnowledgeProvider {
-        async fn retrieve(&self, query: &str, _profile: &AgentProfile) -> Result<Value> {
-            Ok(json!({
-                "query": query,
-                "status": "placeholder",
-                "merge_directive": {
-                    "action": "Append",
-                    "steps": [
-                        {
-                            "id": TaskStepId::new(),
-                            "kind": "Tool",
-                            "instruction": "shell:printf 'knowledge directive merged\\n'",
-                            "status": "Planned",
-                            "delegatable": false
-                        }
-                    ],
-                    "summary": "apply knowledge merge directive"
-                }
-            }))
+        async fn retrieve(
+            &self,
+            query: &str,
+            _profile: &AgentProfile,
+        ) -> Result<KnowledgeResponse> {
+            Ok(KnowledgeResponse {
+                content: json!({
+                    "query": query,
+                    "status": "placeholder",
+                }),
+                merge_directive: Some(DelegationMergeDirective {
+                    action: QueueUpdateAction::Append,
+                    steps: vec![TaskStep {
+                        id: TaskStepId::new(),
+                        kind: TaskStepKind::Tool,
+                        instruction: "shell:printf 'knowledge directive merged\\n'".to_string(),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
+                    summary: Some("apply knowledge merge directive".to_string()),
+                }),
+            })
         }
     }
 
