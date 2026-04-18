@@ -413,6 +413,11 @@ impl PlanningTraceSummary {
             ExecutionEvent::DelegationCompleted { result, .. } => {
                 self.outcome = Some(format!("delegation_{:?}", result.status));
             }
+            ExecutionEvent::StatusAnswerRecorded { .. } => {
+                if self.outcome.is_none() {
+                    self.outcome = Some("status_answered".to_string());
+                }
+            }
             ExecutionEvent::MessageMerged { .. } => {
                 if self.outcome.is_none() {
                     self.outcome = Some("message_merged".to_string());
@@ -686,6 +691,13 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
                 preview_text(&error.message)
             ),
         ),
+        ExecutionEvent::StatusAnswerRecorded {
+            source, content, ..
+        } => (
+            PlanningTraceNodeKind::Merge,
+            "StatusAnswerRecorded",
+            format!("source={source:?} {}", preview_text(content)),
+        ),
         ExecutionEvent::MessageMerged { content, .. } => (
             PlanningTraceNodeKind::Merge,
             "MessageMerged",
@@ -816,6 +828,7 @@ fn planning_trace_id_for_event(event: &ExecutionEvent) -> Option<PlanningTraceId
         | ExecutionEvent::ToolCallStdoutChunk { trace_id, .. }
         | ExecutionEvent::ToolCallCompleted { trace_id, .. }
         | ExecutionEvent::ToolCallFailed { trace_id, .. }
+        | ExecutionEvent::StatusAnswerRecorded { trace_id, .. }
         | ExecutionEvent::MessageMerged { trace_id, .. } => trace_id.clone(),
         ExecutionEvent::PlannerDecisionRecorded { trace_id, .. } => Some(trace_id.clone()),
         _ => None,
@@ -2002,6 +2015,12 @@ mod tests {
                     reason: "dispatch resumed status-check worker turn from session context"
                         .to_string(),
                 },
+                ExecutionEvent::StatusAnswerRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    source: xagents_core::StatusAnswerSource::Memory,
+                    content: "status-check answer from session memory".to_string(),
+                },
             ],
             active_events: Vec::new(),
             latest_snapshot: None,
@@ -2014,11 +2033,17 @@ mod tests {
             .expect("trace should exist");
         let nodes = trace.nodes();
 
-        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes.len(), 3);
         assert_eq!(nodes[0].kind, PlanningTraceNodeKind::ResumeObserve);
         assert!(nodes[0].summary.contains("non_consuming_resumed=true"));
         assert_eq!(nodes[1].kind, PlanningTraceNodeKind::ResumePlan);
         assert!(nodes[1].summary.contains("non_consuming_resumed=true"));
+        assert_eq!(nodes[2].kind, PlanningTraceNodeKind::Merge);
+        assert_eq!(nodes[2].event_name, "StatusAnswerRecorded");
+        assert!(nodes[2].summary.contains("source=Memory"));
+
+        let summary = PlanningTraceSummary::from_trace(&trace);
+        assert_eq!(summary.outcome.as_deref(), Some("status_answered"));
     }
 
     #[tokio::test]

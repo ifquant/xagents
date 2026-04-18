@@ -19,9 +19,10 @@ use xagents_core::{
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
     ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, TaskId,
-    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
-    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -3866,9 +3867,10 @@ impl AgentRuntime {
                     .persist_event(
                         &session_id,
                         &mut events,
-                        ExecutionEvent::MessageMerged {
+                        ExecutionEvent::StatusAnswerRecorded {
                             trace_id: planning_trace_id.clone(),
                             task_step_id: current_task_step_id.clone(),
+                            source: StatusAnswerSource::Memory,
                             content: status_reply.clone(),
                         },
                     )
@@ -6074,6 +6076,12 @@ mod tests {
             .expect("resume");
         assert!(resumed.events.iter().any(|event| matches!(
             event,
+            ExecutionEvent::StatusAnswerRecorded { source, content, .. }
+                if *source == StatusAnswerSource::Memory
+                    && content.contains("status-check answer from session memory")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
             ExecutionEvent::CoordinatorObservationRecorded {
                 non_consuming_resumed,
                 ..
@@ -6140,6 +6148,12 @@ mod tests {
             .resume_session(&first.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::StatusAnswerRecorded { source, content, .. }
+                if *source == StatusAnswerSource::Memory
+                    && content.contains("status-check answer from session memory")
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorObservationRecorded {

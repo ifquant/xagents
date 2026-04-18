@@ -430,6 +430,11 @@ pub enum DelegationStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum StatusAnswerSource {
+    Memory,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DelegationMemoryEntry {
     pub task_step_id: TaskStepId,
     pub goal: String,
@@ -732,6 +737,12 @@ pub enum ExecutionEvent {
         task_step_id: Option<TaskStepId>,
         content: String,
     },
+    StatusAnswerRecorded {
+        trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
+        source: StatusAnswerSource,
+        content: String,
+    },
     CompactionRequested {
         upto_seq: u64,
         reason: String,
@@ -773,6 +784,7 @@ impl ExecutionState {
             | ExecutionEvent::ToolCallStarted { .. }
             | ExecutionEvent::ToolCallStdoutChunk { .. }
             | ExecutionEvent::MessageMerged { .. }
+            | ExecutionEvent::StatusAnswerRecorded { .. }
             | ExecutionEvent::CompactionRequested { .. }
             | ExecutionEvent::CompactionCompleted { .. } => match event {
                 ExecutionEvent::ToolCallRequested { .. } => Self::WaitingForApproval,
@@ -853,11 +865,11 @@ mod tests {
 
     #[test]
     fn execution_event_round_trips() {
-        let event = ExecutionEvent::ToolCallDenied {
+        let event = ExecutionEvent::StatusAnswerRecorded {
             trace_id: Some(PlanningTraceId::new()),
             task_step_id: Some(TaskStepId::new()),
-            call_id: ToolCallId::new(),
-            reason: "blocked".to_string(),
+            source: StatusAnswerSource::Memory,
+            content: "status answer".to_string(),
         };
 
         let json = serde_json::to_string(&event).expect("serialize");

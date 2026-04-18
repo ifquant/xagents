@@ -408,6 +408,7 @@ worker 当前对 profile binding 的消费方式是：
 - `CoordinatorPlanned`
 - `ToolCallRequested` / `ToolCallStarted` / `ToolCallCompleted` / `ToolCallFailed`
 - `MessageMerged`
+- `StatusAnswerRecorded`
 
 `session` 层现在还会在写入事件时同步维护一个按 session 落盘的 trace summary 索引：
 
@@ -624,7 +625,7 @@ trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把�
 - `TaskStepStarted` -> `step-start`
 - `TaskStepCompleted` / `TaskStepFailed` -> `step-complete`
 - `ToolCall*` -> `execute`
-- `MessageMerged` -> `merge`
+- `MessageMerged` / `StatusAnswerRecorded` -> `merge`
 
 这样 `xagents trace <session-id> <trace-id>` 会先给出更接近 Claude Code 风格心智模型的 `observe -> plan -> step-start -> execute -> step-complete -> merge` 序列，再由需要的人继续往下追具体事件。
 
