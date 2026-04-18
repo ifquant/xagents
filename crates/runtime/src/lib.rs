@@ -946,7 +946,7 @@ impl AgentRuntime {
                         planner_request: Some(turn.prompt.clone()),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(QueueUpdateAction::Resume),
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: memory_packet.active_queue_preplanned.unwrap_or(false),
                     });
@@ -1865,7 +1865,7 @@ impl AgentRuntime {
     ) {
         let next_state = match action {
             QueueUpdateAction::Stop => None,
-            QueueUpdateAction::Replace => ActiveQueueState::from_queue(
+            QueueUpdateAction::Resume | QueueUpdateAction::Replace => ActiveQueueState::from_queue(
                 source_request,
                 planning_trace_id,
                 queue,
@@ -1969,7 +1969,7 @@ impl AgentRuntime {
                     current_queue_goal = Some(goal.clone());
                     current_queue_done_condition = Some(done_condition.clone());
                     match queue_update_action {
-                        QueueUpdateAction::Replace => {
+                        QueueUpdateAction::Resume | QueueUpdateAction::Replace => {
                             current_queue_steps = queue.steps.clone();
                         }
                         QueueUpdateAction::Append => {
@@ -2249,6 +2249,7 @@ impl AgentRuntime {
     fn queue_update_action_from_decision_payload(payload: &Value) -> Option<QueueUpdateAction> {
         match payload.get("queue_update_action").and_then(Value::as_str) {
             Some("Append") => Some(QueueUpdateAction::Append),
+            Some("Resume") => Some(QueueUpdateAction::Resume),
             Some("Replace") => Some(QueueUpdateAction::Replace),
             Some("Stop") => Some(QueueUpdateAction::Stop),
             _ => None,
@@ -5500,6 +5501,13 @@ mod tests {
         });
         assert!(resumed.events.iter().any(|event| matches!(
             event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, trace_id, .. }
+                if *queue_update_action == QueueUpdateAction::Resume
+                    && initial_trace_id.is_some()
+                    && *trace_id == initial_trace_id
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
             ExecutionEvent::CoordinatorPlanned { trace_id, instruction, reason, preplanned, .. }
                 if instruction == "shell:printf 'second queue step\\n'"
                     && initial_trace_id.is_some()
@@ -5599,6 +5607,11 @@ mod tests {
             .resume_session(&first.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, .. }
+                if *queue_update_action == QueueUpdateAction::Resume
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorObservationRecorded { preplanned, .. } if *preplanned

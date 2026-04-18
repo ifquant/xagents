@@ -468,6 +468,7 @@ impl NullBrainProvider {
                             "delegation_kind": format!("{:?}", observation.result_contract.kind),
                             "queue_update_action": match merge_directive.action {
                                 QueueUpdateAction::Append => "Append",
+                                QueueUpdateAction::Resume => "Resume",
                                 QueueUpdateAction::Replace => "Replace",
                                 QueueUpdateAction::Stop => "Stop",
                             },
@@ -935,6 +936,7 @@ impl NullBrainProvider {
                     "frontloaded": true,
                     "queue_update_action": match queue_update_action {
                         QueueUpdateAction::Append => "Append",
+                        QueueUpdateAction::Resume => "Resume",
                         QueueUpdateAction::Replace => "Replace",
                         QueueUpdateAction::Stop => "Stop",
                     },

@@ -281,6 +281,7 @@ pub struct PlannerContextPacket {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum QueueUpdateAction {
+    Resume,
     Append,
     Replace,
     Stop,
