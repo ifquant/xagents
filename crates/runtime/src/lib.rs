@@ -703,7 +703,7 @@ impl AgentRuntime {
         task_step: &TaskStep,
         spawned_children: u8,
     ) -> bool {
-        task_step.delegatable
+        (matches!(task_step.kind, TaskStepKind::Delegation) || task_step.delegatable)
             && !matches!(
                 profile.sub_agent_policy.worker_spawn_strategy,
                 WorkerSpawnStrategy::Never
@@ -1386,7 +1386,7 @@ impl AgentRuntime {
                 }
                 let planning_trace_id = PlanningTraceId::new();
                 let decision = Self::plan_decision(
-                    Self::planned_path_for_prompt(&next_step.instruction),
+                    Self::planning_path_for_step(&next_step),
                     Some(next_step.instruction.clone()),
                     "model emitted explicit queue follow-up after external result",
                     0.84,
@@ -1472,6 +1472,17 @@ impl AgentRuntime {
             PlannedExecutionPath::Model => TaskStepKind::Model,
             PlannedExecutionPath::Knowledge => TaskStepKind::Knowledge,
             PlannedExecutionPath::Action => TaskStepKind::Action,
+        }
+    }
+
+    fn planning_path_for_step(step: &TaskStep) -> PlannedExecutionPath {
+        match step.kind {
+            TaskStepKind::Tool => PlannedExecutionPath::Tool,
+            TaskStepKind::Model => PlannedExecutionPath::Model,
+            TaskStepKind::Knowledge => PlannedExecutionPath::Knowledge,
+            TaskStepKind::Action => PlannedExecutionPath::Action,
+            TaskStepKind::Delegation => Self::planned_path_for_prompt(&step.instruction),
+            TaskStepKind::CriticReview => PlannedExecutionPath::Model,
         }
     }
 
@@ -1574,7 +1585,7 @@ impl AgentRuntime {
                     steps: resumed_steps,
                 },
                 decision: Self::plan_decision(
-                    Self::planned_path_for_prompt(&first_step.instruction),
+                    Self::planning_path_for_step(&first_step),
                     Some(first_step.instruction.clone()),
                     "resume unfinished queue from session memory",
                     0.91,
@@ -4517,10 +4528,10 @@ mod tests {
             }
             let step = TaskStep {
                 id: TaskStepId::new(),
-                kind: TaskStepKind::Model,
+                kind: TaskStepKind::Delegation,
                 instruction: "summarize delegated work".to_string(),
                 status: TaskStepStatus::Planned,
-                delegatable: true,
+                delegatable: false,
             };
             Some(PlanningArtifact {
                 goal: "delegate a model step".to_string(),
@@ -4568,10 +4579,10 @@ mod tests {
             }
             let step = TaskStep {
                 id: TaskStepId::new(),
-                kind: TaskStepKind::Model,
+                kind: TaskStepKind::Delegation,
                 instruction: "summarize delegated work".to_string(),
                 status: TaskStepStatus::Planned,
-                delegatable: true,
+                delegatable: false,
             };
             Some(PlanningArtifact {
                 goal: "delegate a model step".to_string(),
@@ -5118,6 +5129,43 @@ mod tests {
                 .as_deref()
                 .is_some_and(|summary| summary.contains("delegated step completed"))
         );
+    }
+
+    #[tokio::test]
+    async fn model_backed_planner_can_emit_explicit_delegation_step() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("knowledge.placeholder".to_string());
+
+        let handle = runtime
+            .start_task("delegate look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(
+            handle.final_output.trim(),
+            "knowledge placeholder for workspace layout"
+        );
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { planning_artifact, .. }
+                if planning_artifact.queue.steps.first().is_some_and(|step| {
+                    step.kind == TaskStepKind::Delegation
+                })
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::DelegationRequested { request, .. }
+                if request.goal.contains("execute delegated step `knowledge:workspace layout`")
+        )));
     }
 
     #[tokio::test]

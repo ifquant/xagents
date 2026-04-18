@@ -186,6 +186,7 @@ pub enum TaskStepKind {
     Model,
     Knowledge,
     Action,
+    Delegation,
     CriticReview,
 }
 

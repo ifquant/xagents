@@ -224,6 +224,35 @@ impl NullBrainProvider {
             .iter()
             .any(|binding| binding.starts_with("action."));
 
+        if let Some(delegated_request) = lower.strip_prefix("delegate ") {
+            let delegated_request = delegated_request.trim();
+            if !delegated_request.is_empty() && has_model {
+                let delegated_instruction =
+                    Self::delegation_instruction(delegated_request, has_knowledge, has_action);
+                return Self::serialize_planning_artifact(PlanningArtifact {
+                    goal: format!("delegate {delegated_request}"),
+                    queue: TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Delegation,
+                            instruction: delegated_instruction.clone(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    },
+                    decision: PlanDecision {
+                        path: Self::path_for_instruction(&delegated_instruction),
+                        instruction: Some(delegated_instruction),
+                        reason: "planner selected an explicit delegation step".to_string(),
+                        confidence: 0.86,
+                        payload: serde_json::json!({ "kind": "delegation-step" }),
+                    },
+                    done_condition: "delegation step completed or planner stops".to_string(),
+                    replan_reason: "explicit delegation request".to_string(),
+                });
+            }
+        }
+
         if (lower.starts_with("continue after ")
             || serde_json::from_str::<ExternalObservationRequest>(normalized).is_ok()
             || matches!(observation, Some(PlannerObservation::ExternalResult(_))))
@@ -495,7 +524,49 @@ impl NullBrainProvider {
             done_condition: "queue exhausted or planner stops".to_string(),
             replan_reason: "placeholder planner output".to_string(),
         };
+        Self::serialize_planning_artifact(artifact)
+    }
+
+    fn serialize_planning_artifact(artifact: PlanningArtifact) -> String {
         serde_json::to_string(&artifact).expect("planning artifact should serialize")
+    }
+
+    fn path_for_instruction(instruction: &str) -> PlannedExecutionPath {
+        if instruction.starts_with("knowledge:") {
+            PlannedExecutionPath::Knowledge
+        } else if instruction.starts_with("action:") {
+            PlannedExecutionPath::Action
+        } else if instruction.contains(':') {
+            PlannedExecutionPath::Tool
+        } else {
+            PlannedExecutionPath::Model
+        }
+    }
+
+    fn delegation_instruction(
+        delegated_request: &str,
+        has_knowledge: bool,
+        has_action: bool,
+    ) -> String {
+        let trimmed = delegated_request.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if has_knowledge
+            && let Some(query) = lower
+                .strip_prefix("look up ")
+                .or_else(|| lower.strip_prefix("research "))
+                .or_else(|| lower.strip_prefix("recall "))
+        {
+            return format!("knowledge:{}", query.trim());
+        }
+        if has_action
+            && let Some(action_name) = lower
+                .strip_prefix("run action ")
+                .or_else(|| lower.strip_prefix("invoke action "))
+                .or_else(|| lower.strip_prefix("trigger action "))
+        {
+            return format!("action:{}:{{}}", action_name.trim());
+        }
+        trimmed.to_string()
     }
 
     fn replan_original_request(request: &str) -> Option<String> {
@@ -591,8 +662,8 @@ mod tests {
     use xagents_core::{
         AgentProfile, CriticReviewObservation, DelegationObservation, ExternalObservationRequest,
         PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket,
-        PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId, TimeoutObservation,
-        ToolFailureObservation,
+        PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId, TaskStepKind,
+        TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -736,6 +807,30 @@ mod tests {
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_can_emit_explicit_delegation_step() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            "delegate look up workspace layout",
+            &AgentProfile {
+                brain_bindings: vec![
+                    "model.stub".to_string(),
+                    "knowledge.placeholder".to_string(),
+                ],
+                ..AgentProfile::coding_default()
+            },
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.queue.steps.len(), 1);
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Delegation);
+        assert_eq!(
+            artifact.queue.steps[0].instruction,
+            "knowledge:workspace layout"
+        );
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Knowledge);
     }
 
     #[test]
