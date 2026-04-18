@@ -1773,6 +1773,7 @@ impl AgentRuntime {
                         "request": request,
                         "last_queue_update_action": memory_packet.last_queue_update_action,
                         "active_queue_trace_id": memory_packet.active_queue_trace_id,
+                        "active_queue_preplanned": memory_packet.active_queue_preplanned,
                     }),
                 ),
                 done_condition: memory_packet
@@ -1920,6 +1921,7 @@ impl AgentRuntime {
         let mut current_queue_done_condition = None;
         let mut last_queue_update_action = None;
         let mut current_queue_trace_id = None;
+        let mut current_queue_preplanned = None;
         let mut delegation_history: HashMap<TaskStepId, DelegationMemoryEntry> = HashMap::new();
 
         for event in events {
@@ -1937,6 +1939,7 @@ impl AgentRuntime {
                 }
                 ExecutionEvent::TaskQueueRecorded {
                     trace_id,
+                    preplanned,
                     queue_update_action,
                     queue,
                     goal,
@@ -1944,6 +1947,7 @@ impl AgentRuntime {
                     ..
                 } => {
                     current_queue_trace_id = trace_id.clone();
+                    current_queue_preplanned = Some(*preplanned);
                     last_queue_update_action = Some(queue_update_action.clone());
                     current_queue_goal = Some(goal.clone());
                     current_queue_done_condition = Some(done_condition.clone());
@@ -2093,6 +2097,7 @@ impl AgentRuntime {
             active_queue_done_condition: current_queue_done_condition,
             last_queue_update_action,
             active_queue_trace_id: current_queue_trace_id,
+            active_queue_preplanned: current_queue_preplanned,
             delegation_history: delegation_history.into_values().collect(),
         }
     }
@@ -7402,6 +7407,7 @@ mod tests {
             Some(QueueUpdateAction::Replace)
         );
         assert!(packet.active_queue_trace_id.is_some());
+        assert_eq!(packet.active_queue_preplanned, Some(false));
         let active_queue = packet.active_queue.expect("active queue snapshot");
         assert_eq!(active_queue.steps.len(), 2);
         assert!(
@@ -7414,5 +7420,31 @@ mod tests {
         assert!(planner_prompt.contains("active_queue_memory:"));
         assert!(planner_prompt.contains("trace_id="));
         assert!(planner_prompt.contains("action=Some(Replace)"));
+        assert!(planner_prompt.contains("preplanned=Some(false)"));
+    }
+
+    #[tokio::test]
+    async fn resume_context_carries_preplanned_queue_provenance() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        profile.permission_policy.auto_allow = true;
+        profile.control_plane_policy.max_planner_rounds = 1;
+
+        let handle = runtime
+            .start_task("shell:printf 'deny recovery\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let context = runtime
+            .resume_context(&handle.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.clone().expect("memory packet");
+
+        assert_eq!(packet.active_queue_preplanned, Some(true));
+        let planner_prompt = context.planner_prompt_for("continue");
+        assert!(planner_prompt.contains("preplanned=Some(true)"));
     }
 }
