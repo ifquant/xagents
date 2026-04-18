@@ -295,6 +295,8 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 这意味着 replay / trace / resumed planner context 现在都能直接看见“这一轮 observe / plan 时还剩多少 planner rounds、多少 critic reviews，以及它们各自的 timeout 配置”。
 
+而且这组字段现在已经不只是“看得见”。built-in `model-backed` planner 也开始真的读取它：当 `remaining_planner_rounds <= 1`，且当前请求能明确路由到 `tool` / `knowledge` / `action` 时，planner 会倾向于直接前置一个 follow-up `model` step，把“执行显式动作”与“整理结果并收束”打包进同一个 `TaskQueue`，减少对下一轮 replanning 的依赖。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：
@@ -585,6 +587,8 @@ planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue
 其中 `TaskQueueRecorded` 现在也会带 `queue_update_action`，明确这次 queue 更新是 `Append`、`Replace` 还是 `Stop`。这样 trace / replay 看到的不只是“队列长什么样”，还能直接看出 coordinator 是在替换当前工作队列，还是在现有队列后面追加步骤。
 
 如果同一个 `PlanningArtifact` 里本来就有多个 `Planned` steps，runtime 现在会把它们收进显式 active queue state：当前 step 成功后，后续 queue step 会直接继续消费，哪怕中间经过的是 `model` step，也不需要先回 planner 重新生成下一步。只有 queue 用完，或者遇到 failure / deny / timeout / review 这类控制分支时，才重新进入 replan。
+
+这条 active queue 语义现在也已经和 control-plane budget 连起来了：低剩余 planner budget 时，planner 会主动把一个结果整理型 `model` step 前置进 queue。这样最后一轮 planning 不只是在“选下一步”，而是在“提前铺好收尾路径”。
 
 另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。并且这两条事件现在都会带上同一轮的 `control_plane_budget` snapshot，所以 trace 可以直接回答“planner 做出这次决策时还剩几轮规划 / 审查额度”。
 

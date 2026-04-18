@@ -6780,6 +6780,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn low_planner_budget_frontloads_follow_up_into_single_queue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("knowledge.placeholder".to_string());
+        profile.control_plane_policy.max_planner_rounds = 1;
+
+        let handle = runtime
+            .start_task("look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::PlannerDecisionRecorded { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::TaskStepCompleted { .. }))
+                .count(),
+            2
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue, .. }
+                if queue.steps.len() == 2
+                    && queue.steps[0].instruction == "knowledge:workspace layout"
+                    && queue.steps[1]
+                        .instruction
+                        .contains("summarize the knowledge result and finish the task")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("knowledge placeholder for workspace layout")
+        )));
+    }
+
+    #[tokio::test]
     async fn critic_timeout_policy_uses_control_plane_timeout() {
         let dir = tempdir().expect("tempdir");
         let mut brain_registry = BrainRegistry::default();

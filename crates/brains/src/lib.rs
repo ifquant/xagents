@@ -362,6 +362,12 @@ impl NullBrainProvider {
             .unwrap_or_else(|| request.trim());
         let lower = normalized.to_ascii_lowercase();
         let observation = packet.as_ref().map(|packet| &packet.observation);
+        let should_frontload_follow_up = packet.as_ref().is_some_and(|packet| {
+            matches!(
+                packet.observation,
+                PlannerObservation::InitialInput | PlannerObservation::ResumedInput { .. }
+            ) && packet.control_plane_budget.remaining_planner_rounds <= 1
+        });
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -573,7 +579,7 @@ impl NullBrainProvider {
         {
             let term = term.trim();
             if has_search && !term.is_empty() {
-                return Self::serialize_plan_decision(PlanDecision {
+                let decision = PlanDecision {
                     path: PlannedExecutionPath::Tool,
                     instruction: Some(format!("search:{term}:.")),
                     reason: "planner selected search tool for lookup-style request".to_string(),
@@ -583,7 +589,15 @@ impl NullBrainProvider {
                         "pattern": term,
                         "path": "."
                     }),
-                });
+                };
+                if should_frontload_follow_up && has_model {
+                    return Self::serialize_frontloaded_follow_up_artifact(
+                        normalized,
+                        decision,
+                        "summarize the search results and finish the task",
+                    );
+                }
+                return Self::serialize_plan_decision(decision);
             }
         }
 
@@ -593,7 +607,7 @@ impl NullBrainProvider {
         {
             let path = path.trim();
             if has_filesystem && !path.is_empty() {
-                return Self::serialize_plan_decision(PlanDecision {
+                let decision = PlanDecision {
                     path: PlannedExecutionPath::Tool,
                     instruction: Some(format!("fs:read:{path}")),
                     reason: "planner selected filesystem read for file-open request".to_string(),
@@ -603,14 +617,22 @@ impl NullBrainProvider {
                         "action": "read",
                         "path": path
                     }),
-                });
+                };
+                if should_frontload_follow_up && has_model {
+                    return Self::serialize_frontloaded_follow_up_artifact(
+                        normalized,
+                        decision,
+                        "summarize the file contents and finish the task",
+                    );
+                }
+                return Self::serialize_plan_decision(decision);
             }
         }
 
         if let Some(path) = lower.strip_prefix("list ") {
             let path = path.trim();
             if has_filesystem && !path.is_empty() {
-                return Self::serialize_plan_decision(PlanDecision {
+                let decision = PlanDecision {
                     path: PlannedExecutionPath::Tool,
                     instruction: Some(format!("fs:list:{path}")),
                     reason: "planner selected filesystem list for directory listing request"
@@ -621,7 +643,15 @@ impl NullBrainProvider {
                         "action": "list",
                         "path": path
                     }),
-                });
+                };
+                if should_frontload_follow_up && has_model {
+                    return Self::serialize_frontloaded_follow_up_artifact(
+                        normalized,
+                        decision,
+                        "summarize the directory listing and finish the task",
+                    );
+                }
+                return Self::serialize_plan_decision(decision);
             }
         }
 
@@ -632,14 +662,22 @@ impl NullBrainProvider {
         {
             let query = query.trim();
             if has_knowledge && !query.is_empty() {
-                return Self::serialize_plan_decision(PlanDecision {
+                let decision = PlanDecision {
                     path: PlannedExecutionPath::Knowledge,
                     instruction: Some(format!("knowledge:{query}")),
                     reason: "planner selected knowledge provider for research-style request"
                         .to_string(),
                     confidence: 0.88,
                     payload: serde_json::json!({ "query": query }),
-                });
+                };
+                if should_frontload_follow_up && has_model {
+                    return Self::serialize_frontloaded_follow_up_artifact(
+                        normalized,
+                        decision,
+                        "summarize the knowledge result and finish the task",
+                    );
+                }
+                return Self::serialize_plan_decision(decision);
             }
         }
 
@@ -650,14 +688,22 @@ impl NullBrainProvider {
         {
             let name = name.trim();
             if has_action && !name.is_empty() {
-                return Self::serialize_plan_decision(PlanDecision {
+                let decision = PlanDecision {
                     path: PlannedExecutionPath::Action,
                     instruction: Some(format!("action:{name}:{{}}")),
                     reason: "planner selected action provider for explicit action request"
                         .to_string(),
                     confidence: 0.87,
                     payload: serde_json::json!({ "action": name, "payload": {} }),
-                });
+                };
+                if should_frontload_follow_up && has_model {
+                    return Self::serialize_frontloaded_follow_up_artifact(
+                        normalized,
+                        decision,
+                        "summarize the action result and finish the task",
+                    );
+                }
+                return Self::serialize_plan_decision(decision);
             }
         }
 
@@ -760,6 +806,58 @@ impl NullBrainProvider {
 
     fn serialize_planning_artifact(artifact: PlanningArtifact) -> String {
         serde_json::to_string(&artifact).expect("planning artifact should serialize")
+    }
+
+    fn serialize_frontloaded_follow_up_artifact(
+        request: &str,
+        decision: PlanDecision,
+        follow_up_goal: &str,
+    ) -> String {
+        let primary_instruction = decision
+            .instruction
+            .clone()
+            .expect("frontloaded artifact needs a primary instruction");
+        let primary_kind = match decision.path {
+            PlannedExecutionPath::Tool => TaskStepKind::Tool,
+            PlannedExecutionPath::Model => TaskStepKind::Model,
+            PlannedExecutionPath::Knowledge => TaskStepKind::Knowledge,
+            PlannedExecutionPath::Action => TaskStepKind::Action,
+        };
+        let artifact = PlanningArtifact {
+            goal: request.to_string(),
+            queue: TaskQueue {
+                steps: vec![
+                    TaskStep {
+                        id: TaskStepId::new(),
+                        kind: primary_kind,
+                        instruction: primary_instruction,
+                        status: TaskStepStatus::Planned,
+                        delegatable: matches!(
+                            decision.path,
+                            PlannedExecutionPath::Knowledge | PlannedExecutionPath::Model
+                        ),
+                    },
+                    TaskStep {
+                        id: TaskStepId::new(),
+                        kind: TaskStepKind::Model,
+                        instruction: format!("{follow_up_goal} for request `{request}`"),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    },
+                ],
+            },
+            decision: PlanDecision {
+                payload: serde_json::json!({
+                    "kind": "frontloaded-follow-up",
+                    "follow_up_goal": follow_up_goal,
+                    "queue_update_action": "Replace",
+                }),
+                ..decision
+            },
+            done_condition: "primary step and follow-up merge step completed".to_string(),
+            replan_reason: "low planner budget front-loaded a follow-up step".to_string(),
+        };
+        Self::serialize_planning_artifact(artifact)
     }
 
     fn path_for_instruction(instruction: &str) -> PlannedExecutionPath {
@@ -1313,6 +1411,93 @@ mod tests {
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_frontloads_knowledge_follow_up_when_planner_budget_is_low() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "look up workspace layout".to_string(),
+                originating_request: None,
+                observation: PlannerObservation::InitialInput,
+                memory_packet: None,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 1,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile {
+                brain_bindings: vec![
+                    "model.stub".to_string(),
+                    "knowledge.placeholder".to_string(),
+                ],
+                ..AgentProfile::coding_default()
+            },
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Knowledge);
+        assert_eq!(artifact.queue.steps.len(), 2);
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Knowledge);
+        assert_eq!(
+            artifact.queue.steps[0].instruction,
+            "knowledge:workspace layout"
+        );
+        assert_eq!(artifact.queue.steps[1].kind, TaskStepKind::Model);
+        assert!(
+            artifact.queue.steps[1]
+                .instruction
+                .contains("summarize the knowledge result and finish the task")
+        );
+        assert_eq!(
+            artifact.decision.payload.get("kind"),
+            Some(&serde_json::Value::String(
+                "frontloaded-follow-up".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn planner_route_keeps_single_step_when_planner_budget_is_not_low() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "look up workspace layout".to_string(),
+                originating_request: None,
+                observation: PlannerObservation::InitialInput,
+                memory_packet: None,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 2,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile {
+                brain_bindings: vec![
+                    "model.stub".to_string(),
+                    "knowledge.placeholder".to_string(),
+                ],
+                ..AgentProfile::coding_default()
+            },
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.queue.steps.len(), 1);
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Knowledge);
     }
 
     #[tokio::test]
