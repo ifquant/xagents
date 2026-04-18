@@ -2799,8 +2799,7 @@ impl AgentRuntime {
         if *planner_rounds_used >= profile.control_plane_policy.max_planner_rounds {
             return None;
         }
-        *planner_rounds_used += 1;
-        timeout(
+        let routed = timeout(
             Duration::from_secs(profile.control_plane_policy.planner_timeout_secs),
             self.planner_router.route_request(
                 planner_request,
@@ -2811,7 +2810,11 @@ impl AgentRuntime {
         )
         .await
         .ok()
-        .flatten()
+        .flatten();
+        if routed.is_some() {
+            *planner_rounds_used += 1;
+        }
+        routed
     }
 
     fn count_prior_planner_rounds(events: &[ExecutionEvent]) -> u32 {
@@ -6451,6 +6454,69 @@ mod tests {
                 if instruction == "fs:list:."
                     && reason.contains("replan after permission denial")
         )));
+    }
+
+    #[tokio::test]
+    async fn planner_probe_without_artifact_does_not_consume_last_round() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile.control_plane_policy.max_planner_rounds = 1;
+        let brains = runtime
+            .brain_registry
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let mut planner_rounds_used = 0;
+
+        let initial_probe = AgentRuntime::planner_context_packet(
+            "shell:printf 'deny recovery\\n'",
+            None,
+            PlannerObservation::InitialInput,
+            None,
+            &profile,
+            0,
+            0,
+            planner_rounds_used,
+            0,
+        );
+        let initial_routed = runtime
+            .route_request_with_policy(
+                &initial_probe,
+                None,
+                &profile,
+                Some(&brains),
+                &mut planner_rounds_used,
+            )
+            .await;
+        assert!(initial_routed.is_none());
+        assert_eq!(planner_rounds_used, 0);
+
+        let deny_probe = AgentRuntime::planner_context_packet(
+            "shell:printf 'deny recovery\\n'",
+            Some("shell:printf 'deny recovery\\n'"),
+            PlannerObservation::PermissionDenied(PermissionDeniedObservation {
+                originating_request: "shell:printf 'deny recovery\\n'".to_string(),
+                tool_name: "shell".to_string(),
+                denial_reason: "tool shell is not auto-approved".to_string(),
+            }),
+            None,
+            &profile,
+            0,
+            0,
+            planner_rounds_used,
+            0,
+        );
+        let deny_routed = runtime
+            .route_request_with_policy(
+                &deny_probe,
+                None,
+                &profile,
+                Some(&brains),
+                &mut planner_rounds_used,
+            )
+            .await;
+        assert!(deny_routed.is_some());
+        assert_eq!(planner_rounds_used, 1);
     }
 
     #[tokio::test]

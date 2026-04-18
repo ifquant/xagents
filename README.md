@@ -299,6 +299,8 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 这套 low-budget 行为现在也开始扩到 control observations：对于 `tool failure`、`review request`、`timeout`、`permission denied`，以及没有显式 `merge_directive` 的 delegation result，built-in planner 会在最后一轮 planning budget 下直接产出两步 `Model` queue，把“理解控制观察输入”和“完成收尾”打包进同一个 artifact，而不是继续只给一个松散的 model follow-up。
 
+与这条 low-budget 收束策略配套，runtime 现在也把 planner round 的计费语义收紧了：只有真正产出了 `PlanningArtifact` 的 planner route，才会消耗一轮 `remaining_planner_rounds`。像 `shell:` 这类显式前缀请求触发的空 probe，如果最后只是返回 `None`，不会再提前吃掉最后一轮 control-path budget。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：
