@@ -11,8 +11,9 @@ use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
     CriticReviewObservation, DelegationMemoryEntry, DelegationObservation, DelegationRequest,
-    DelegationResult, DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest,
-    Message, MessageRole, ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision,
+    DelegationResult, DelegationResultContract, DelegationResultKind, DelegationResultPayload,
+    DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest, Message,
+    MessageRole, ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision,
     PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
     PlanningTraceId, QueueUpdateAction, ReviewObservation, SessionCompaction, SessionId,
     SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
@@ -1848,6 +1849,7 @@ impl AgentRuntime {
                             task_step_id: task_step_id.clone(),
                             goal: request.goal.clone(),
                             expected_output: request.expected_output.clone(),
+                            result_contract: request.result_contract.clone(),
                             status: None,
                             summary: None,
                         },
@@ -1864,6 +1866,10 @@ impl AgentRuntime {
                             task_step_id: task_step_id.clone(),
                             goal: "delegated step".to_string(),
                             expected_output: "delegated step result".to_string(),
+                            result_contract: DelegationResultContract {
+                                kind: DelegationResultKind::SummaryText,
+                                format: "text/plain".to_string(),
+                            },
                             status: None,
                             summary: None,
                         });
@@ -1922,6 +1928,10 @@ impl AgentRuntime {
             parent_step_id: task_step_id?.clone(),
             goal: format!("review result for `{prompt}`"),
             expected_output: "critic review summary".to_string(),
+            result_contract: DelegationResultContract {
+                kind: DelegationResultKind::CriticReview,
+                format: "text/plain".to_string(),
+            },
             allowed_tools: profile.tool_allowlist.clone(),
             budget: profile.budget.clone(),
             timeout_secs: profile.timeout_secs,
@@ -1932,8 +1942,48 @@ impl AgentRuntime {
         DelegationResult {
             status: DelegationStatus::Completed,
             summary: summary.clone(),
-            produced_output: Some(summary),
+            produced_output: Some(summary.clone()),
+            result_payload: Some(DelegationResultPayload {
+                kind: DelegationResultKind::CriticReview,
+                content: summary,
+            }),
             critic_notes: Vec::new(),
+        }
+    }
+
+    fn delegation_result_contract_for_step(task_step: &TaskStep) -> DelegationResultContract {
+        match task_step.kind {
+            TaskStepKind::Knowledge => DelegationResultContract {
+                kind: DelegationResultKind::KnowledgeResult,
+                format: "text/plain".to_string(),
+            },
+            TaskStepKind::Action => DelegationResultContract {
+                kind: DelegationResultKind::ActionResult,
+                format: "application/json".to_string(),
+            },
+            TaskStepKind::Delegation => match Self::planned_path_for_prompt(&task_step.instruction)
+            {
+                PlannedExecutionPath::Knowledge => DelegationResultContract {
+                    kind: DelegationResultKind::KnowledgeResult,
+                    format: "text/plain".to_string(),
+                },
+                PlannedExecutionPath::Action => DelegationResultContract {
+                    kind: DelegationResultKind::ActionResult,
+                    format: "application/json".to_string(),
+                },
+                PlannedExecutionPath::Tool | PlannedExecutionPath::Model => {
+                    DelegationResultContract {
+                        kind: DelegationResultKind::SummaryText,
+                        format: "text/plain".to_string(),
+                    }
+                }
+            },
+            TaskStepKind::Tool | TaskStepKind::Model | TaskStepKind::CriticReview => {
+                DelegationResultContract {
+                    kind: DelegationResultKind::SummaryText,
+                    format: "text/plain".to_string(),
+                }
+            }
         }
     }
 
@@ -1945,17 +1995,26 @@ impl AgentRuntime {
             parent_step_id: task_step.id.clone(),
             goal: format!("execute delegated step `{}`", task_step.instruction),
             expected_output: "delegated step result".to_string(),
+            result_contract: Self::delegation_result_contract_for_step(task_step),
             allowed_tools: profile.tool_allowlist.clone(),
             budget: profile.budget.clone(),
             timeout_secs: profile.timeout_secs,
         }
     }
 
-    fn worker_delegation_result(status: DelegationStatus, summary: String) -> DelegationResult {
+    fn worker_delegation_result(
+        status: DelegationStatus,
+        summary: String,
+        result_contract: &DelegationResultContract,
+    ) -> DelegationResult {
         DelegationResult {
             status,
             summary: summary.clone(),
-            produced_output: Some(summary),
+            produced_output: Some(summary.clone()),
+            result_payload: Some(DelegationResultPayload {
+                kind: result_contract.kind.clone(),
+                content: summary,
+            }),
             critic_notes: Vec::new(),
         }
     }
@@ -2073,9 +2132,11 @@ impl AgentRuntime {
             task_step_id: request.parent_step_id.clone(),
             goal: request.goal.clone(),
             expected_output: request.expected_output.clone(),
+            result_contract: request.result_contract.clone(),
             status: result.status.clone(),
             summary: result.summary.clone(),
             produced_output: result.produced_output.clone(),
+            result_payload: result.result_payload.clone(),
         }
     }
 
@@ -3182,6 +3243,7 @@ impl AgentRuntime {
                             let result = Self::worker_delegation_result(
                                 DelegationStatus::Completed,
                                 format!("delegated step completed: {}", request.goal),
+                                &request.result_contract,
                             );
                             self.persist_event(
                                 &session_id,
@@ -3314,6 +3376,7 @@ impl AgentRuntime {
                             let result = Self::worker_delegation_result(
                                 DelegationStatus::Failed,
                                 format!("delegated step failed: {error}"),
+                                &request.result_contract,
                             );
                             self.persist_event(
                                 &session_id,
@@ -3351,6 +3414,7 @@ impl AgentRuntime {
                             let result = Self::worker_delegation_result(
                                 DelegationStatus::Failed,
                                 "delegated step timed out".to_string(),
+                                &request.result_contract,
                             );
                             self.persist_event(
                                 &session_id,
@@ -5105,12 +5169,17 @@ mod tests {
             event,
             ExecutionEvent::DelegationRequested { request, .. }
                 if request.goal.contains("execute delegated step")
+                    && request.result_contract.kind == DelegationResultKind::SummaryText
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::DelegationCompleted { result, .. }
                 if result.status == DelegationStatus::Completed
                     && result.summary.contains("delegated step completed")
+                    && result
+                        .result_payload
+                        .as_ref()
+                        .is_some_and(|payload| payload.kind == DelegationResultKind::SummaryText)
         )));
 
         let context = runtime
@@ -5128,6 +5197,10 @@ mod tests {
                 .summary
                 .as_deref()
                 .is_some_and(|summary| summary.contains("delegated step completed"))
+        );
+        assert_eq!(
+            packet.delegation_history[0].result_contract.kind,
+            DelegationResultKind::SummaryText
         );
     }
 
@@ -5165,6 +5238,7 @@ mod tests {
             event,
             ExecutionEvent::DelegationRequested { request, .. }
                 if request.goal.contains("execute delegated step `knowledge:workspace layout`")
+                    && request.result_contract.kind == DelegationResultKind::KnowledgeResult
         )));
     }
 
@@ -5202,6 +5276,11 @@ mod tests {
                     PlannerObservation::DelegationCompleted(observation)
                         if observation.originating_request == "delegate this model step"
                             && observation.status == DelegationStatus::Completed
+                            && observation.result_contract.kind == DelegationResultKind::SummaryText
+                            && observation
+                                .result_payload
+                                .as_ref()
+                                .is_some_and(|payload| payload.kind == DelegationResultKind::SummaryText)
                 )
         )));
         assert!(resumed.events.iter().any(|event| matches!(

@@ -265,7 +265,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `critic_review_mode`
 - `max_children_per_task`
 
-另外，queue 中被标记为 `delegatable` 的非 tool step 现在会显式进入 delegation contract：runtime 会记录 `DelegationRequested` / `DelegationCompleted`，并生成一个 child `Worker` 的 `AgentSpawned` 事件；delegation 完成后，这个结果还会继续被收成 typed observation 回流给 planner。现在 planner 也可以直接产出 `TaskStepKind::Delegation`，明确声明“这一步就是委托执行”，而不是只靠 runtime 从 `delegatable=true` 推断。当前这仍然不是独立 child session 生命周期。
+另外，queue 中被标记为 `delegatable` 的非 tool step 现在会显式进入 delegation contract：runtime 会记录 `DelegationRequested` / `DelegationCompleted`，并生成一个 child `Worker` 的 `AgentSpawned` 事件；delegation 完成后，这个结果还会继续被收成 typed observation 回流给 planner。现在 planner 也可以直接产出 `TaskStepKind::Delegation`，明确声明“这一步就是委托执行”，而不是只靠 runtime 从 `delegatable=true` 推断。最近一轮又把 delegation 的输入输出合同进一步 typed 化了：`DelegationRequest` 现在会带 `result_contract`，`DelegationResult` / `DelegationObservation` 会带 `result_payload`，让 parent queue 看到的不再只是一段 summary。当前这仍然不是独立 child session 生命周期。
 
 也就是说，profile 现在可以直接声明：
 

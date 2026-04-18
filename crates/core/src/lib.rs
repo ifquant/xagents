@@ -298,9 +298,11 @@ pub struct DelegationObservation {
     pub task_step_id: TaskStepId,
     pub goal: String,
     pub expected_output: String,
+    pub result_contract: DelegationResultContract,
     pub status: DelegationStatus,
     pub summary: String,
     pub produced_output: Option<String>,
+    pub result_payload: Option<DelegationResultPayload>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -361,9 +363,24 @@ pub struct DelegationRequest {
     pub parent_step_id: TaskStepId,
     pub goal: String,
     pub expected_output: String,
+    pub result_contract: DelegationResultContract,
     pub allowed_tools: Vec<String>,
     pub budget: ExecutionBudget,
     pub timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum DelegationResultKind {
+    SummaryText,
+    KnowledgeResult,
+    ActionResult,
+    CriticReview,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationResultContract {
+    pub kind: DelegationResultKind,
+    pub format: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -378,8 +395,15 @@ pub struct DelegationMemoryEntry {
     pub task_step_id: TaskStepId,
     pub goal: String,
     pub expected_output: String,
+    pub result_contract: DelegationResultContract,
     pub status: Option<DelegationStatus>,
     pub summary: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationResultPayload {
+    pub kind: DelegationResultKind,
+    pub content: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -387,6 +411,7 @@ pub struct DelegationResult {
     pub status: DelegationStatus,
     pub summary: String,
     pub produced_output: Option<String>,
+    pub result_payload: Option<DelegationResultPayload>,
     pub critic_notes: Vec<String>,
 }
 
@@ -888,9 +913,17 @@ mod tests {
             task_step_id: TaskStepId("step-1".to_string()),
             goal: "execute delegated step `summarize delegated work`".to_string(),
             expected_output: "delegated step result".to_string(),
+            result_contract: DelegationResultContract {
+                kind: DelegationResultKind::SummaryText,
+                format: "text/plain".to_string(),
+            },
             status: DelegationStatus::Completed,
             summary: "delegated step completed".to_string(),
             produced_output: Some("delegated step completed".to_string()),
+            result_payload: Some(DelegationResultPayload {
+                kind: DelegationResultKind::SummaryText,
+                content: "delegated step completed".to_string(),
+            }),
         };
 
         let json = serde_json::to_string(&observation).expect("serialize");
@@ -935,6 +968,10 @@ mod tests {
                     task_step_id: TaskStepId("step-1".to_string()),
                     goal: "delegate summary".to_string(),
                     expected_output: "delegated step result".to_string(),
+                    result_contract: DelegationResultContract {
+                        kind: DelegationResultKind::SummaryText,
+                        format: "text/plain".to_string(),
+                    },
                     status: Some(DelegationStatus::Completed),
                     summary: Some("delegated step completed".to_string()),
                 }],

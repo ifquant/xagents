@@ -797,9 +797,17 @@ mod tests {
                 task_step_id: TaskStepId("step-1".to_string()),
                 goal: "execute delegated step `summarize delegated work`".to_string(),
                 expected_output: "delegated step result".to_string(),
+                result_contract: xagents_core::DelegationResultContract {
+                    kind: xagents_core::DelegationResultKind::SummaryText,
+                    format: "text/plain".to_string(),
+                },
                 status: xagents_core::DelegationStatus::Completed,
                 summary: "delegated step completed".to_string(),
                 produced_output: Some("delegated step completed".to_string()),
+                result_payload: Some(xagents_core::DelegationResultPayload {
+                    kind: xagents_core::DelegationResultKind::SummaryText,
+                    content: "delegated step completed".to_string(),
+                }),
             })
             .expect("serialize observation"),
             &AgentProfile::coding_default(),

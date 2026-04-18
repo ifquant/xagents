@@ -479,10 +479,11 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             PlanningTraceNodeKind::Execute,
             "DelegationRequested",
             format!(
-                "task_step_id={} goal={} expected_output={}",
+                "task_step_id={} goal={} expected_output={} contract={:?}",
                 task_step_id.0,
                 preview_text(&request.goal),
-                preview_text(&request.expected_output)
+                preview_text(&request.expected_output),
+                request.result_contract.kind
             ),
         ),
         ExecutionEvent::DelegationCompleted {
@@ -493,10 +494,16 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             PlanningTraceNodeKind::Execute,
             "DelegationCompleted",
             format!(
-                "task_step_id={} status={:?} summary={}",
+                "task_step_id={} status={:?} summary={} payload={}",
                 task_step_id.0,
                 result.status,
-                preview_text(&result.summary)
+                preview_text(&result.summary),
+                preview_option(
+                    result
+                        .result_payload
+                        .as_ref()
+                        .map(|payload| payload.content.as_str())
+                )
             ),
         ),
         ExecutionEvent::ToolCallRequested { call, .. } => (
@@ -599,9 +606,10 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&review.critique)
         ),
         PlannerObservation::DelegationCompleted(observation) => format!(
-            "delegation_completed request={} goal={} status={:?} summary={}",
+            "delegation_completed request={} goal={} contract={:?} status={:?} summary={}",
             preview_text(&observation.originating_request),
             preview_text(&observation.goal),
+            observation.result_contract.kind,
             observation.status,
             preview_text(&observation.summary)
         ),
