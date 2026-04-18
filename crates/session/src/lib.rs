@@ -502,7 +502,8 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
                     result
                         .result_payload
                         .as_ref()
-                        .map(|payload| payload.content.as_str())
+                        .map(|payload| preview_json(&payload.content))
+                        .as_deref()
                 )
             ),
         ),
@@ -606,12 +607,19 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&review.critique)
         ),
         PlannerObservation::DelegationCompleted(observation) => format!(
-            "delegation_completed request={} goal={} contract={:?} status={:?} summary={}",
+            "delegation_completed request={} goal={} contract={:?} status={:?} summary={} payload={}",
             preview_text(&observation.originating_request),
             preview_text(&observation.goal),
             observation.result_contract.kind,
             observation.status,
-            preview_text(&observation.summary)
+            preview_text(&observation.summary),
+            preview_option(
+                observation
+                    .result_payload
+                    .as_ref()
+                    .map(|payload| preview_json(&payload.content))
+                    .as_deref()
+            )
         ),
         PlannerObservation::PermissionDenied(denied) => format!(
             "permission_denied request={} tool={} reason={}",

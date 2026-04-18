@@ -403,7 +403,7 @@ pub struct DelegationMemoryEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DelegationResultPayload {
     pub kind: DelegationResultKind,
-    pub content: String,
+    pub content: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -922,7 +922,7 @@ mod tests {
             produced_output: Some("delegated step completed".to_string()),
             result_payload: Some(DelegationResultPayload {
                 kind: DelegationResultKind::SummaryText,
-                content: "delegated step completed".to_string(),
+                content: Value::String("delegated step completed".to_string()),
             }),
         };
 

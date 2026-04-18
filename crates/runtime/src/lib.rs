@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -1952,7 +1952,7 @@ impl AgentRuntime {
             produced_output: Some(summary.clone()),
             result_payload: Some(DelegationResultPayload {
                 kind: DelegationResultKind::CriticReview,
-                content: summary,
+                content: Value::String(summary),
             }),
             critic_notes: Vec::new(),
         }
@@ -2012,17 +2012,38 @@ impl AgentRuntime {
     fn worker_delegation_result(
         status: DelegationStatus,
         summary: String,
+        produced_output: Option<String>,
         result_contract: &DelegationResultContract,
     ) -> DelegationResult {
+        let payload_content = {
+            let payload_source = produced_output
+                .as_deref()
+                .filter(|output| !output.trim().is_empty())
+                .unwrap_or(summary.as_str());
+            Self::delegation_result_payload_content(result_contract, payload_source)
+        };
         DelegationResult {
             status,
             summary: summary.clone(),
-            produced_output: Some(summary.clone()),
+            produced_output,
             result_payload: Some(DelegationResultPayload {
                 kind: result_contract.kind.clone(),
-                content: summary,
+                content: payload_content,
             }),
             critic_notes: Vec::new(),
+        }
+    }
+
+    fn delegation_result_payload_content(
+        result_contract: &DelegationResultContract,
+        payload_source: &str,
+    ) -> Value {
+        match result_contract.kind {
+            DelegationResultKind::ActionResult => serde_json::from_str(payload_source)
+                .unwrap_or_else(|_| Value::String(payload_source.to_string())),
+            DelegationResultKind::SummaryText
+            | DelegationResultKind::KnowledgeResult
+            | DelegationResultKind::CriticReview => Value::String(payload_source.to_string()),
         }
     }
 
@@ -3250,6 +3271,7 @@ impl AgentRuntime {
                             let result = Self::worker_delegation_result(
                                 DelegationStatus::Completed,
                                 format!("delegated step completed: {}", request.goal),
+                                Some(content.clone()),
                                 &request.result_contract,
                             );
                             self.persist_event(
@@ -3380,9 +3402,11 @@ impl AgentRuntime {
                         if let Some(task_step_id) = &current_task_step_id
                             && let Some(request) = &delegation_request
                         {
+                            let failure_output = format!("brain execution failed: {error}");
                             let result = Self::worker_delegation_result(
                                 DelegationStatus::Failed,
                                 format!("delegated step failed: {error}"),
+                                Some(failure_output.clone()),
                                 &request.result_contract,
                             );
                             self.persist_event(
@@ -3421,6 +3445,7 @@ impl AgentRuntime {
                             let result = Self::worker_delegation_result(
                                 DelegationStatus::Failed,
                                 "delegated step timed out".to_string(),
+                                None,
                                 &request.result_contract,
                             );
                             self.persist_event(
@@ -4233,6 +4258,7 @@ mod tests {
     struct MixedQueuePlannerRouter;
     struct ResumeQueueGuardRouter;
     struct DelegatingModelStepRouter;
+    struct DelegatingActionStepRouter;
     struct DelegationReplanningRouter;
 
     #[derive(Default)]
@@ -4618,6 +4644,43 @@ mod tests {
                 ),
                 done_condition: "queue exhausted".to_string(),
                 replan_reason: "initial delegating queue".to_string(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PlannerRouter for DelegatingActionStepRouter {
+        async fn route_request(
+            &self,
+            request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
+        ) -> Option<PlanningArtifact> {
+            if AgentRuntime::is_external_result_follow_up(request) {
+                return None;
+            }
+            let step = TaskStep {
+                id: TaskStepId::new(),
+                kind: TaskStepKind::Delegation,
+                instruction: "action:sync:{\"scope\":\"docs\"}".to_string(),
+                status: TaskStepStatus::Planned,
+                delegatable: false,
+            };
+            Some(PlanningArtifact {
+                goal: "delegate an action step".to_string(),
+                queue: TaskQueue {
+                    steps: vec![step.clone()],
+                },
+                decision: AgentRuntime::plan_decision(
+                    PlannedExecutionPath::Action,
+                    Some(step.instruction.clone()),
+                    "delegate action step",
+                    1.0,
+                    json!({ "source": "delegating-action-step" }),
+                ),
+                done_condition: "queue exhausted".to_string(),
+                replan_reason: "initial delegating action queue".to_string(),
             })
         }
     }
@@ -5208,6 +5271,59 @@ mod tests {
         assert_eq!(
             packet.delegation_history[0].result_contract.kind,
             DelegationResultKind::SummaryText
+        );
+    }
+
+    #[tokio::test]
+    async fn delegatable_action_step_emits_structured_action_payload() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(DelegatingActionStepRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("action.placeholder".to_string());
+
+        let handle = runtime
+            .start_task("delegate an action step".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert!(handle.final_output.contains("\"action\": \"sync\""));
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::DelegationCompleted { result, .. }
+                if result.status == DelegationStatus::Completed
+                    && result.result_payload.as_ref().is_some_and(|payload| {
+                        payload.kind == DelegationResultKind::ActionResult
+                            && payload.content.get("action").and_then(|value| value.as_str())
+                                == Some("sync")
+                            && payload.content.get("payload").is_some()
+                            && payload.content.get("status").and_then(|value| value.as_str())
+                                == Some("placeholder")
+                    })
+        )));
+
+        let context = runtime
+            .resume_context(&handle.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.expect("memory packet");
+        assert_eq!(packet.delegation_history.len(), 1);
+        assert_eq!(
+            packet.delegation_history[0].result_contract.kind,
+            DelegationResultKind::ActionResult
         );
     }
 

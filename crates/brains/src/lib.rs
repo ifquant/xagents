@@ -848,7 +848,7 @@ mod tests {
                 produced_output: Some("delegated step completed".to_string()),
                 result_payload: Some(xagents_core::DelegationResultPayload {
                     kind: xagents_core::DelegationResultKind::SummaryText,
-                    content: "delegated step completed".to_string(),
+                    content: serde_json::Value::String("delegated step completed".to_string()),
                 }),
             })
             .expect("serialize observation"),
@@ -877,7 +877,9 @@ mod tests {
                 produced_output: Some("knowledge placeholder for workspace layout".to_string()),
                 result_payload: Some(xagents_core::DelegationResultPayload {
                     kind: xagents_core::DelegationResultKind::KnowledgeResult,
-                    content: "knowledge placeholder for workspace layout".to_string(),
+                    content: serde_json::Value::String(
+                        "knowledge placeholder for workspace layout".to_string(),
+                    ),
                 }),
             })
             .expect("serialize observation"),
