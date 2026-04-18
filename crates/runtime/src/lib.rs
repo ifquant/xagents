@@ -586,6 +586,15 @@ impl PlannerRouter for ModelBackedPlannerRouter {
         }
 
         let model_provider = brains.and_then(|providers| providers.model.as_ref())?;
+        if let Some(artifact) = model_provider
+            .plan(request, planner_prompt, profile)
+            .await
+            .ok()
+            .flatten()
+        {
+            return Some(artifact);
+        }
+
         let mut system_lines = vec![
             "planner router mode: model-backed".to_string(),
             format!("profile: {}", profile.name),
@@ -2654,6 +2663,9 @@ impl AgentRuntime {
                 profile.name
             )
         })?;
+        if let Some(critique) = model_provider.critique(prompt, profile).await? {
+            return Ok(critique);
+        }
         let response = model_provider
             .complete(&Self::critic_messages(prompt), profile)
             .await?;
@@ -4447,15 +4459,20 @@ mod tests {
             _messages: &[Message],
             _profile: &AgentProfile,
         ) -> Result<ModelResponse> {
-            Ok(ModelResponse {
-                content: "not-json".to_string(),
-                follow_up_directive: None,
-                kind: ModelResponseKind::PlannerArtifact(test_artifact(
-                    PlannedExecutionPath::Tool,
-                    Some("shell:printf 'typed planner artifact\\n'".to_string()),
-                    "typed planner artifact route",
-                )),
-            })
+            Ok(ModelResponse::new("plain model completion"))
+        }
+
+        async fn plan(
+            &self,
+            _request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+        ) -> Result<Option<PlanningArtifact>> {
+            Ok(Some(test_artifact(
+                PlannedExecutionPath::Tool,
+                Some("shell:printf 'typed planner artifact\\n'".to_string()),
+                "typed planner artifact route",
+            )))
         }
     }
 
@@ -4466,13 +4483,11 @@ mod tests {
             _messages: &[Message],
             _profile: &AgentProfile,
         ) -> Result<ModelResponse> {
-            Ok(ModelResponse {
-                content: "not-a-critique".to_string(),
-                follow_up_directive: None,
-                kind: ModelResponseKind::CriticReview {
-                    critique: "typed critic review".to_string(),
-                },
-            })
+            Ok(ModelResponse::new("plain model completion"))
+        }
+
+        async fn critique(&self, _prompt: &str, _profile: &AgentProfile) -> Result<Option<String>> {
+            Ok(Some("typed critic review".to_string()))
         }
     }
 

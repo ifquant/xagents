@@ -90,6 +90,21 @@ impl ModelResponse {
 pub trait ModelProvider: Send + Sync {
     async fn complete(&self, messages: &[Message], profile: &AgentProfile)
     -> Result<ModelResponse>;
+
+    async fn plan(
+        &self,
+        request: &str,
+        planner_prompt: Option<&str>,
+        profile: &AgentProfile,
+    ) -> Result<Option<PlanningArtifact>> {
+        let _ = (request, planner_prompt, profile);
+        Ok(None)
+    }
+
+    async fn critique(&self, prompt: &str, profile: &AgentProfile) -> Result<Option<String>> {
+        let _ = (prompt, profile);
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -242,22 +257,32 @@ impl ModelProvider for NullBrainProvider {
             .map(|message| message.content.as_str())
             .unwrap_or("none");
 
-        if planner_context.starts_with("planner router mode: model-backed") {
-            return ModelResponse::planner_artifact(&serde_json::from_str::<PlanningArtifact>(
-                &Self::planner_route(planner_context, last_user_message, profile),
-            )?);
-        }
-
-        if planner_context.starts_with("critic review mode:") {
-            return Ok(ModelResponse::critic_review(format!(
-                "critic review placeholder for {} | request: {}",
-                profile.name, last_user_message
-            )));
-        }
-
         Ok(ModelResponse::new(format!(
             "model provider placeholder for {} | planner: {} | request: {}",
             profile.name, planner_context, last_user_message
+        )))
+    }
+
+    async fn plan(
+        &self,
+        request: &str,
+        planner_prompt: Option<&str>,
+        profile: &AgentProfile,
+    ) -> Result<Option<PlanningArtifact>> {
+        let mut planner_context = "planner router mode: model-backed".to_string();
+        if let Some(prompt) = planner_prompt {
+            planner_context.push('\n');
+            planner_context.push_str(prompt);
+        }
+        Ok(Some(serde_json::from_str::<PlanningArtifact>(
+            &Self::planner_route(&planner_context, request, profile),
+        )?))
+    }
+
+    async fn critique(&self, prompt: &str, profile: &AgentProfile) -> Result<Option<String>> {
+        Ok(Some(format!(
+            "critic review placeholder for {} | request: {}",
+            profile.name, prompt
         )))
     }
 }
@@ -826,9 +851,9 @@ mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
         AgentProfile, CriticReviewObservation, DelegationObservation, ExternalObservationRequest,
-        Message, MessageRole, PermissionDeniedObservation, PlannedExecutionPath,
-        PlannerContextPacket, PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId,
-        TaskStepKind, TimeoutObservation, ToolFailureObservation,
+        PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket,
+        PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId, TaskStepKind,
+        TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -1223,58 +1248,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn null_brain_provider_returns_typed_planner_artifact_response() {
+    async fn null_brain_provider_exposes_typed_planner_capability() {
         let provider = NullBrainProvider;
-        let response = <NullBrainProvider as super::ModelProvider>::complete(
+        let artifact = <NullBrainProvider as super::ModelProvider>::plan(
             &provider,
-            &[
-                Message {
-                    role: MessageRole::System,
-                    content: "planner router mode: model-backed".to_string(),
-                },
-                Message {
-                    role: MessageRole::User,
-                    content: "look up workspace layout".to_string(),
-                },
-            ],
+            "look up workspace layout",
+            None,
             &AgentProfile::coding_default(),
         )
         .await
-        .expect("planner completion");
+        .expect("planner route")
+        .expect("planner artifact");
 
-        match response.kind {
-            super::ModelResponseKind::PlannerArtifact(artifact) => {
-                assert_eq!(artifact.decision.path, PlannedExecutionPath::Model);
-            }
-            other => panic!("expected planner artifact response, got {other:?}"),
-        }
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Model);
     }
 
     #[tokio::test]
-    async fn null_brain_provider_returns_typed_critic_review_response() {
+    async fn null_brain_provider_exposes_typed_critic_capability() {
         let provider = NullBrainProvider;
-        let response = <NullBrainProvider as super::ModelProvider>::complete(
+        let critique = <NullBrainProvider as super::ModelProvider>::critique(
             &provider,
-            &[
-                Message {
-                    role: MessageRole::System,
-                    content: "critic review mode: review the request".to_string(),
-                },
-                Message {
-                    role: MessageRole::User,
-                    content: "shell:false".to_string(),
-                },
-            ],
+            "shell:false",
             &AgentProfile::coding_default(),
         )
         .await
-        .expect("critic completion");
+        .expect("critic route")
+        .expect("critic critique");
 
-        match response.kind {
-            super::ModelResponseKind::CriticReview { critique } => {
-                assert!(critique.contains("critic review placeholder"));
-            }
-            other => panic!("expected critic review response, got {other:?}"),
-        }
+        assert!(critique.contains("critic review placeholder"));
     }
 }

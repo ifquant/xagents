@@ -259,6 +259,13 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 因此 planner router 和 critic review 现在优先消费显式 mode-specific payload，而不是继续把 model provider 当成“返回一段字符串，再由 runtime 猜它是不是 planner/critic 输出”。
 
+再下一轮里，这两种 mode 继续从 `complete(...)` 分离成了显式 provider capability：
+
+- `ModelProvider::plan(...) -> Option<PlanningArtifact>`
+- `ModelProvider::critique(...) -> Option<String>`
+
+runtime 现在会优先走这两个专用入口；只有 provider 还没实现这些能力时，才会回退到旧的 `complete(...)` 路径。因此 `worker completion`、`planner routing`、`critic review` 现在已经开始共享同一个 binding，但不再共享同一个调用面。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：
