@@ -331,6 +331,7 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
         println!("trace_outcome={outcome}");
     }
     println!("trace_observations={}", trace.observation_count);
+    println!("trace_resumes={}", trace.resume_count);
     println!("trace_events={}", trace.event_count);
     println!("trace_last_updated_at_ns={}", trace.last_updated_at_ns);
 }
@@ -404,7 +405,9 @@ fn format_trace_node_kind(kind: PlanningTraceNodeKind) -> &'static str {
         PlanningTraceNodeKind::Observe => "observe",
         PlanningTraceNodeKind::PreparedObserve => "prepared-observe",
         PlanningTraceNodeKind::Plan => "plan",
+        PlanningTraceNodeKind::ResumePlan => "resume-plan",
         PlanningTraceNodeKind::PreparedPlan => "prepared-plan",
+        PlanningTraceNodeKind::PreparedResumePlan => "prepared-resume-plan",
         PlanningTraceNodeKind::StepStart => "step-start",
         PlanningTraceNodeKind::StepComplete => "step-complete",
         PlanningTraceNodeKind::Execute => "execute",

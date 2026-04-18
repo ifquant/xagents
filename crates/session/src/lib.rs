@@ -8,7 +8,8 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
     ControlPlaneBudgetSnapshot, ExecutionEvent, PlannedExecutionPath, PlannerObservation,
-    PlanningTraceId, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    PlanningTraceId, QueueUpdateAction, SessionCompaction, SessionId, SessionMemoryPacket,
+    SessionSnapshot,
 };
 
 #[derive(Clone, Debug)]
@@ -50,7 +51,9 @@ pub enum PlanningTraceNodeKind {
     Observe,
     PreparedObserve,
     Plan,
+    ResumePlan,
     PreparedPlan,
+    PreparedResumePlan,
     StepStart,
     StepComplete,
     Execute,
@@ -66,6 +69,8 @@ pub struct PlanningTraceSummary {
     pub outcome: Option<String>,
     #[serde(default)]
     pub observation_count: usize,
+    #[serde(default)]
+    pub resume_count: usize,
     pub event_count: usize,
     #[serde(default)]
     pub last_updated_at_ns: u128,
@@ -310,6 +315,7 @@ impl PlanningTraceSummary {
             instruction: None,
             outcome: None,
             observation_count: 0,
+            resume_count: 0,
             event_count: 0,
             last_updated_at_ns: 0,
         };
@@ -352,6 +358,14 @@ impl PlanningTraceSummary {
             }
             ExecutionEvent::CoordinatorObservationRecorded { .. } => {
                 self.observation_count += 1;
+            }
+            ExecutionEvent::TaskQueueRecorded {
+                queue_update_action,
+                ..
+            } => {
+                if *queue_update_action == QueueUpdateAction::Resume {
+                    self.resume_count += 1;
+                }
             }
             ExecutionEvent::ToolCallCompleted { .. } => {
                 self.outcome = Some("tool_completed".to_string());
@@ -455,7 +469,13 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             preplanned,
             ..
         } => (
-            if *preplanned {
+            if *queue_update_action == QueueUpdateAction::Resume {
+                if *preplanned {
+                    PlanningTraceNodeKind::PreparedResumePlan
+                } else {
+                    PlanningTraceNodeKind::ResumePlan
+                }
+            } else if *preplanned {
                 PlanningTraceNodeKind::PreparedPlan
             } else {
                 PlanningTraceNodeKind::Plan
@@ -828,6 +848,7 @@ impl FileSessionStore {
                 instruction: None,
                 outcome: None,
                 observation_count: 0,
+                resume_count: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -1131,6 +1152,7 @@ fn rebuild_trace_summaries_from_events(
                 instruction: None,
                 outcome: None,
                 observation_count: 0,
+                resume_count: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -1728,6 +1750,71 @@ mod tests {
         assert_eq!(nodes[2].kind, PlanningTraceNodeKind::PreparedPlan);
     }
 
+    #[test]
+    fn planning_trace_nodes_expose_resume_queue_nodes() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    turn_index: 3,
+                    preplanned: true,
+                    observation: PlannerObservation::ResumedInput {
+                        memory_present: true,
+                        active_event_count: 4,
+                        prior_turns_completed: 2,
+                    },
+                    control_plane_budget: test_control_plane_budget(),
+                },
+                ExecutionEvent::TaskQueueRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 3,
+                    preplanned: true,
+                    queue_update_action: QueueUpdateAction::Resume,
+                    queue: TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId("step-1".to_string()),
+                            kind: TaskStepKind::Model,
+                            instruction: "finish resumed queue".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    },
+                    goal: "resume unfinished work".to_string(),
+                    done_condition: "queue exhausted".to_string(),
+                    replan_reason: "resume active queue from session memory".to_string(),
+                },
+                ExecutionEvent::CoordinatorPlanned {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    turn_index: 3,
+                    preplanned: true,
+                    next_actor: AgentRole::Worker,
+                    instruction: "finish resumed queue".to_string(),
+                    reason: "resume unfinished queue directly from session memory".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let nodes = trace.nodes();
+
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::PreparedObserve);
+        assert_eq!(nodes[1].kind, PlanningTraceNodeKind::PreparedResumePlan);
+        assert!(nodes[1].summary.contains("action=Resume"));
+
+        let summary = PlanningTraceSummary::from_trace(&trace);
+        assert_eq!(summary.resume_count, 1);
+    }
+
     #[tokio::test]
     async fn append_persists_trace_summary_index() {
         let dir = tempdir().expect("tempdir");
@@ -1957,6 +2044,7 @@ mod tests {
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
+                    resume_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -1967,6 +2055,7 @@ mod tests {
                     instruction: None,
                     outcome: Some("tool_failed".to_string()),
                     observation_count: 0,
+                    resume_count: 0,
                     event_count: 5,
                     last_updated_at_ns: 20,
                 },
@@ -1977,6 +2066,7 @@ mod tests {
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
+                    resume_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -2219,6 +2309,7 @@ mod tests {
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
+                    resume_count: 0,
                     event_count: 1,
                     last_updated_at_ns: 100,
                 },
@@ -2229,6 +2320,7 @@ mod tests {
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
+                    resume_count: 0,
                     event_count: 1,
                     last_updated_at_ns: 300,
                 },
