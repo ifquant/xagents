@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
-use xagents_brains::{ActionResponse, BrainProviders, BrainRegistry, KnowledgeResponse};
+use xagents_brains::{
+    ActionResponse, BrainProviders, BrainRegistry, KnowledgeResponse, ModelResponse,
+};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
     CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
@@ -36,6 +38,7 @@ struct BrainCallOutput {
     display_output: String,
     delegation_payload: Option<Value>,
     merge_directive: Option<DelegationMergeDirective>,
+    model_follow_up_directive: Option<ModelFollowUpDirective>,
 }
 
 #[derive(Clone, Debug)]
@@ -603,10 +606,10 @@ impl PlannerRouter for ModelBackedPlannerRouter {
             },
         ];
         let completion = model_provider.complete(&messages, profile).await.ok()?;
-        serde_json::from_str::<PlanningArtifact>(&completion)
+        serde_json::from_str::<PlanningArtifact>(&completion.content)
             .ok()
             .or_else(|| {
-                serde_json::from_str::<PlanDecision>(&completion)
+                serde_json::from_str::<PlanDecision>(&completion.content)
                     .ok()
                     .map(|decision| {
                         AgentRuntime::planning_artifact(
@@ -2557,11 +2560,8 @@ impl AgentRuntime {
                         profile.name
                     )
                 })?;
-                Ok(BrainCallOutput {
-                    display_output: model_provider.complete(&messages, profile).await?,
-                    delegation_payload: None,
-                    merge_directive: None,
-                })
+                let response = model_provider.complete(&messages, profile).await?;
+                Ok(Self::brain_call_output_from_model_response(response))
             }
             WorkerExecution::Knowledge { query } => {
                 let provider = brains.knowledge.first().ok_or_else(|| {
@@ -2596,6 +2596,7 @@ impl AgentRuntime {
             display_output: Self::display_output_from_value(&response.content)?,
             delegation_payload: Some(response.content),
             merge_directive: response.merge_directive,
+            model_follow_up_directive: None,
         })
     }
 
@@ -2604,7 +2605,17 @@ impl AgentRuntime {
             display_output: Self::display_output_from_value(&response.content)?,
             delegation_payload: Some(response.content),
             merge_directive: response.merge_directive,
+            model_follow_up_directive: None,
         })
+    }
+
+    fn brain_call_output_from_model_response(response: ModelResponse) -> BrainCallOutput {
+        BrainCallOutput {
+            display_output: response.content,
+            delegation_payload: None,
+            merge_directive: None,
+            model_follow_up_directive: response.follow_up_directive,
+        }
     }
 
     fn display_output_from_value(value: &Value) -> Result<String> {
@@ -2642,6 +2653,7 @@ impl AgentRuntime {
         model_provider
             .complete(&Self::critic_messages(prompt), profile)
             .await
+            .map(|response| response.content)
     }
 
     #[instrument(skip(self, profile))]
@@ -3363,9 +3375,11 @@ impl AgentRuntime {
                         if matches!(worker_execution, WorkerExecution::Model)
                             && Self::is_external_result_follow_up(&worker_prompt)
                         {
-                            if let Some(directive) =
-                                Self::parse_model_follow_up_directive(&final_output)
-                            {
+                            let follow_up_directive = content
+                                .model_follow_up_directive
+                                .clone()
+                                .or_else(|| Self::parse_model_follow_up_directive(&final_output));
+                            if let Some(directive) = follow_up_directive {
                                 turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
                                     prompt: worker_prompt.clone(),
                                     observation: CoordinatorObservation::ModelFollowUp {
@@ -4349,7 +4363,11 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for FollowUpDirectiveModelProvider {
-        async fn complete(&self, messages: &[Message], _profile: &AgentProfile) -> Result<String> {
+        async fn complete(
+            &self,
+            messages: &[Message],
+            _profile: &AgentProfile,
+        ) -> Result<ModelResponse> {
             let request = messages
                 .iter()
                 .rev()
@@ -4357,27 +4375,33 @@ mod tests {
                 .map(|message| message.content.as_str())
                 .unwrap_or_default();
             if AgentRuntime::is_external_result_follow_up(request) {
-                Ok(serde_json::to_string(&ModelFollowUpDirective {
-                    action: QueueUpdateAction::Replace,
-                    steps: vec![TaskStep {
-                        id: TaskStepId::new(),
-                        kind: TaskStepKind::Tool,
-                        instruction: "shell:printf 'model follow-up\\n'".to_string(),
-                        status: TaskStepStatus::Planned,
-                        delegatable: false,
-                    }],
-                    summary: Some("observed tool output".to_string()),
+                Ok(ModelResponse {
+                    content: "model follow-up".to_string(),
+                    follow_up_directive: Some(ModelFollowUpDirective {
+                        action: QueueUpdateAction::Replace,
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'model follow-up\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                        summary: Some("observed tool output".to_string()),
+                    }),
                 })
-                .expect("serialize model follow-up directive"))
             } else {
-                Ok("plain model answer".to_string())
+                Ok(ModelResponse::new("plain model answer"))
             }
         }
     }
 
     #[async_trait]
     impl ModelProvider for AppendFollowUpDirectiveModelProvider {
-        async fn complete(&self, messages: &[Message], _profile: &AgentProfile) -> Result<String> {
+        async fn complete(
+            &self,
+            messages: &[Message],
+            _profile: &AgentProfile,
+        ) -> Result<ModelResponse> {
             let request = messages
                 .iter()
                 .rev()
@@ -4385,20 +4409,22 @@ mod tests {
                 .map(|message| message.content.as_str())
                 .unwrap_or_default();
             if AgentRuntime::is_external_result_follow_up(request) {
-                Ok(serde_json::to_string(&ModelFollowUpDirective {
-                    action: QueueUpdateAction::Append,
-                    steps: vec![TaskStep {
-                        id: TaskStepId::new(),
-                        kind: TaskStepKind::Tool,
-                        instruction: "shell:printf 'appended follow-up\\n'".to_string(),
-                        status: TaskStepStatus::Planned,
-                        delegatable: false,
-                    }],
-                    summary: Some("append after observation".to_string()),
+                Ok(ModelResponse {
+                    content: "appended follow-up".to_string(),
+                    follow_up_directive: Some(ModelFollowUpDirective {
+                        action: QueueUpdateAction::Append,
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'appended follow-up\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                        summary: Some("append after observation".to_string()),
+                    }),
                 })
-                .expect("serialize append model follow-up directive"))
             } else {
-                Ok("plain model answer".to_string())
+                Ok(ModelResponse::new("plain model answer"))
             }
         }
     }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, CriticReviewObservation, DelegationMergeDirective, DelegationObservation,
-    DelegationResultKind, ExternalObservationRequest, Message, MessageRole,
+    DelegationResultKind, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
     PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
     PlannerObservation, PlanningArtifact, QueueUpdateAction, ReviewObservation, TaskQueue,
     TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
@@ -43,9 +43,26 @@ impl ActionResponse {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelResponse {
+    pub content: String,
+    pub follow_up_directive: Option<ModelFollowUpDirective>,
+}
+
+impl ModelResponse {
+    #[must_use]
+    pub fn new(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            follow_up_directive: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
-    async fn complete(&self, messages: &[Message], profile: &AgentProfile) -> Result<String>;
+    async fn complete(&self, messages: &[Message], profile: &AgentProfile)
+    -> Result<ModelResponse>;
 }
 
 #[async_trait]
@@ -180,7 +197,11 @@ pub struct NullBrainProvider;
 
 #[async_trait]
 impl ModelProvider for NullBrainProvider {
-    async fn complete(&self, messages: &[Message], profile: &AgentProfile) -> Result<String> {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        profile: &AgentProfile,
+    ) -> Result<ModelResponse> {
         let last_user_message = messages
             .iter()
             .rev()
@@ -195,24 +216,24 @@ impl ModelProvider for NullBrainProvider {
             .unwrap_or("none");
 
         if planner_context.starts_with("planner router mode: model-backed") {
-            return Ok(Self::planner_route(
+            return Ok(ModelResponse::new(Self::planner_route(
                 planner_context,
                 last_user_message,
                 profile,
-            ));
+            )));
         }
 
         if planner_context.starts_with("critic review mode:") {
-            return Ok(format!(
+            return Ok(ModelResponse::new(format!(
                 "critic review placeholder for {} | request: {}",
                 profile.name, last_user_message
-            ));
+            )));
         }
 
-        Ok(format!(
+        Ok(ModelResponse::new(format!(
             "model provider placeholder for {} | planner: {} | request: {}",
             profile.name, planner_context, last_user_message
-        ))
+        )))
     }
 }
 
