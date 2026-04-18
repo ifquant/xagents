@@ -136,6 +136,7 @@ struct CoordinatorDecision {
     planning_trace_id: Option<PlanningTraceId>,
     queue_update_action: Option<QueueUpdateAction>,
     control_plane_budget: ControlPlaneBudgetSnapshot,
+    preplanned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -909,6 +910,7 @@ impl AgentRuntime {
                     planning_trace_id,
                     queue_update_action: Some(QueueUpdateAction::Replace),
                     control_plane_budget,
+                    preplanned: false,
                 })
             }
             CoordinatorObservation::ResumedInput {
@@ -946,6 +948,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: memory_packet.active_queue_preplanned.unwrap_or(false),
                     });
                 }
                 let planner_request = Self::planner_context_packet(
@@ -1012,6 +1015,7 @@ impl AgentRuntime {
                     planning_trace_id,
                     queue_update_action: Some(QueueUpdateAction::Replace),
                     control_plane_budget,
+                    preplanned: false,
                 })
             }
             CoordinatorObservation::ToolSuccess {
@@ -1041,6 +1045,7 @@ impl AgentRuntime {
                             planning_trace_id: None,
                             queue_update_action: None,
                             control_plane_budget: control_plane_budget.clone(),
+                            preplanned: false,
                         });
                     }
                 }
@@ -1090,6 +1095,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1115,6 +1121,7 @@ impl AgentRuntime {
                         planning_trace_id: None,
                         queue_update_action: None,
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     });
                 }
 
@@ -1163,6 +1170,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1212,6 +1220,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1277,6 +1286,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(queue_update_action),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1325,6 +1335,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1357,6 +1368,7 @@ impl AgentRuntime {
                             planning_trace_id: None,
                             queue_update_action: None,
                             control_plane_budget: control_plane_budget.clone(),
+                            preplanned: false,
                         });
                     }
                     return None;
@@ -1409,6 +1421,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1441,6 +1454,7 @@ impl AgentRuntime {
                             planning_trace_id: None,
                             queue_update_action: None,
                             control_plane_budget: control_plane_budget.clone(),
+                            preplanned: false,
                         });
                     }
                     return None;
@@ -1493,6 +1507,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1550,6 +1565,7 @@ impl AgentRuntime {
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
+                        preplanned: false,
                     })
                 })
             }
@@ -1603,6 +1619,7 @@ impl AgentRuntime {
                     planning_trace_id: Some(planning_trace_id),
                     queue_update_action: Some(directive.action.clone()),
                     control_plane_budget: control_plane_budget.clone(),
+                    preplanned: false,
                 })
             }
         }
@@ -3329,6 +3346,9 @@ impl AgentRuntime {
                             critic_reviews_used,
                         )
                         .await;
+                    let decision_preplanned = decision
+                        .as_ref()
+                        .is_some_and(|decision| decision.preplanned);
                     self.persist_event(
                         &session_id,
                         &mut events,
@@ -3349,7 +3369,7 @@ impl AgentRuntime {
                                 _ => None,
                             },
                             turn_index,
-                            preplanned: false,
+                            preplanned: decision_preplanned,
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
                             ),
@@ -3378,7 +3398,7 @@ impl AgentRuntime {
                             &coordinator.prompt,
                             decision,
                             coordinator_id.clone(),
-                            false,
+                            decision_preplanned,
                         )
                         .await?;
                     }
@@ -5480,11 +5500,16 @@ mod tests {
         });
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::CoordinatorPlanned { trace_id, instruction, reason, .. }
+            ExecutionEvent::CoordinatorPlanned { trace_id, instruction, reason, preplanned, .. }
                 if instruction == "shell:printf 'second queue step\\n'"
                     && initial_trace_id.is_some()
                     && *trace_id == initial_trace_id
+                    && !preplanned
                     && reason.contains("resume unfinished queue directly from session memory")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded { preplanned, .. } if !preplanned
         )));
         assert!(!resumed.events.iter().any(|event| matches!(
             event,
@@ -5538,6 +5563,59 @@ mod tests {
                 if reason.contains("resume unfinished queue directly from session memory")
         )));
         assert!(!second.final_output.trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn continue_session_marks_resumed_preplanned_queue_as_preplanned() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        initial_profile.permission_policy.auto_allow = true;
+        initial_profile.control_plane_policy.max_planner_rounds = 1;
+        initial_profile.budget.max_steps = 4;
+
+        let first = runtime
+            .start_task(
+                "shell:printf 'deny recovery\\n'".to_string(),
+                initial_profile,
+            )
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "continue".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("continue task");
+
+        assert!(!second.final_output.trim().is_empty());
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded { preplanned, .. } if *preplanned
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { preplanned, request, .. }
+                if *preplanned
+                    && request == "continue"
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, preplanned, .. }
+                if *preplanned
+                    && instruction.contains("finish the control-path recovery for request `shell:printf 'deny recovery\\n'`")
+                    && reason.contains("resume unfinished queue directly from session memory")
+        )));
     }
 
     #[tokio::test]
