@@ -611,6 +611,8 @@ pub enum ExecutionEvent {
         task_step_id: Option<TaskStepId>,
         turn_index: u32,
         preplanned: bool,
+        #[serde(default)]
+        non_consuming_resumed: bool,
         observation: PlannerObservation,
         control_plane_budget: ControlPlaneBudgetSnapshot,
     },
@@ -619,6 +621,8 @@ pub enum ExecutionEvent {
         task_step_id: Option<TaskStepId>,
         turn_index: u32,
         preplanned: bool,
+        #[serde(default)]
+        non_consuming_resumed: bool,
         next_actor: AgentRole,
         instruction: String,
         reason: String,
@@ -628,6 +632,8 @@ pub enum ExecutionEvent {
         turn_index: u32,
         preplanned: bool,
         consumed_planner_round: bool,
+        #[serde(default)]
+        non_consuming_resumed: bool,
         request: String,
         planning_artifact: PlanningArtifact,
         decision: PlanDecision,
@@ -857,6 +863,36 @@ mod tests {
         let json = serde_json::to_string(&event).expect("serialize");
         let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn legacy_coordinator_planned_defaults_non_consuming_resumed_to_false() {
+        let json = r#"{
+          "CoordinatorPlanned": {
+            "trace_id": null,
+            "task_step_id": null,
+            "turn_index": 3,
+            "preplanned": true,
+            "next_actor": "Worker",
+            "instruction": "resume work",
+            "reason": "legacy event"
+          }
+        }"#;
+
+        let decoded: ExecutionEvent = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(
+            decoded,
+            ExecutionEvent::CoordinatorPlanned {
+                trace_id: None,
+                task_step_id: None,
+                turn_index: 3,
+                preplanned: true,
+                non_consuming_resumed: false,
+                next_actor: AgentRole::Worker,
+                instruction: "resume work".to_string(),
+                reason: "legacy event".to_string(),
+            }
+        );
     }
 
     #[test]

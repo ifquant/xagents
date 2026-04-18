@@ -49,7 +49,9 @@ pub struct PlanningTraceNode {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PlanningTraceNodeKind {
     Observe,
+    ResumeObserve,
     PreparedObserve,
+    PreparedResumeObserve,
     Plan,
     ResumePlan,
     PreparedPlan,
@@ -421,17 +423,25 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             observation,
             control_plane_budget,
             preplanned,
+            non_consuming_resumed,
             ..
         } => (
-            if *preplanned {
+            if *non_consuming_resumed {
+                if *preplanned {
+                    PlanningTraceNodeKind::PreparedResumeObserve
+                } else {
+                    PlanningTraceNodeKind::ResumeObserve
+                }
+            } else if *preplanned {
                 PlanningTraceNodeKind::PreparedObserve
             } else {
                 PlanningTraceNodeKind::Observe
             },
             "CoordinatorObservationRecorded",
             format!(
-                "{} {}",
+                "{} non_consuming_resumed={} {}",
                 describe_planner_observation(observation),
+                non_consuming_resumed,
                 describe_control_plane_budget(control_plane_budget)
             ),
         ),
@@ -440,21 +450,29 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             control_plane_budget,
             preplanned,
             consumed_planner_round,
+            non_consuming_resumed,
             ..
         } => (
-            if *preplanned {
+            if *non_consuming_resumed {
+                if *preplanned {
+                    PlanningTraceNodeKind::PreparedResumePlan
+                } else {
+                    PlanningTraceNodeKind::ResumePlan
+                }
+            } else if *preplanned {
                 PlanningTraceNodeKind::PreparedPlan
             } else {
                 PlanningTraceNodeKind::Plan
             },
             "PlannerDecisionRecorded",
             format!(
-                "path={:?} instruction={} confidence={:.2} reason={} planner_round_consumed={} {}",
+                "path={:?} instruction={} confidence={:.2} reason={} planner_round_consumed={} non_consuming_resumed={} {}",
                 decision.path,
                 preview_option(decision.instruction.as_deref()),
                 decision.confidence,
                 preview_text(&decision.reason),
                 consumed_planner_round,
+                non_consuming_resumed,
                 describe_control_plane_budget(control_plane_budget)
             ),
         ),
@@ -463,18 +481,26 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             instruction,
             reason,
             preplanned,
+            non_consuming_resumed,
             ..
         } => (
-            if *preplanned {
+            if *non_consuming_resumed {
+                if *preplanned {
+                    PlanningTraceNodeKind::PreparedResumePlan
+                } else {
+                    PlanningTraceNodeKind::ResumePlan
+                }
+            } else if *preplanned {
                 PlanningTraceNodeKind::PreparedPlan
             } else {
                 PlanningTraceNodeKind::Plan
             },
             "CoordinatorPlanned",
             format!(
-                "next_actor={next_actor:?} instruction={} reason={}",
+                "next_actor={next_actor:?} instruction={} reason={} non_consuming_resumed={}",
                 preview_text(instruction),
-                preview_text(reason)
+                preview_text(reason),
+                non_consuming_resumed
             ),
         ),
         ExecutionEvent::TaskQueueRecorded {
@@ -1560,6 +1586,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 1,
                     preplanned: false,
+                    non_consuming_resumed: false,
                     observation: xagents_core::PlannerObservation::ExternalResult(
                         xagents_core::ExternalObservationRequest {
                             kind: "knowledge".to_string(),
@@ -1575,6 +1602,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "look up docs".to_string(),
                     decision: xagents_core::PlanDecision {
                         path: xagents_core::PlannedExecutionPath::Knowledge,
@@ -1597,6 +1625,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 1,
                     preplanned: false,
+                    non_consuming_resumed: false,
                     next_actor: xagents_core::AgentRole::Worker,
                     instruction: "knowledge:docs".to_string(),
                     reason: "test".to_string(),
@@ -1643,6 +1672,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 1,
                     preplanned: false,
+                    non_consuming_resumed: false,
                     observation: PlannerObservation::ExternalResult(
                         xagents_core::ExternalObservationRequest {
                             kind: "knowledge".to_string(),
@@ -1658,6 +1688,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "look up docs".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -1680,6 +1711,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 1,
                     preplanned: false,
+                    non_consuming_resumed: false,
                     next_actor: AgentRole::Worker,
                     instruction: "knowledge:docs".to_string(),
                     reason: "continue".to_string(),
@@ -1753,6 +1785,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 2,
                     preplanned: true,
+                    non_consuming_resumed: false,
                     observation: PlannerObservation::PermissionDenied(
                         xagents_core::PermissionDeniedObservation {
                             originating_request: "shell:printf 'deny recovery\\n'".to_string(),
@@ -1767,6 +1800,7 @@ mod tests {
                     turn_index: 2,
                     preplanned: true,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "deny".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Model,
@@ -1791,6 +1825,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 2,
                     preplanned: true,
+                    non_consuming_resumed: false,
                     next_actor: AgentRole::Worker,
                     instruction: "{\"kind\":\"PermissionDenied\"}".to_string(),
                     reason: "replan after permission denial".to_string(),
@@ -1823,6 +1858,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 3,
                     preplanned: true,
+                    non_consuming_resumed: true,
                     observation: PlannerObservation::ResumedInput {
                         memory_present: true,
                         active_event_count: 4,
@@ -1853,6 +1889,7 @@ mod tests {
                     task_step_id: None,
                     turn_index: 3,
                     preplanned: true,
+                    non_consuming_resumed: true,
                     next_actor: AgentRole::Worker,
                     instruction: "finish resumed queue".to_string(),
                     reason: "resume unfinished queue directly from session memory".to_string(),
@@ -1869,13 +1906,62 @@ mod tests {
             .expect("trace should exist");
         let nodes = trace.nodes();
 
-        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::PreparedObserve);
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::PreparedResumeObserve);
         assert_eq!(nodes[1].kind, PlanningTraceNodeKind::PreparedResumePlan);
         assert!(nodes[1].summary.contains("action=Resume"));
 
         let summary = PlanningTraceSummary::from_trace(&trace);
         assert_eq!(summary.resume_count, 1);
         assert_eq!(summary.planner_rounds_consumed, 0);
+    }
+
+    #[test]
+    fn planning_trace_nodes_expose_non_consuming_resumed_status_checks() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    turn_index: 4,
+                    preplanned: false,
+                    non_consuming_resumed: true,
+                    observation: PlannerObservation::ResumedInput {
+                        memory_present: true,
+                        active_event_count: 6,
+                        prior_turns_completed: 3,
+                    },
+                    control_plane_budget: test_control_plane_budget(),
+                },
+                ExecutionEvent::CoordinatorPlanned {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    turn_index: 4,
+                    preplanned: false,
+                    non_consuming_resumed: true,
+                    next_actor: AgentRole::Worker,
+                    instruction: "what next".to_string(),
+                    reason: "dispatch resumed status-check worker turn from session context"
+                        .to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let nodes = trace.nodes();
+
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::ResumeObserve);
+        assert!(nodes[0].summary.contains("non_consuming_resumed=true"));
+        assert_eq!(nodes[1].kind, PlanningTraceNodeKind::ResumePlan);
+        assert!(nodes[1].summary.contains("non_consuming_resumed=true"));
     }
 
     #[tokio::test]
@@ -1891,6 +1977,7 @@ mod tests {
                 task_step_id: None,
                 turn_index: 1,
                 preplanned: false,
+                non_consuming_resumed: false,
                 observation: xagents_core::PlannerObservation::ExternalResult(
                     xagents_core::ExternalObservationRequest {
                         kind: "knowledge".to_string(),
@@ -1906,6 +1993,7 @@ mod tests {
                 turn_index: 1,
                 preplanned: false,
                 consumed_planner_round: true,
+                non_consuming_resumed: false,
                 request: "look up docs".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Knowledge,
@@ -1928,6 +2016,7 @@ mod tests {
                 task_step_id: None,
                 turn_index: 1,
                 preplanned: false,
+                non_consuming_resumed: false,
                 next_actor: AgentRole::Worker,
                 instruction: "knowledge:docs".to_string(),
                 reason: "test".to_string(),
@@ -1971,6 +2060,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "look up docs".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2036,6 +2126,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "first".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2058,6 +2149,7 @@ mod tests {
                     turn_index: 2,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "second".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Action,
@@ -2252,6 +2344,7 @@ mod tests {
                 turn_index: 1,
                 preplanned: false,
                 consumed_planner_round: true,
+                non_consuming_resumed: false,
                 request: "look up docs".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Knowledge,
@@ -2284,6 +2377,7 @@ mod tests {
                 turn_index: 1,
                 preplanned: false,
                 consumed_planner_round: true,
+                non_consuming_resumed: false,
                 request: "run action".to_string(),
                 decision: PlanDecision {
                     path: PlannedExecutionPath::Action,
@@ -2366,6 +2460,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "old".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2397,6 +2492,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "new".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2545,6 +2641,7 @@ mod tests {
                         turn_index: 1,
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                         request: trace_name.to_string(),
                         decision: PlanDecision {
                             path: path.clone(),
@@ -2648,6 +2745,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "baseline".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Knowledge,
@@ -2686,6 +2784,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                     request: "current".to_string(),
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Action,

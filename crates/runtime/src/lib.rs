@@ -139,6 +139,7 @@ struct CoordinatorDecision {
     control_plane_budget: ControlPlaneBudgetSnapshot,
     preplanned: bool,
     consumed_planner_round: bool,
+    non_consuming_resumed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -916,6 +917,7 @@ impl AgentRuntime {
                     control_plane_budget,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                 })
             }
             CoordinatorObservation::ResumedInput {
@@ -946,6 +948,7 @@ impl AgentRuntime {
                         control_plane_budget,
                         preplanned: false,
                         consumed_planner_round: false,
+                        non_consuming_resumed: true,
                     });
                 }
                 let low_budget_preplanned_wrap_up =
@@ -985,6 +988,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: memory_packet.active_queue_preplanned.unwrap_or(false),
                         consumed_planner_round: false,
+                        non_consuming_resumed: true,
                     });
                 }
                 let planner_request = Self::planner_context_packet(
@@ -1054,6 +1058,7 @@ impl AgentRuntime {
                     control_plane_budget,
                     preplanned: false,
                     consumed_planner_round: true,
+                    non_consuming_resumed: false,
                 })
             }
             CoordinatorObservation::ToolSuccess {
@@ -1086,6 +1091,7 @@ impl AgentRuntime {
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
                             consumed_planner_round: false,
+                            non_consuming_resumed: false,
                         });
                     }
                 }
@@ -1137,6 +1143,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1164,6 +1171,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: false,
+                        non_consuming_resumed: false,
                     });
                 }
 
@@ -1214,6 +1222,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1265,6 +1274,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1332,6 +1342,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1382,6 +1393,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1416,6 +1428,7 @@ impl AgentRuntime {
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
                             consumed_planner_round: false,
+                            non_consuming_resumed: false,
                         });
                     }
                     return None;
@@ -1470,6 +1483,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1504,6 +1518,7 @@ impl AgentRuntime {
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
                             consumed_planner_round: false,
+                            non_consuming_resumed: false,
                         });
                     }
                     return None;
@@ -1558,6 +1573,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1617,6 +1633,7 @@ impl AgentRuntime {
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
+                        non_consuming_resumed: false,
                     })
                 })
             }
@@ -1672,6 +1689,7 @@ impl AgentRuntime {
                     control_plane_budget: control_plane_budget.clone(),
                     preplanned: false,
                     consumed_planner_round: false,
+                    non_consuming_resumed: false,
                 })
             }
         }
@@ -3088,6 +3106,7 @@ impl AgentRuntime {
                     turn_index,
                     preplanned,
                     consumed_planner_round: decision.consumed_planner_round,
+                    non_consuming_resumed: decision.non_consuming_resumed,
                     request: decision
                         .planner_request
                         .clone()
@@ -3133,6 +3152,7 @@ impl AgentRuntime {
                 },
                 turn_index,
                 preplanned,
+                non_consuming_resumed: decision.non_consuming_resumed,
                 next_actor,
                 instruction: next_prompt,
                 reason: decision.reason,
@@ -3470,6 +3490,9 @@ impl AgentRuntime {
                             },
                             turn_index,
                             preplanned: decision_preplanned,
+                            non_consuming_resumed: decision
+                                .as_ref()
+                                .is_some_and(|decision| decision.non_consuming_resumed),
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
                             ),
@@ -3536,6 +3559,7 @@ impl AgentRuntime {
                             },
                             turn_index,
                             preplanned: true,
+                            non_consuming_resumed: decision.non_consuming_resumed,
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
                             ),
@@ -5723,18 +5747,35 @@ mod tests {
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::CoordinatorObservationRecorded { preplanned, .. } if *preplanned
+            ExecutionEvent::CoordinatorObservationRecorded {
+                preplanned,
+                non_consuming_resumed,
+                ..
+            } if *preplanned && *non_consuming_resumed
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::PlannerDecisionRecorded { preplanned, request, .. }
+            ExecutionEvent::PlannerDecisionRecorded {
+                preplanned,
+                request,
+                non_consuming_resumed,
+                ..
+            }
                 if *preplanned
                     && request == "continue"
+                    && *non_consuming_resumed
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::CoordinatorPlanned { instruction, reason, preplanned, .. }
+            ExecutionEvent::CoordinatorPlanned {
+                instruction,
+                reason,
+                preplanned,
+                non_consuming_resumed,
+                ..
+            }
                 if *preplanned
+                    && *non_consuming_resumed
                     && instruction.contains("finish the control-path recovery for request `shell:printf 'deny recovery\\n'`")
                     && reason.contains("resume unfinished queue directly from session memory")
         )));
@@ -5783,15 +5824,28 @@ mod tests {
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::PlannerDecisionRecorded { preplanned, request, consumed_planner_round, .. }
+            ExecutionEvent::PlannerDecisionRecorded {
+                preplanned,
+                request,
+                consumed_planner_round,
+                non_consuming_resumed,
+                ..
+            }
                 if *preplanned
                     && request == "finish it"
                     && !consumed_planner_round
+                    && *non_consuming_resumed
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::CoordinatorPlanned { reason, preplanned, .. }
+            ExecutionEvent::CoordinatorPlanned {
+                reason,
+                preplanned,
+                non_consuming_resumed,
+                ..
+            }
                 if *preplanned
+                    && *non_consuming_resumed
                     && reason.contains("low_budget_preplanned_wrap_up=true")
         )));
         assert!(!resumed.events.iter().any(|event| matches!(
@@ -5895,6 +5949,21 @@ mod tests {
             .resume_session(&first.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                non_consuming_resumed,
+                ..
+            } if *non_consuming_resumed
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned {
+                instruction,
+                non_consuming_resumed,
+                ..
+            } if *non_consuming_resumed && instruction == "what should we do next"
+        )));
         assert!(!resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
@@ -5948,6 +6017,21 @@ mod tests {
             .resume_session(&first.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                non_consuming_resumed,
+                ..
+            } if *non_consuming_resumed
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned {
+                instruction,
+                non_consuming_resumed,
+                ..
+            } if *non_consuming_resumed && instruction == "what next"
+        )));
         assert!(!resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::TaskQueueRecorded { queue_update_action, .. }
@@ -7698,6 +7782,7 @@ mod tests {
                 turn_index: 1,
                 preplanned: false,
                 consumed_planner_round: true,
+                non_consuming_resumed: false,
                 request: "initial".to_string(),
                 planning_artifact: PlanningArtifact {
                     goal: "initial".to_string(),
@@ -7714,6 +7799,7 @@ mod tests {
                 turn_index: 2,
                 preplanned: true,
                 consumed_planner_round: false,
+                non_consuming_resumed: true,
                 request: "continue".to_string(),
                 planning_artifact: PlanningArtifact {
                     goal: "resume".to_string(),
