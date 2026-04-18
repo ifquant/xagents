@@ -45,6 +45,10 @@ struct BrainCallOutput {
 #[derive(Clone, Debug)]
 enum PlannedTurn {
     Coordinator(CoordinatorTurn),
+    PreparedCoordinator {
+        coordinator: CoordinatorTurn,
+        decision: Box<CoordinatorDecision>,
+    },
     Worker {
         prompt: String,
         source_request: String,
@@ -101,6 +105,9 @@ enum CoordinatorObservation {
     },
     DelegationCompleted {
         observation: DelegationObservation,
+    },
+    PermissionDenied {
+        observation: PermissionDeniedObservation,
     },
     ToolFailure {
         observation: ToolFailureObservation,
@@ -793,6 +800,9 @@ impl AgentRuntime {
             CoordinatorObservation::DelegationCompleted { observation } => {
                 PlannerObservation::DelegationCompleted(observation.clone())
             }
+            CoordinatorObservation::PermissionDenied { observation } => {
+                PlannerObservation::PermissionDenied(observation.clone())
+            }
             CoordinatorObservation::ToolFailure { observation } => {
                 PlannerObservation::ToolFailure(observation.clone())
             }
@@ -1266,6 +1276,54 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(queue_update_action),
+                        control_plane_budget: control_plane_budget.clone(),
+                    })
+                })
+            }
+            CoordinatorObservation::PermissionDenied { observation } => {
+                let deny_request = Self::planner_context_packet(
+                    &observation.originating_request,
+                    Some(&observation.originating_request),
+                    PlannerObservation::PermissionDenied(observation.clone()),
+                    None,
+                    profile,
+                    turns_completed,
+                    tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
+                );
+                let routed = self
+                    .route_request_with_policy(
+                        &deny_request,
+                        None,
+                        profile,
+                        resolved_brains.as_ref(),
+                        planner_rounds_used,
+                    )
+                    .await;
+                routed.and_then(|artifact| {
+                    let routed_prompt = Self::routed_prompt_from_artifact(&deny_request, &artifact);
+                    if routed_prompt == observation.originating_request {
+                        return None;
+                    }
+                    let planning_trace_id = PlanningTraceId::new();
+                    Some(CoordinatorDecision {
+                        next_turn: Self::worker_turn_from_artifact(
+                            &deny_request,
+                            routed_prompt.clone(),
+                            &artifact,
+                            Some(planning_trace_id.clone()),
+                            None,
+                            None,
+                        ),
+                        reason: format!(
+                            "replan after permission denial; confidence={:.2}; reason={}",
+                            artifact.decision.confidence, artifact.decision.reason
+                        ),
+                        planner_request: Some(deny_request),
+                        planner_artifact: Some(artifact),
+                        planning_trace_id: Some(planning_trace_id),
+                        queue_update_action: Some(QueueUpdateAction::Replace),
                         control_plane_budget: control_plane_budget.clone(),
                     })
                 })
@@ -2817,6 +2875,156 @@ impl AgentRuntime {
         routed
     }
 
+    async fn preplan_coordinator_turn(
+        &self,
+        coordinator: CoordinatorTurn,
+        profile: &AgentProfile,
+        spawned_children: u8,
+        turns_completed: u32,
+        tool_calls_used: u32,
+        planner_rounds_used: &mut u32,
+        critic_reviews_used: u32,
+    ) -> Option<PlannedTurn> {
+        let decision = self
+            .plan_next_turn(
+                &coordinator,
+                profile,
+                spawned_children,
+                turns_completed,
+                tool_calls_used,
+                planner_rounds_used,
+                critic_reviews_used,
+            )
+            .await?;
+        Some(PlannedTurn::PreparedCoordinator {
+            coordinator,
+            decision: Box::new(decision),
+        })
+    }
+
+    async fn persist_coordinator_decision(
+        &self,
+        session_id: &SessionId,
+        events: &mut Vec<ExecutionEvent>,
+        turn_queue: &mut VecDeque<PlannedTurn>,
+        active_queue: &mut Option<ActiveQueueState>,
+        spawned_children: &mut u8,
+        turn_index: u32,
+        coordinator_prompt: &str,
+        decision: CoordinatorDecision,
+        spawned_by: AgentId,
+    ) -> Result<()> {
+        let mut next_turn = decision.next_turn;
+        if let Some(planning_artifact) = decision.planner_artifact.clone()
+            && let PlannedTurn::Worker {
+                source_request,
+                resumed_planner_prompt,
+                resumed_active_event_count,
+                ..
+            } = &next_turn
+        {
+            Self::apply_queue_update(
+                active_queue,
+                decision
+                    .queue_update_action
+                    .clone()
+                    .unwrap_or(QueueUpdateAction::Replace),
+                planning_artifact.queue.clone(),
+                source_request.clone(),
+                decision.planning_trace_id.clone(),
+                resumed_planner_prompt.clone(),
+                *resumed_active_event_count,
+            );
+            if let Some(queue_turn) = Self::next_worker_turn_from_active_queue(active_queue) {
+                next_turn = queue_turn;
+            }
+        }
+        let (next_actor, next_prompt) = match &next_turn {
+            PlannedTurn::Coordinator(next) => (AgentRole::Coordinator, next.prompt.clone()),
+            PlannedTurn::PreparedCoordinator { coordinator, .. } => {
+                (AgentRole::Coordinator, coordinator.prompt.clone())
+            }
+            PlannedTurn::Worker { prompt, .. } => (AgentRole::Worker, prompt.clone()),
+            PlannedTurn::Critic { prompt, .. } => (AgentRole::Critic, prompt.clone()),
+        };
+        if matches!(next_turn, PlannedTurn::Critic { .. }) {
+            let critic_id = AgentId::new();
+            self.persist_event(
+                session_id,
+                events,
+                ExecutionEvent::AgentSpawned {
+                    agent_id: critic_id,
+                    role: AgentRole::Critic,
+                    depth: 1,
+                    spawned_by: Some(spawned_by),
+                },
+            )
+            .await?;
+            *spawned_children += 1;
+        }
+        if let Some(planning_artifact) = decision.planner_artifact.clone() {
+            self.persist_event(
+                session_id,
+                events,
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: decision
+                        .planning_trace_id
+                        .clone()
+                        .expect("planner decision should have a trace id"),
+                    turn_index,
+                    request: decision
+                        .planner_request
+                        .clone()
+                        .unwrap_or_else(|| coordinator_prompt.to_string()),
+                    planning_artifact: planning_artifact.clone(),
+                    decision: planning_artifact.decision.clone(),
+                    control_plane_budget: decision.control_plane_budget.clone(),
+                },
+            )
+            .await?;
+            self.persist_event(
+                session_id,
+                events,
+                ExecutionEvent::TaskQueueRecorded {
+                    trace_id: decision.planning_trace_id.clone(),
+                    turn_index,
+                    queue_update_action: decision
+                        .queue_update_action
+                        .clone()
+                        .unwrap_or(QueueUpdateAction::Replace),
+                    queue: planning_artifact.queue.clone(),
+                    goal: planning_artifact.goal.clone(),
+                    done_condition: planning_artifact.done_condition.clone(),
+                    replan_reason: planning_artifact.replan_reason.clone(),
+                },
+            )
+            .await?;
+        }
+        self.persist_event(
+            session_id,
+            events,
+            ExecutionEvent::CoordinatorPlanned {
+                trace_id: decision.planning_trace_id.clone(),
+                task_step_id: match &next_turn {
+                    PlannedTurn::Worker { task_step, .. } => {
+                        task_step.as_ref().map(|step| step.id.clone())
+                    }
+                    PlannedTurn::Critic { task_step, .. } => {
+                        task_step.as_ref().map(|step| step.id.clone())
+                    }
+                    PlannedTurn::Coordinator(_) | PlannedTurn::PreparedCoordinator { .. } => None,
+                },
+                turn_index,
+                next_actor,
+                instruction: next_prompt,
+                reason: decision.reason,
+            },
+        )
+        .await?;
+        turn_queue.push_back(next_turn);
+        Ok(())
+    }
+
     fn count_prior_planner_rounds(events: &[ExecutionEvent]) -> u32 {
         events
             .iter()
@@ -3082,6 +3290,9 @@ impl AgentRuntime {
                 PlannedTurn::Coordinator(coordinator) => {
                     (AgentRole::Coordinator, coordinator.prompt.clone())
                 }
+                PlannedTurn::PreparedCoordinator { coordinator, .. } => {
+                    (AgentRole::Coordinator, coordinator.prompt.clone())
+                }
                 PlannedTurn::Worker { prompt, .. } => (AgentRole::Worker, prompt.clone()),
                 PlannedTurn::Critic { prompt, .. } => (AgentRole::Critic, prompt.clone()),
             };
@@ -3147,119 +3358,18 @@ impl AgentRuntime {
                     .await?;
                     let continue_to_next = decision.is_some();
                     if let Some(decision) = decision {
-                        let mut next_turn = decision.next_turn;
-                        if let Some(planning_artifact) = decision.planner_artifact.clone()
-                            && let PlannedTurn::Worker {
-                                source_request,
-                                resumed_planner_prompt,
-                                resumed_active_event_count,
-                                ..
-                            } = &next_turn
-                        {
-                            Self::apply_queue_update(
-                                &mut active_queue,
-                                decision
-                                    .queue_update_action
-                                    .clone()
-                                    .unwrap_or(QueueUpdateAction::Replace),
-                                planning_artifact.queue.clone(),
-                                source_request.clone(),
-                                decision.planning_trace_id.clone(),
-                                resumed_planner_prompt.clone(),
-                                *resumed_active_event_count,
-                            );
-                            if let Some(queue_turn) =
-                                Self::next_worker_turn_from_active_queue(&mut active_queue)
-                            {
-                                next_turn = queue_turn;
-                            }
-                        }
-                        let (next_actor, next_prompt) = match &next_turn {
-                            PlannedTurn::Coordinator(next) => {
-                                (AgentRole::Coordinator, next.prompt.clone())
-                            }
-                            PlannedTurn::Worker { prompt, .. } => {
-                                (AgentRole::Worker, prompt.clone())
-                            }
-                            PlannedTurn::Critic { prompt, .. } => {
-                                (AgentRole::Critic, prompt.clone())
-                            }
-                        };
-                        if matches!(next_turn, PlannedTurn::Critic { .. }) {
-                            let critic_id = AgentId::new();
-                            self.persist_event(
-                                &session_id,
-                                &mut events,
-                                ExecutionEvent::AgentSpawned {
-                                    agent_id: critic_id,
-                                    role: AgentRole::Critic,
-                                    depth: 1,
-                                    spawned_by: Some(coordinator_id.clone()),
-                                },
-                            )
-                            .await?;
-                            spawned_children += 1;
-                        }
-                        if let Some(planning_artifact) = decision.planner_artifact.clone() {
-                            self.persist_event(
-                                &session_id,
-                                &mut events,
-                                ExecutionEvent::PlannerDecisionRecorded {
-                                    trace_id: decision
-                                        .planning_trace_id
-                                        .clone()
-                                        .expect("planner decision should have a trace id"),
-                                    turn_index,
-                                    request: decision
-                                        .planner_request
-                                        .clone()
-                                        .unwrap_or_else(|| coordinator.prompt.clone()),
-                                    planning_artifact: planning_artifact.clone(),
-                                    decision: planning_artifact.decision.clone(),
-                                    control_plane_budget: decision.control_plane_budget.clone(),
-                                },
-                            )
-                            .await?;
-                            self.persist_event(
-                                &session_id,
-                                &mut events,
-                                ExecutionEvent::TaskQueueRecorded {
-                                    trace_id: decision.planning_trace_id.clone(),
-                                    turn_index,
-                                    queue_update_action: decision
-                                        .queue_update_action
-                                        .clone()
-                                        .unwrap_or(QueueUpdateAction::Replace),
-                                    queue: planning_artifact.queue.clone(),
-                                    goal: planning_artifact.goal.clone(),
-                                    done_condition: planning_artifact.done_condition.clone(),
-                                    replan_reason: planning_artifact.replan_reason.clone(),
-                                },
-                            )
-                            .await?;
-                        }
-                        self.persist_event(
+                        self.persist_coordinator_decision(
                             &session_id,
                             &mut events,
-                            ExecutionEvent::CoordinatorPlanned {
-                                trace_id: decision.planning_trace_id.clone(),
-                                task_step_id: match &next_turn {
-                                    PlannedTurn::Worker { task_step, .. } => {
-                                        task_step.as_ref().map(|step| step.id.clone())
-                                    }
-                                    PlannedTurn::Critic { task_step, .. } => {
-                                        task_step.as_ref().map(|step| step.id.clone())
-                                    }
-                                    PlannedTurn::Coordinator(_) => None,
-                                },
-                                turn_index,
-                                next_actor,
-                                instruction: next_prompt,
-                                reason: decision.reason,
-                            },
+                            &mut turn_queue,
+                            &mut active_queue,
+                            &mut spawned_children,
+                            turn_index,
+                            &coordinator.prompt,
+                            decision,
+                            coordinator_id.clone(),
                         )
                         .await?;
-                        turn_queue.push_back(next_turn);
                     }
                     self.persist_event(
                         &session_id,
@@ -3269,6 +3379,58 @@ impl AgentRuntime {
                             actor: AgentRole::Coordinator,
                             outcome: "planned".to_string(),
                             continue_to_next,
+                        },
+                    )
+                    .await?;
+                    turns_completed += 1;
+                    continue;
+                }
+                PlannedTurn::PreparedCoordinator {
+                    coordinator,
+                    decision,
+                } => {
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::CoordinatorObservationRecorded {
+                            trace_id: decision.planning_trace_id.clone(),
+                            task_step_id: match &decision.next_turn {
+                                PlannedTurn::Worker { task_step, .. } => {
+                                    task_step.as_ref().map(|step| step.id.clone())
+                                }
+                                PlannedTurn::Critic { task_step, .. } => {
+                                    task_step.as_ref().map(|step| step.id.clone())
+                                }
+                                _ => None,
+                            },
+                            turn_index,
+                            observation: Self::planner_observation_from_coordinator(
+                                &coordinator.observation,
+                            ),
+                            control_plane_budget: decision.control_plane_budget.clone(),
+                        },
+                    )
+                    .await?;
+                    self.persist_coordinator_decision(
+                        &session_id,
+                        &mut events,
+                        &mut turn_queue,
+                        &mut active_queue,
+                        &mut spawned_children,
+                        turn_index,
+                        &coordinator.prompt,
+                        *decision,
+                        coordinator_id.clone(),
+                    )
+                    .await?;
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::TurnCompleted {
+                            turn_index,
+                            actor: AgentRole::Coordinator,
+                            outcome: "planned".to_string(),
+                            continue_to_next: true,
                         },
                     )
                     .await?;
@@ -3315,20 +3477,15 @@ impl AgentRuntime {
                         },
                     )
                     .await?;
-                    let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                    let next_coord_turn = CoordinatorTurn {
                         prompt: prompt.clone(),
                         observation: CoordinatorObservation::CriticReviewCompleted {
                             observation: Self::critic_review_observation(&prompt, &critique),
                         },
-                    });
-                    let should_continue = self
-                        .plan_next_turn(
-                            match &next_coord_turn {
-                                PlannedTurn::Coordinator(coordinator) => coordinator,
-                                PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
-                                    unreachable!()
-                                }
-                            },
+                    };
+                    let prepared_turn = self
+                        .preplan_coordinator_turn(
+                            next_coord_turn,
                             &profile,
                             spawned_children,
                             turns_completed,
@@ -3336,8 +3493,8 @@ impl AgentRuntime {
                             &mut planner_rounds_used,
                             critic_reviews_used,
                         )
-                        .await
-                        .is_some();
+                        .await;
+                    let should_continue = prepared_turn.is_some();
                     self.persist_event(
                         &session_id,
                         &mut events,
@@ -3354,8 +3511,8 @@ impl AgentRuntime {
                     } else {
                         format!("{final_output}\n{critique}")
                     };
-                    if should_continue {
-                        turn_queue.push_back(next_coord_turn);
+                    if let Some(prepared_turn) = prepared_turn {
+                        turn_queue.push_back(prepared_turn);
                     }
                     turns_completed += 1;
                     continue;
@@ -3377,7 +3534,9 @@ impl AgentRuntime {
 
             let worker_prompt = match &turn {
                 PlannedTurn::Worker { prompt, .. } => prompt.clone(),
-                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+                PlannedTurn::Coordinator(_)
+                | PlannedTurn::PreparedCoordinator { .. }
+                | PlannedTurn::Critic { .. } => unreachable!(),
             };
             let (worker_source_request, resumed_planner_prompt, resumed_active_event_count) =
                 match &turn {
@@ -3391,18 +3550,24 @@ impl AgentRuntime {
                         resumed_planner_prompt.as_deref(),
                         *resumed_active_event_count,
                     ),
-                    PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+                    PlannedTurn::Coordinator(_)
+                    | PlannedTurn::PreparedCoordinator { .. }
+                    | PlannedTurn::Critic { .. } => unreachable!(),
                 };
             let current_task_step = match &turn {
                 PlannedTurn::Worker { task_step, .. } => task_step.clone(),
-                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+                PlannedTurn::Coordinator(_)
+                | PlannedTurn::PreparedCoordinator { .. }
+                | PlannedTurn::Critic { .. } => unreachable!(),
             };
             let current_task_step_id = current_task_step.as_ref().map(|step| step.id.clone());
             let planning_trace_id = match &turn {
                 PlannedTurn::Worker {
                     planning_trace_id, ..
                 } => planning_trace_id.clone(),
-                PlannedTurn::Coordinator(_) | PlannedTurn::Critic { .. } => unreachable!(),
+                PlannedTurn::Coordinator(_)
+                | PlannedTurn::PreparedCoordinator { .. }
+                | PlannedTurn::Critic { .. } => unreachable!(),
             };
             if let Some(step) = &current_task_step {
                 self.persist_event(
@@ -3592,11 +3757,16 @@ impl AgentRuntime {
                                     },
                                 }));
                                 should_continue = true;
+                            } else if let Some(next_turn) =
+                                Self::queue_follow_up_turn(&mut active_queue)
+                            {
+                                turn_queue.push_back(next_turn);
+                                should_continue = true;
                             }
                         } else if let Some(next_coord_turn) = delegation_follow_up.take() {
-                            if self
-                                .plan_next_turn(
-                                    &next_coord_turn,
+                            if let Some(prepared_turn) = self
+                                .preplan_coordinator_turn(
+                                    next_coord_turn,
                                     &profile,
                                     spawned_children,
                                     turns_completed,
@@ -3605,9 +3775,8 @@ impl AgentRuntime {
                                     critic_reviews_used,
                                 )
                                 .await
-                                .is_some()
                             {
-                                turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
+                                turn_queue.push_back(prepared_turn);
                                 should_continue = true;
                             } else if let Some(next_turn) =
                                 Self::queue_follow_up_turn(&mut active_queue)
@@ -3621,22 +3790,17 @@ impl AgentRuntime {
                             turn_queue.push_back(next_turn);
                             should_continue = true;
                         } else if !matches!(worker_execution, WorkerExecution::Model) {
-                            let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                            let next_coord_turn = CoordinatorTurn {
                                 prompt: worker_prompt.clone(),
                                 observation: CoordinatorObservation::BrainSuccess {
                                     originating_prompt: worker_source_request.clone(),
                                     result_kind,
                                     content: final_output.clone(),
                                 },
-                            });
-                            if self
-                                .plan_next_turn(
-                                    match &next_coord_turn {
-                                        PlannedTurn::Coordinator(coordinator) => coordinator,
-                                        PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
-                                            unreachable!()
-                                        }
-                                    },
+                            };
+                            if let Some(prepared_turn) = self
+                                .preplan_coordinator_turn(
+                                    next_coord_turn,
                                     &profile,
                                     spawned_children,
                                     turns_completed,
@@ -3645,9 +3809,8 @@ impl AgentRuntime {
                                     critic_reviews_used,
                                 )
                                 .await
-                                .is_some()
                             {
-                                turn_queue.push_back(next_coord_turn);
+                                turn_queue.push_back(prepared_turn);
                                 should_continue = true;
                             }
                         }
@@ -3752,9 +3915,9 @@ impl AgentRuntime {
                         }
                         final_output = "brain execution timed out".to_string();
                         if let Some(next_coord_turn) = delegation_follow_up.take() {
-                            if self
-                                .plan_next_turn(
-                                    &next_coord_turn,
+                            if let Some(prepared_turn) = self
+                                .preplan_coordinator_turn(
+                                    next_coord_turn,
                                     &profile,
                                     spawned_children,
                                     turns_completed,
@@ -3763,16 +3926,15 @@ impl AgentRuntime {
                                     critic_reviews_used,
                                 )
                                 .await
-                                .is_some()
                             {
-                                turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
+                                turn_queue.push_back(prepared_turn);
                                 should_continue = true;
                             }
                         } else if matches!(
                             profile.sub_agent_policy.critic_review_mode,
                             CriticReviewMode::Never
                         ) {
-                            let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                            let next_coord_turn = CoordinatorTurn {
                                 prompt: worker_prompt.clone(),
                                 observation: CoordinatorObservation::Timeout {
                                     observation: Self::timeout_observation(
@@ -3781,15 +3943,10 @@ impl AgentRuntime {
                                         &final_output,
                                     ),
                                 },
-                            });
-                            if self
-                                .plan_next_turn(
-                                    match &next_coord_turn {
-                                        PlannedTurn::Coordinator(coordinator) => coordinator,
-                                        PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
-                                            unreachable!()
-                                        }
-                                    },
+                            };
+                            if let Some(prepared_turn) = self
+                                .preplan_coordinator_turn(
+                                    next_coord_turn,
                                     &profile,
                                     spawned_children,
                                     turns_completed,
@@ -3798,9 +3955,8 @@ impl AgentRuntime {
                                     critic_reviews_used,
                                 )
                                 .await
-                                .is_some()
                             {
-                                turn_queue.push_back(next_coord_turn);
+                                turn_queue.push_back(prepared_turn);
                                 should_continue = true;
                             }
                         }
@@ -3810,9 +3966,9 @@ impl AgentRuntime {
                 if failed
                     && !should_continue
                     && let Some(next_coord_turn) = delegation_follow_up.take()
-                    && self
-                        .plan_next_turn(
-                            &next_coord_turn,
+                    && let Some(prepared_turn) = self
+                        .preplan_coordinator_turn(
+                            next_coord_turn,
                             &profile,
                             spawned_children,
                             turns_completed,
@@ -3821,9 +3977,8 @@ impl AgentRuntime {
                             critic_reviews_used,
                         )
                         .await
-                        .is_some()
                 {
-                    turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
+                    turn_queue.push_back(prepared_turn);
                     should_continue = true;
                 }
                 if failed
@@ -3835,7 +3990,7 @@ impl AgentRuntime {
                     && Self::can_spawn_child(&profile, 0)
                     && Self::can_spawn_more_children(&profile, spawned_children)
                 {
-                    let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                    let next_coord_turn = CoordinatorTurn {
                         prompt: worker_prompt.clone(),
                         observation: CoordinatorObservation::ToolFailure {
                             observation: Self::tool_failure_observation(
@@ -3844,15 +3999,10 @@ impl AgentRuntime {
                                 &final_output,
                             ),
                         },
-                    });
-                    if self
-                        .plan_next_turn(
-                            match &next_coord_turn {
-                                PlannedTurn::Coordinator(coordinator) => coordinator,
-                                PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
-                                    unreachable!()
-                                }
-                            },
+                    };
+                    if let Some(prepared_turn) = self
+                        .preplan_coordinator_turn(
+                            next_coord_turn,
                             &profile,
                             spawned_children,
                             turns_completed,
@@ -3861,9 +4011,8 @@ impl AgentRuntime {
                             critic_reviews_used,
                         )
                         .await
-                        .is_some()
                     {
-                        turn_queue.push_back(next_coord_turn);
+                        turn_queue.push_back(prepared_turn);
                         should_continue = true;
                     }
                 }
@@ -3945,61 +4094,23 @@ impl AgentRuntime {
                         )
                         .await?;
                     final_output = format!("tool denied: {reason}");
-                    let deny_request = Some(Self::planner_context_packet(
-                        &deny_observation.originating_request,
-                        Some(&deny_observation.originating_request),
-                        PlannerObservation::PermissionDenied(deny_observation.clone()),
-                        None,
-                        &profile,
-                        turns_completed,
-                        tool_calls_used,
-                        planner_rounds_used,
-                        critic_reviews_used,
-                    ));
-                    let next_turn = if let Some(deny_request) = deny_request.as_deref() {
-                        let routed = self
-                            .route_request_with_policy(
-                                deny_request,
-                                None,
-                                &profile,
-                                resolved_brains.as_ref(),
-                                &mut planner_rounds_used,
-                            )
-                            .await;
-                        routed.and_then(|artifact| {
-                            let routed_prompt =
-                                Self::routed_prompt_from_artifact(deny_request, &artifact);
-                            if routed_prompt == deny_observation.originating_request {
-                                return None;
-                            }
-                            let planning_trace_id = PlanningTraceId::new();
-                            Some((
-                                Self::worker_turn_from_artifact(
-                                    deny_request,
-                                    routed_prompt.clone(),
-                                    &artifact,
-                                    Some(planning_trace_id.clone()),
-                                    None,
-                                    None,
-                                ),
-                                format!(
-                                    "replan after permission denial; confidence={:.2}; reason={}",
-                                    artifact.decision.confidence, artifact.decision.reason
-                                ),
-                                deny_request.to_string(),
-                                artifact,
-                                planning_trace_id,
-                                Self::control_plane_budget_snapshot(
-                                    &profile,
-                                    planner_rounds_used,
-                                    critic_reviews_used,
-                                ),
-                            ))
-                        })
-                    } else {
-                        None
-                    };
-                    let continue_to_next = next_turn.is_some();
+                    let prepared_turn = self
+                        .preplan_coordinator_turn(
+                            CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::PermissionDenied {
+                                    observation: deny_observation.clone(),
+                                },
+                            },
+                            &profile,
+                            spawned_children,
+                            turns_completed,
+                            tool_calls_used,
+                            &mut planner_rounds_used,
+                            critic_reviews_used,
+                        )
+                        .await;
+                    let continue_to_next = prepared_turn.is_some();
                     self.persist_event(
                         &session_id,
                         &mut events,
@@ -4012,97 +4123,8 @@ impl AgentRuntime {
                     )
                     .await?;
                     turns_completed += 1;
-                    if let Some((
-                        mut next_turn,
-                        reason,
-                        planner_request,
-                        planning_artifact,
-                        planning_trace_id,
-                        control_plane_budget,
-                    )) = next_turn
-                    {
-                        if let PlannedTurn::Worker {
-                            source_request,
-                            resumed_planner_prompt,
-                            resumed_active_event_count,
-                            ..
-                        } = &next_turn
-                        {
-                            Self::apply_queue_update(
-                                &mut active_queue,
-                                QueueUpdateAction::Replace,
-                                planning_artifact.queue.clone(),
-                                source_request.clone(),
-                                Some(planning_trace_id.clone()),
-                                resumed_planner_prompt.clone(),
-                                *resumed_active_event_count,
-                            );
-                            if let Some(queue_turn) =
-                                Self::next_worker_turn_from_active_queue(&mut active_queue)
-                            {
-                                next_turn = queue_turn;
-                            }
-                        }
-                        self.persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::PlannerDecisionRecorded {
-                                trace_id: planning_trace_id.clone(),
-                                turn_index,
-                                request: planner_request,
-                                planning_artifact: planning_artifact.clone(),
-                                decision: planning_artifact.decision.clone(),
-                                control_plane_budget,
-                            },
-                        )
-                        .await?;
-                        let (next_actor, next_prompt) = match &next_turn {
-                            PlannedTurn::Worker { prompt, .. } => {
-                                (AgentRole::Worker, prompt.clone())
-                            }
-                            PlannedTurn::Coordinator(next) => {
-                                (AgentRole::Coordinator, next.prompt.clone())
-                            }
-                            PlannedTurn::Critic { prompt, .. } => {
-                                (AgentRole::Critic, prompt.clone())
-                            }
-                        };
-                        self.persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::TaskQueueRecorded {
-                                trace_id: Some(planning_trace_id.clone()),
-                                turn_index,
-                                queue_update_action: QueueUpdateAction::Replace,
-                                queue: planning_artifact.queue.clone(),
-                                goal: planning_artifact.goal.clone(),
-                                done_condition: planning_artifact.done_condition.clone(),
-                                replan_reason: planning_artifact.replan_reason.clone(),
-                            },
-                        )
-                        .await?;
-                        self.persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::CoordinatorPlanned {
-                                trace_id: Some(planning_trace_id),
-                                task_step_id: match &next_turn {
-                                    PlannedTurn::Worker { task_step, .. } => {
-                                        task_step.as_ref().map(|step| step.id.clone())
-                                    }
-                                    PlannedTurn::Critic { task_step, .. } => {
-                                        task_step.as_ref().map(|step| step.id.clone())
-                                    }
-                                    PlannedTurn::Coordinator(_) => None,
-                                },
-                                turn_index,
-                                next_actor,
-                                instruction: next_prompt,
-                                reason,
-                            },
-                        )
-                        .await?;
-                        turn_queue.push_back(next_turn);
+                    if let Some(prepared_turn) = prepared_turn {
+                        turn_queue.push_back(prepared_turn);
                         continue;
                     }
                     break;
@@ -4211,22 +4233,17 @@ impl AgentRuntime {
                         }));
                         should_continue = true;
                     } else if tool_result.success {
-                        let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                        let next_coord_turn = CoordinatorTurn {
                             prompt: worker_prompt.clone(),
                             observation: CoordinatorObservation::ToolSuccess {
                                 originating_prompt: worker_source_request.clone(),
                                 tool_name: tool_call.tool_name.clone(),
                                 result: tool_result.clone(),
                             },
-                        });
-                        if self
-                            .plan_next_turn(
-                                match &next_coord_turn {
-                                    PlannedTurn::Coordinator(coordinator) => coordinator,
-                                    PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
-                                        unreachable!()
-                                    }
-                                },
+                        };
+                        if let Some(prepared_turn) = self
+                            .preplan_coordinator_turn(
+                                next_coord_turn,
                                 &profile,
                                 spawned_children,
                                 turns_completed,
@@ -4235,9 +4252,8 @@ impl AgentRuntime {
                                 critic_reviews_used,
                             )
                             .await
-                            .is_some()
                         {
-                            turn_queue.push_back(next_coord_turn);
+                            turn_queue.push_back(prepared_turn);
                             should_continue = true;
                         }
                     }
@@ -4331,7 +4347,7 @@ impl AgentRuntime {
                         profile.sub_agent_policy.critic_review_mode,
                         CriticReviewMode::Never
                     ) {
-                        let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                        let next_coord_turn = CoordinatorTurn {
                             prompt: worker_prompt.clone(),
                             observation: CoordinatorObservation::Timeout {
                                 observation: Self::timeout_observation(
@@ -4340,15 +4356,10 @@ impl AgentRuntime {
                                     &final_output,
                                 ),
                             },
-                        });
-                        if self
-                            .plan_next_turn(
-                                match &next_coord_turn {
-                                    PlannedTurn::Coordinator(coordinator) => coordinator,
-                                    PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
-                                        unreachable!()
-                                    }
-                                },
+                        };
+                        if let Some(prepared_turn) = self
+                            .preplan_coordinator_turn(
+                                next_coord_turn,
                                 &profile,
                                 spawned_children,
                                 turns_completed,
@@ -4357,9 +4368,8 @@ impl AgentRuntime {
                                 critic_reviews_used,
                             )
                             .await
-                            .is_some()
                         {
-                            turn_queue.push_back(next_coord_turn);
+                            turn_queue.push_back(prepared_turn);
                             should_continue = true;
                         }
                     }
@@ -4368,7 +4378,7 @@ impl AgentRuntime {
             };
 
             if failed {
-                let next_coord_turn = PlannedTurn::Coordinator(CoordinatorTurn {
+                let next_coord_turn = CoordinatorTurn {
                     prompt: worker_prompt.clone(),
                     observation: CoordinatorObservation::ToolFailure {
                         observation: Self::tool_failure_observation(
@@ -4377,15 +4387,10 @@ impl AgentRuntime {
                             &final_output,
                         ),
                     },
-                });
-                if self
-                    .plan_next_turn(
-                        match &next_coord_turn {
-                            PlannedTurn::Coordinator(coordinator) => coordinator,
-                            PlannedTurn::Worker { .. } | PlannedTurn::Critic { .. } => {
-                                unreachable!()
-                            }
-                        },
+                };
+                if let Some(prepared_turn) = self
+                    .preplan_coordinator_turn(
+                        next_coord_turn,
                         &profile,
                         spawned_children,
                         turns_completed,
@@ -4394,9 +4399,8 @@ impl AgentRuntime {
                         critic_reviews_used,
                     )
                     .await
-                    .is_some()
                 {
-                    turn_queue.push_back(next_coord_turn);
+                    turn_queue.push_back(prepared_turn);
                     should_continue = true;
                 }
             }
@@ -6894,6 +6898,156 @@ mod tests {
             event,
             ExecutionEvent::MessageMerged { content, .. }
                 if content.contains("knowledge placeholder for workspace layout")
+        )));
+    }
+
+    #[tokio::test]
+    async fn low_planner_budget_frontloads_permission_denied_recovery_into_single_queue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        profile.permission_policy.auto_allow = true;
+        profile.control_plane_policy.max_planner_rounds = 1;
+
+        let handle = runtime
+            .start_task("shell:printf 'deny recovery\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::PlannerDecisionRecorded { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::TaskStepCompleted { .. }))
+                .count(),
+            2
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue, .. }
+                if queue.steps.len() == 2
+                    && queue.steps.iter().all(|step| step.kind == TaskStepKind::Model)
+                    && queue.steps[1]
+                        .instruction
+                        .contains("finish the control-path recovery for request `shell:printf 'deny recovery\\n'`")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("finish the control-path recovery for request `shell:printf 'deny recovery\\n'`")
+        )));
+    }
+
+    #[tokio::test]
+    async fn low_planner_budget_frontloads_timeout_recovery_into_single_queue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
+        profile.timeout_secs = 1;
+        profile.control_plane_policy.max_planner_rounds = 1;
+
+        let handle = runtime
+            .start_task("shell:sleep 2".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::PlannerDecisionRecorded { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::TaskStepCompleted { .. }))
+                .count(),
+            2
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue, .. }
+                if queue.steps.len() == 2
+                    && queue.steps.iter().all(|step| step.kind == TaskStepKind::Model)
+                    && queue.steps[1]
+                        .instruction
+                        .contains("recover from the timeout and finish the task for request `shell:sleep 2`")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("recover from the timeout and finish the task for request `shell:sleep 2`")
+        )));
+    }
+
+    #[tokio::test]
+    async fn low_planner_budget_frontloads_delegation_merge_into_single_queue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile
+            .brain_bindings
+            .push("knowledge.placeholder".to_string());
+        profile.control_plane_policy.max_planner_rounds = 2;
+
+        let handle = runtime
+            .start_task("delegate look up workspace layout".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::PlannerDecisionRecorded { .. }))
+                .count(),
+            2
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded {
+                queue_update_action,
+                queue,
+                ..
+            } if *queue_update_action == QueueUpdateAction::Append
+                && queue.steps.len() == 2
+                && queue.steps.iter().all(|step| step.kind == TaskStepKind::Model)
+                && queue.steps[1]
+                    .instruction
+                    .contains("integrate the delegated result and finish the task for request `delegate look up workspace layout`")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("integrate the delegated result and finish the task for request `delegate look up workspace layout`")
         )));
     }
 

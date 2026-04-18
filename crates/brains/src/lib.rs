@@ -490,6 +490,7 @@ impl NullBrainProvider {
                         &observation.originating_request,
                         "integrate the delegated result and finish the task",
                         "delegation-result-merge",
+                        QueueUpdateAction::Append,
                     );
                 }
                 return Self::serialize_planning_artifact(PlanningArtifact {
@@ -541,6 +542,7 @@ impl NullBrainProvider {
                     &original_request,
                     "finish the control-path recovery",
                     "control-follow-up",
+                    QueueUpdateAction::Replace,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -564,6 +566,7 @@ impl NullBrainProvider {
                     &original_request,
                     "recover from the timeout and finish the task",
                     "timeout-follow-up",
+                    QueueUpdateAction::Replace,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -585,6 +588,7 @@ impl NullBrainProvider {
                     &observation.originating_request,
                     "integrate the critic review and finish the task",
                     "critic-review-noop",
+                    QueueUpdateAction::Replace,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -898,6 +902,7 @@ impl NullBrainProvider {
         logical_request: &str,
         follow_up_goal: &str,
         kind: &str,
+        queue_update_action: QueueUpdateAction,
     ) -> String {
         let artifact = PlanningArtifact {
             goal: logical_request.to_string(),
@@ -928,7 +933,11 @@ impl NullBrainProvider {
                 payload: serde_json::json!({
                     "kind": kind,
                     "frontloaded": true,
-                    "queue_update_action": "Replace",
+                    "queue_update_action": match queue_update_action {
+                        QueueUpdateAction::Append => "Append",
+                        QueueUpdateAction::Replace => "Replace",
+                        QueueUpdateAction::Stop => "Stop",
+                    },
                     "follow_up_goal": follow_up_goal,
                 }),
             },

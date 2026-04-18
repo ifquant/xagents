@@ -301,6 +301,8 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 与这条 low-budget 收束策略配套，runtime 现在也把 planner round 的计费语义收紧了：只有真正产出了 `PlanningArtifact` 的 planner route，才会消耗一轮 `remaining_planner_rounds`。像 `shell:` 这类显式前缀请求触发的空 probe，如果最后只是返回 `None`，不会再提前吃掉最后一轮 control-path budget。
 
+再往前一层，runtime 现在也不再对同一个 control observation 做“先 probe 一次 planner，再在下一轮 coordinator turn 里真 plan 一次”的双重规划。`permission denied`、`timeout`、`brain/tool failure`、`delegation completed` 等分支会把第一次算出来的 `CoordinatorDecision` 带进一个显式的 prepared coordinator turn，保留 trace / event 的 coordinator 边界，但不再把最后几轮 planner budget 浪费在重复 planning 上。对于 low-budget frontloaded 的 control `Model` step，如果它没有额外的 `ModelFollowUpDirective`，runtime 现在也会直接继续消费 active queue，而不是停在第一步。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：
