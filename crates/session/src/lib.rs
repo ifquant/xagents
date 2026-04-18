@@ -71,6 +71,8 @@ pub struct PlanningTraceSummary {
     pub observation_count: usize,
     #[serde(default)]
     pub resume_count: usize,
+    #[serde(default)]
+    pub planner_rounds_consumed: usize,
     pub event_count: usize,
     #[serde(default)]
     pub last_updated_at_ns: u128,
@@ -130,6 +132,8 @@ pub struct PlanningTraceAggregateStats {
     pub grouped_by: Vec<PlanningTraceGroupBy>,
     pub bucket_size_ns: Option<u128>,
     pub top_groups_limit: Option<usize>,
+    pub planner_rounds_consumed_total: usize,
+    pub consuming_traces: usize,
     pub path_counts: BTreeMap<String, usize>,
     pub outcome_counts: BTreeMap<String, usize>,
     pub grouped_counts: BTreeMap<String, usize>,
@@ -316,6 +320,7 @@ impl PlanningTraceSummary {
             outcome: None,
             observation_count: 0,
             resume_count: 0,
+            planner_rounds_consumed: 0,
             event_count: 0,
             last_updated_at_ns: 0,
         };
@@ -333,7 +338,10 @@ impl PlanningTraceSummary {
 
         match event {
             ExecutionEvent::PlannerDecisionRecorded {
-                request, decision, ..
+                request,
+                decision,
+                consumed_planner_round,
+                ..
             } => {
                 if self.request.is_none() {
                     self.request = Some(request.clone());
@@ -343,6 +351,9 @@ impl PlanningTraceSummary {
                 }
                 if self.instruction.is_none() {
                     self.instruction = decision.instruction.clone();
+                }
+                if *consumed_planner_round {
+                    self.planner_rounds_consumed += 1;
                 }
             }
             ExecutionEvent::CoordinatorPlanned { instruction, .. } => {
@@ -851,6 +862,7 @@ impl FileSessionStore {
                 outcome: None,
                 observation_count: 0,
                 resume_count: 0,
+                planner_rounds_consumed: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -1155,6 +1167,7 @@ fn rebuild_trace_summaries_from_events(
                 outcome: None,
                 observation_count: 0,
                 resume_count: 0,
+                planner_rounds_consumed: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -1278,8 +1291,14 @@ fn aggregate_trace_stats(
     let mut outcome_counts = BTreeMap::new();
     let mut grouped_counts = BTreeMap::new();
     let mut time_buckets = BTreeMap::new();
+    let mut planner_rounds_consumed_total = 0;
+    let mut consuming_traces = 0;
 
     for trace in traces {
+        planner_rounds_consumed_total += trace.trace.planner_rounds_consumed;
+        if trace.trace.planner_rounds_consumed > 0 {
+            consuming_traces += 1;
+        }
         let path_key = trace.trace.path.as_ref().map_or_else(
             || "unknown".to_string(),
             |path| format!("{path:?}").to_lowercase(),
@@ -1321,6 +1340,8 @@ fn aggregate_trace_stats(
         grouped_by: query.group_by.clone(),
         bucket_size_ns: query.bucket_size_ns,
         top_groups_limit: query.top_groups_limit,
+        planner_rounds_consumed_total,
+        consuming_traces,
         path_counts,
         outcome_counts,
         grouped_counts,
@@ -1572,6 +1593,7 @@ mod tests {
         assert_eq!(summaries[0].instruction.as_deref(), Some("knowledge:docs"));
         assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
         assert_eq!(summaries[0].observation_count, 1);
+        assert_eq!(summaries[0].planner_rounds_consumed, 1);
         assert!(summaries[0].last_updated_at_ns > 0);
     }
 
@@ -1818,6 +1840,7 @@ mod tests {
 
         let summary = PlanningTraceSummary::from_trace(&trace);
         assert_eq!(summary.resume_count, 1);
+        assert_eq!(summary.planner_rounds_consumed, 0);
     }
 
     #[tokio::test]
@@ -1894,6 +1917,7 @@ mod tests {
         assert_eq!(summary.instruction.as_deref(), Some("knowledge:docs"));
         assert_eq!(summary.outcome.as_deref(), Some("message_merged"));
         assert_eq!(summary.observation_count, 1);
+        assert_eq!(summary.planner_rounds_consumed, 1);
         assert_eq!(summary.event_count, 4);
         assert!(summary.last_updated_at_ns > 0);
     }
@@ -2054,6 +2078,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    planner_rounds_consumed: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -2065,6 +2090,7 @@ mod tests {
                     outcome: Some("tool_failed".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    planner_rounds_consumed: 0,
                     event_count: 5,
                     last_updated_at_ns: 20,
                 },
@@ -2076,6 +2102,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    planner_rounds_consumed: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -2323,6 +2350,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    planner_rounds_consumed: 0,
                     event_count: 1,
                     last_updated_at_ns: 100,
                 },
@@ -2334,6 +2362,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    planner_rounds_consumed: 0,
                     event_count: 1,
                     last_updated_at_ns: 300,
                 },
@@ -2482,6 +2511,8 @@ mod tests {
                 .get("path:knowledge|outcome:message_merged"),
             Some(&2)
         );
+        assert_eq!(result.stats.planner_rounds_consumed_total, 3);
+        assert_eq!(result.stats.consuming_traces, 3);
         assert!(!result.stats.time_buckets.is_empty());
     }
 

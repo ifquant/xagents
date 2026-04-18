@@ -332,6 +332,10 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     }
     println!("trace_observations={}", trace.observation_count);
     println!("trace_resumes={}", trace.resume_count);
+    println!(
+        "trace_planner_rounds_consumed={}",
+        trace.planner_rounds_consumed
+    );
     println!("trace_events={}", trace.event_count);
     println!("trace_last_updated_at_ns={}", trace.last_updated_at_ns);
 }
@@ -348,6 +352,11 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     println!("total={}", result.total);
     println!("offset={}", result.offset);
     println!("returned={}", result.returned);
+    println!(
+        "stats_planner_rounds_consumed_total={}",
+        result.stats.planner_rounds_consumed_total
+    );
+    println!("stats_consuming_traces={}", result.stats.consuming_traces);
     if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
         println!("stats_bucket_size_ns={bucket_size_ns}");
     }
@@ -368,6 +377,14 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     }
     if let Some(comparison) = &result.comparison {
         println!("comparison=true");
+        println!(
+            "baseline_stats_planner_rounds_consumed_total={}",
+            comparison.baseline_stats.planner_rounds_consumed_total
+        );
+        println!(
+            "baseline_stats_consuming_traces={}",
+            comparison.baseline_stats.consuming_traces
+        );
         for (path, count) in &comparison.baseline_stats.path_counts {
             println!("baseline_stats_path_{path}={count}");
         }
