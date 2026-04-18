@@ -1156,11 +1156,18 @@ impl AgentRuntime {
                     {
                         return None;
                     }
+                    let queue_update_action = match observation.result_contract.kind {
+                        DelegationResultKind::KnowledgeResult
+                        | DelegationResultKind::ActionResult => QueueUpdateAction::Append,
+                        DelegationResultKind::SummaryText | DelegationResultKind::CriticReview => {
+                            QueueUpdateAction::Replace
+                        }
+                    };
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &delegation_request,
-                            routed_prompt.clone(),
+                            observation.originating_request.clone(),
                             &artifact,
                             Some(planning_trace_id.clone()),
                             None,
@@ -1175,7 +1182,7 @@ impl AgentRuntime {
                         planner_request: Some(delegation_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                     })
                 })
             }
@@ -5218,10 +5225,12 @@ mod tests {
             .await
             .expect("start task");
 
-        assert_eq!(
-            handle.final_output.trim(),
-            "knowledge placeholder for workspace layout"
+        assert!(
+            handle
+                .final_output
+                .contains("model provider placeholder for coding-default")
         );
+        assert!(handle.final_output.contains("\"DelegationCompleted\""));
 
         let resumed = runtime
             .resume_session(&handle.session_id)
@@ -5239,6 +5248,12 @@ mod tests {
             ExecutionEvent::DelegationRequested { request, .. }
                 if request.goal.contains("execute delegated step `knowledge:workspace layout`")
                     && request.result_contract.kind == DelegationResultKind::KnowledgeResult
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, queue, .. }
+                if *queue_update_action == QueueUpdateAction::Append
+                    && queue.steps.first().is_some_and(|step| step.kind == TaskStepKind::Model)
         )));
     }
 
@@ -5282,6 +5297,11 @@ mod tests {
                                 .as_ref()
                                 .is_some_and(|payload| payload.kind == DelegationResultKind::SummaryText)
                 )
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, .. }
+                if *queue_update_action == QueueUpdateAction::Replace
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,

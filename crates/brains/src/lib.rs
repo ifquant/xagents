@@ -4,10 +4,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use xagents_core::{
-    AgentProfile, CriticReviewObservation, DelegationObservation, ExternalObservationRequest,
-    Message, MessageRole, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
-    PlannerContextPacket, PlannerObservation, PlanningArtifact, ReviewObservation, TaskQueue,
-    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
+    AgentProfile, CriticReviewObservation, DelegationObservation, DelegationResultKind,
+    ExternalObservationRequest, Message, MessageRole, PermissionDeniedObservation, PlanDecision,
+    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    ReviewObservation, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -224,7 +225,11 @@ impl NullBrainProvider {
             .iter()
             .any(|binding| binding.starts_with("action."));
 
-        if let Some(delegated_request) = lower.strip_prefix("delegate ") {
+        if matches!(
+            observation,
+            None | Some(PlannerObservation::InitialInput | PlannerObservation::ResumedInput { .. })
+        ) && let Some(delegated_request) = lower.strip_prefix("delegate ")
+        {
             let delegated_request = delegated_request.trim();
             if !delegated_request.is_empty() && has_model {
                 let delegated_instruction =
@@ -276,6 +281,43 @@ impl NullBrainProvider {
                 confidence: 0.78,
                 payload: serde_json::json!({ "kind": "external-result-follow-up" }),
             });
+        }
+
+        if let Some(observation) = match observation {
+            Some(PlannerObservation::DelegationCompleted(observation)) => Some(observation.clone()),
+            _ => serde_json::from_str::<DelegationObservation>(normalized).ok(),
+        } {
+            if matches!(
+                observation.result_contract.kind,
+                DelegationResultKind::KnowledgeResult | DelegationResultKind::ActionResult
+            ) && has_model
+            {
+                return Self::serialize_planning_artifact(PlanningArtifact {
+                    goal: observation.originating_request.clone(),
+                    queue: TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Model,
+                            instruction: request.to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    },
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Model,
+                        instruction: Some(request.to_string()),
+                        reason: "planner selected model merge after structured delegation result"
+                            .to_string(),
+                        confidence: 0.81,
+                        payload: serde_json::json!({
+                            "kind": "delegation-result-merge",
+                            "delegation_kind": format!("{:?}", observation.result_contract.kind),
+                        }),
+                    },
+                    done_condition: "delegation merge step completed or planner stops".to_string(),
+                    replan_reason: "structured delegation result follow-up".to_string(),
+                });
+            }
         }
 
         if (serde_json::from_str::<ToolFailureObservation>(normalized).is_ok()
@@ -815,6 +857,37 @@ mod tests {
 
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
+    fn planner_route_merges_structured_knowledge_delegation_result() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&DelegationObservation {
+                originating_request: "delegate look up workspace layout".to_string(),
+                task_step_id: TaskStepId("step-1".to_string()),
+                goal: "execute delegated step `knowledge:workspace layout`".to_string(),
+                expected_output: "delegated step result".to_string(),
+                result_contract: xagents_core::DelegationResultContract {
+                    kind: xagents_core::DelegationResultKind::KnowledgeResult,
+                    format: "text/plain".to_string(),
+                },
+                status: xagents_core::DelegationStatus::Completed,
+                summary: "delegated step completed".to_string(),
+                produced_output: Some("knowledge placeholder for workspace layout".to_string()),
+                result_payload: Some(xagents_core::DelegationResultPayload {
+                    kind: xagents_core::DelegationResultKind::KnowledgeResult,
+                    content: "knowledge placeholder for workspace layout".to_string(),
+                }),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(artifact.queue.steps.len(), 1);
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Model);
     }
 
     #[test]
