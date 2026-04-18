@@ -134,6 +134,14 @@ impl Default for ControlPlanePolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlPlaneBudgetSnapshot {
+    pub remaining_planner_rounds: u32,
+    pub remaining_critic_reviews: u32,
+    pub planner_timeout_secs: u64,
+    pub critic_timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum WorkerSpawnStrategy {
     Never,
     ToolCalls,
@@ -268,6 +276,7 @@ pub struct PlannerContextPacket {
     pub remaining_tool_calls: u32,
     pub timeout_secs: u64,
     pub critic_review_mode: CriticReviewMode,
+    pub control_plane_budget: ControlPlaneBudgetSnapshot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -599,6 +608,7 @@ pub enum ExecutionEvent {
         task_step_id: Option<TaskStepId>,
         turn_index: u32,
         observation: PlannerObservation,
+        control_plane_budget: ControlPlaneBudgetSnapshot,
     },
     CoordinatorPlanned {
         trace_id: Option<PlanningTraceId>,
@@ -614,6 +624,7 @@ pub enum ExecutionEvent {
         request: String,
         planning_artifact: PlanningArtifact,
         decision: PlanDecision,
+        control_plane_budget: ControlPlaneBudgetSnapshot,
     },
     TaskQueueRecorded {
         trace_id: Option<PlanningTraceId>,
@@ -1024,6 +1035,12 @@ mod tests {
             remaining_tool_calls: 3,
             timeout_secs: 5,
             critic_review_mode: CriticReviewMode::OnFailure,
+            control_plane_budget: ControlPlaneBudgetSnapshot {
+                remaining_planner_rounds: 7,
+                remaining_critic_reviews: 1,
+                planner_timeout_secs: 5,
+                critic_timeout_secs: 3,
+            },
         };
 
         let json = serde_json::to_string(&packet).expect("serialize");

@@ -287,6 +287,14 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 也就是说，planner/critic 现在不只可以独立选 binding，还可以独立选 timeout 和最小 budget 语义，而不再完全继承 worker path 的 `timeout_secs` / `budget.max_steps`。
 
+再往前一轮，这组控制面预算也已经进入显式协议，而不再只是 runtime 内部计数器：
+
+- `PlannerContextPacket.control_plane_budget`
+- `CoordinatorObservationRecorded.control_plane_budget`
+- `PlannerDecisionRecorded.control_plane_budget`
+
+这意味着 replay / trace / resumed planner context 现在都能直接看见“这一轮 observe / plan 时还剩多少 planner rounds、多少 critic reviews，以及它们各自的 timeout 配置”。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：
@@ -565,7 +573,7 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 对于 `critic review`，runtime 现在会优先通过绑定的 `model provider` 生成审查结果，再把它结构化回流给 coordinator；默认 planner 只记录这次审查、不强行继续，只有明确给出新动作时才会进入 critic-aware follow-up。
 
-planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget 和 timeout / critic mode。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
+planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget、worker timeout、critic mode 和显式 `control_plane_budget`。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
 
 planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue-aware `PlanningArtifact`：里面会带主决策、`TaskQueue`、goal、done_condition 和 replan_reason。当前 runtime 仍保持线性执行，每轮只消费 queue 里的一个 step，但事件流已经会显式落盘：
 
@@ -578,7 +586,7 @@ planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue
 
 如果同一个 `PlanningArtifact` 里本来就有多个 `Planned` steps，runtime 现在会把它们收进显式 active queue state：当前 step 成功后，后续 queue step 会直接继续消费，哪怕中间经过的是 `model` step，也不需要先回 planner 重新生成下一步。只有 queue 用完，或者遇到 failure / deny / timeout / review 这类控制分支时，才重新进入 replan。
 
-另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。
+另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。并且这两条事件现在都会带上同一轮的 `control_plane_budget` snapshot，所以 trace 可以直接回答“planner 做出这次决策时还剩几轮规划 / 审查额度”。
 
 `session`/`trace` 这一层也已经跟上了这条变化：`CoordinatorObservationRecorded` 现在会带上 trace id 进入 planning trace，trace summary 里也会额外统计 `trace_observations`。这样 `xagents trace` 展示的不再只是 decision 和 execution，还能直接看出一条 trace 里 observe 节点有多少个。
 
@@ -592,6 +600,15 @@ trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把�
 - `MessageMerged` -> `merge`
 
 这样 `xagents trace <session-id> <trace-id>` 会先给出更接近 Claude Code 风格心智模型的 `observe -> plan -> step-start -> execute -> step-complete -> merge` 序列，再由需要的人继续往下追具体事件。
+
+当前 `observe` / `plan` node summary 里也会直接显示：
+
+- `planner_left=<n>`
+- `critic_left=<n>`
+- `planner_timeout=<secs>`
+- `critic_timeout=<secs>`
+
+这样 CLI trace detail 至少已经能把控制面预算变化显式露出来，不必再靠人去反推 profile 配置和 runtime 内部计数。
 
 这一步又补了一层更保守的停止策略：
 

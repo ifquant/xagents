@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
-    ExecutionEvent, PlannedExecutionPath, PlannerObservation, PlanningTraceId, SessionCompaction,
-    SessionId, SessionMemoryPacket, SessionSnapshot,
+    ControlPlaneBudgetSnapshot, ExecutionEvent, PlannedExecutionPath, PlannerObservation,
+    PlanningTraceId, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
 };
 
 #[derive(Clone, Debug)]
@@ -386,20 +386,33 @@ impl PlanningTraceNode {
 
 fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'static str, String) {
     match event {
-        ExecutionEvent::CoordinatorObservationRecorded { observation, .. } => (
+        ExecutionEvent::CoordinatorObservationRecorded {
+            observation,
+            control_plane_budget,
+            ..
+        } => (
             PlanningTraceNodeKind::Observe,
             "CoordinatorObservationRecorded",
-            describe_planner_observation(observation),
+            format!(
+                "{} {}",
+                describe_planner_observation(observation),
+                describe_control_plane_budget(control_plane_budget)
+            ),
         ),
-        ExecutionEvent::PlannerDecisionRecorded { decision, .. } => (
+        ExecutionEvent::PlannerDecisionRecorded {
+            decision,
+            control_plane_budget,
+            ..
+        } => (
             PlanningTraceNodeKind::Plan,
             "PlannerDecisionRecorded",
             format!(
-                "path={:?} instruction={} confidence={:.2} reason={}",
+                "path={:?} instruction={} confidence={:.2} reason={} {}",
                 decision.path,
                 preview_option(decision.instruction.as_deref()),
                 decision.confidence,
-                preview_text(&decision.reason)
+                preview_text(&decision.reason),
+                describe_control_plane_budget(control_plane_budget)
             ),
         ),
         ExecutionEvent::CoordinatorPlanned {
@@ -648,6 +661,16 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&timeout.detail)
         ),
     }
+}
+
+fn describe_control_plane_budget(budget: &ControlPlaneBudgetSnapshot) -> String {
+    format!(
+        "planner_left={} critic_left={} planner_timeout={} critic_timeout={}",
+        budget.remaining_planner_rounds,
+        budget.remaining_critic_reviews,
+        budget.planner_timeout_secs,
+        budget.critic_timeout_secs
+    )
 }
 
 fn preview_option(value: Option<&str>) -> String {
@@ -1353,6 +1376,15 @@ mod tests {
         }
     }
 
+    fn test_control_plane_budget() -> ControlPlaneBudgetSnapshot {
+        ControlPlaneBudgetSnapshot {
+            remaining_planner_rounds: 5,
+            remaining_critic_reviews: 1,
+            planner_timeout_secs: 5,
+            critic_timeout_secs: 3,
+        }
+    }
+
     #[tokio::test]
     async fn append_and_resume_round_trip() {
         let dir = tempdir().expect("tempdir");
@@ -1432,6 +1464,7 @@ mod tests {
                             result_summary: "knowledge placeholder".to_string(),
                         },
                     ),
+                    control_plane_budget: test_control_plane_budget(),
                 },
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: trace_id.clone(),
@@ -1451,6 +1484,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
                 ExecutionEvent::CoordinatorPlanned {
                     trace_id: Some(trace_id.clone()),
@@ -1508,6 +1542,7 @@ mod tests {
                             result_summary: "found docs/index.md".to_string(),
                         },
                     ),
+                    control_plane_budget: test_control_plane_budget(),
                 },
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: trace_id.clone(),
@@ -1527,6 +1562,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
                 ExecutionEvent::CoordinatorPlanned {
                     trace_id: Some(trace_id.clone()),
@@ -1613,6 +1649,7 @@ mod tests {
                         result_summary: "knowledge placeholder".to_string(),
                     },
                 ),
+                control_plane_budget: test_control_plane_budget(),
             },
             ExecutionEvent::PlannerDecisionRecorded {
                 trace_id: trace_id.clone(),
@@ -1632,6 +1669,7 @@ mod tests {
                     confidence: 0.9,
                     payload: serde_json::json!({}),
                 }),
+                control_plane_budget: test_control_plane_budget(),
             },
             ExecutionEvent::CoordinatorPlanned {
                 trace_id: Some(trace_id.clone()),
@@ -1692,6 +1730,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
                 ExecutionEvent::MessageMerged {
                     trace_id: Some(trace_id.clone()),
@@ -1754,6 +1793,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
                 ExecutionEvent::PlannerDecisionRecorded {
                     trace_id: second_trace.clone(),
@@ -1773,6 +1813,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
                 ExecutionEvent::MessageMerged {
                     trace_id: Some(first_trace.clone()),
@@ -1885,6 +1926,7 @@ mod tests {
                     confidence: 0.9,
                     payload: serde_json::json!({}),
                 }),
+                control_plane_budget: test_control_plane_budget(),
             },
             ExecutionEvent::MessageMerged {
                 trace_id: Some(first_trace),
@@ -1914,6 +1956,7 @@ mod tests {
                     confidence: 0.9,
                     payload: serde_json::json!({}),
                 }),
+                control_plane_budget: test_control_plane_budget(),
             },
             ExecutionEvent::MessageMerged {
                 trace_id: Some(second_trace),
@@ -1991,6 +2034,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
             )
             .await
@@ -2019,6 +2063,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
             )
             .await
@@ -2156,6 +2201,7 @@ mod tests {
                             confidence: 0.9,
                             payload: serde_json::json!({}),
                         }),
+                        control_plane_budget: test_control_plane_budget(),
                     },
                 )
                 .await
@@ -2252,6 +2298,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
             )
             .await
@@ -2287,6 +2334,7 @@ mod tests {
                         confidence: 0.9,
                         payload: serde_json::json!({}),
                     }),
+                    control_plane_budget: test_control_plane_budget(),
                 },
             )
             .await

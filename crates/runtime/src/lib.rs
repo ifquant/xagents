@@ -12,16 +12,16 @@ use xagents_brains::{
     ModelResponseKind,
 };
 use xagents_core::{
-    AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
-    CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
-    DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
-    DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
-    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction, ReviewObservation,
-    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue,
-    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2,
+    ControlPlaneBudgetSnapshot, CriticReviewMode, CriticReviewObservation, DelegationMemoryEntry,
+    DelegationMergeDirective, DelegationObservation, DelegationRequest, DelegationResult,
+    DelegationResultContract, DelegationResultKind, DelegationResultPayload, DelegationStatus,
+    ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
+    ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
+    PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
+    ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, TaskId,
+    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
+    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -128,6 +128,7 @@ struct CoordinatorDecision {
     planner_artifact: Option<PlanningArtifact>,
     planning_trace_id: Option<PlanningTraceId>,
     queue_update_action: Option<QueueUpdateAction>,
+    control_plane_budget: ControlPlaneBudgetSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -836,6 +837,8 @@ impl AgentRuntime {
         critic_reviews_used: u32,
     ) -> Option<CoordinatorDecision> {
         let resolved_brains = self.resolve_brains_for_profile(profile).ok();
+        let control_plane_budget =
+            Self::control_plane_budget_snapshot(profile, *planner_rounds_used, critic_reviews_used);
         match &turn.observation {
             CoordinatorObservation::InitialInput => {
                 let planner_request = Self::planner_context_packet(
@@ -846,6 +849,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -893,6 +898,7 @@ impl AgentRuntime {
                     planner_artifact: routed,
                     planning_trace_id,
                     queue_update_action: Some(QueueUpdateAction::Replace),
+                    control_plane_budget,
                 })
             }
             CoordinatorObservation::ResumedInput {
@@ -929,6 +935,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        control_plane_budget: control_plane_budget.clone(),
                     });
                 }
                 let planner_request = Self::planner_context_packet(
@@ -943,6 +950,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -992,6 +1001,7 @@ impl AgentRuntime {
                     planner_artifact: routed,
                     planning_trace_id,
                     queue_update_action: Some(QueueUpdateAction::Replace),
+                    control_plane_budget,
                 })
             }
             CoordinatorObservation::ToolSuccess {
@@ -1020,6 +1030,7 @@ impl AgentRuntime {
                             planner_artifact: None,
                             planning_trace_id: None,
                             queue_update_action: None,
+                            control_plane_budget: control_plane_budget.clone(),
                         });
                     }
                 }
@@ -1033,6 +1044,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -1066,6 +1079,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        control_plane_budget: control_plane_budget.clone(),
                     })
                 })
             }
@@ -1090,6 +1104,7 @@ impl AgentRuntime {
                         planner_artifact: None,
                         planning_trace_id: None,
                         queue_update_action: None,
+                        control_plane_budget: control_plane_budget.clone(),
                     });
                 }
 
@@ -1101,6 +1116,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -1135,6 +1152,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        control_plane_budget: control_plane_budget.clone(),
                     })
                 })
             }
@@ -1147,6 +1165,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -1181,6 +1201,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        control_plane_budget: control_plane_budget.clone(),
                     })
                 })
             }
@@ -1193,6 +1214,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -1243,6 +1266,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(queue_update_action),
+                        control_plane_budget: control_plane_budget.clone(),
                     })
                 })
             }
@@ -1274,6 +1298,7 @@ impl AgentRuntime {
                             planner_artifact: None,
                             planning_trace_id: None,
                             queue_update_action: None,
+                            control_plane_budget: control_plane_budget.clone(),
                         });
                     }
                     return None;
@@ -1287,6 +1312,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -1323,6 +1350,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        control_plane_budget: control_plane_budget.clone(),
                     })
                 })
             }
@@ -1354,6 +1382,7 @@ impl AgentRuntime {
                             planner_artifact: None,
                             planning_trace_id: None,
                             queue_update_action: None,
+                            control_plane_budget: control_plane_budget.clone(),
                         });
                     }
                     return None;
@@ -1367,6 +1396,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -1403,6 +1434,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        control_plane_budget: control_plane_budget.clone(),
                     })
                 })
             }
@@ -1424,6 +1456,8 @@ impl AgentRuntime {
                     profile,
                     turns_completed,
                     tool_calls_used,
+                    *planner_rounds_used,
+                    critic_reviews_used,
                 );
                 let routed = self
                     .route_request_with_policy(
@@ -1457,6 +1491,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        control_plane_budget: control_plane_budget.clone(),
                     })
                 })
             }
@@ -1509,6 +1544,7 @@ impl AgentRuntime {
                     planner_artifact: Some(artifact),
                     planning_trace_id: Some(planning_trace_id),
                     queue_update_action: Some(directive.action.clone()),
+                    control_plane_budget: control_plane_budget.clone(),
                 })
             }
         }
@@ -2192,6 +2228,8 @@ impl AgentRuntime {
         profile: &AgentProfile,
         turns_completed: u32,
         tool_calls_used: u32,
+        planner_rounds_used: u32,
+        critic_reviews_used: u32,
     ) -> String {
         serde_json::to_string(&PlannerContextPacket {
             request: request.to_string(),
@@ -2205,12 +2243,36 @@ impl AgentRuntime {
                 .saturating_sub(tool_calls_used),
             timeout_secs: profile.timeout_secs,
             critic_review_mode: profile.sub_agent_policy.critic_review_mode.clone(),
+            control_plane_budget: Self::control_plane_budget_snapshot(
+                profile,
+                planner_rounds_used,
+                critic_reviews_used,
+            ),
         })
         .expect("planner context packet should serialize")
     }
 
     fn planner_context_packet_from_request(request: &str) -> Option<PlannerContextPacket> {
         serde_json::from_str::<PlannerContextPacket>(request).ok()
+    }
+
+    fn control_plane_budget_snapshot(
+        profile: &AgentProfile,
+        planner_rounds_used: u32,
+        critic_reviews_used: u32,
+    ) -> ControlPlaneBudgetSnapshot {
+        ControlPlaneBudgetSnapshot {
+            remaining_planner_rounds: profile
+                .control_plane_policy
+                .max_planner_rounds
+                .saturating_sub(planner_rounds_used),
+            remaining_critic_reviews: profile
+                .control_plane_policy
+                .max_critic_reviews
+                .saturating_sub(critic_reviews_used),
+            planner_timeout_secs: profile.control_plane_policy.planner_timeout_secs,
+            critic_timeout_secs: profile.control_plane_policy.critic_timeout_secs,
+        }
     }
 
     fn tool_failure_observation(
@@ -3067,6 +3129,16 @@ impl AgentRuntime {
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
                             ),
+                            control_plane_budget: decision
+                                .as_ref()
+                                .map(|decision| decision.control_plane_budget.clone())
+                                .unwrap_or_else(|| {
+                                    Self::control_plane_budget_snapshot(
+                                        &profile,
+                                        planner_rounds_used,
+                                        critic_reviews_used,
+                                    )
+                                }),
                         },
                     )
                     .await?;
@@ -3141,6 +3213,7 @@ impl AgentRuntime {
                                         .unwrap_or_else(|| coordinator.prompt.clone()),
                                     planning_artifact: planning_artifact.clone(),
                                     decision: planning_artifact.decision.clone(),
+                                    control_plane_budget: decision.control_plane_budget.clone(),
                                 },
                             )
                             .await?;
@@ -3877,6 +3950,8 @@ impl AgentRuntime {
                         &profile,
                         turns_completed,
                         tool_calls_used,
+                        planner_rounds_used,
+                        critic_reviews_used,
                     ));
                     let next_turn = if let Some(deny_request) = deny_request.as_deref() {
                         let routed = self
@@ -3911,6 +3986,11 @@ impl AgentRuntime {
                                 deny_request.to_string(),
                                 artifact,
                                 planning_trace_id,
+                                Self::control_plane_budget_snapshot(
+                                    &profile,
+                                    planner_rounds_used,
+                                    critic_reviews_used,
+                                ),
                             ))
                         })
                     } else {
@@ -3935,6 +4015,7 @@ impl AgentRuntime {
                         planner_request,
                         planning_artifact,
                         planning_trace_id,
+                        control_plane_budget,
                     )) = next_turn
                     {
                         if let PlannedTurn::Worker {
@@ -3968,6 +4049,7 @@ impl AgentRuntime {
                                 request: planner_request,
                                 planning_artifact: planning_artifact.clone(),
                                 decision: planning_artifact.decision.clone(),
+                                control_plane_budget,
                             },
                         )
                         .await?;

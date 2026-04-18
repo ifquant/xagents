@@ -891,10 +891,10 @@ impl NullBrainProvider {
 mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
-        AgentProfile, CriticReviewObservation, DelegationObservation, ExternalObservationRequest,
-        PermissionDeniedObservation, PlannedExecutionPath, PlannerContextPacket,
-        PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId, TaskStepKind,
-        TimeoutObservation, ToolFailureObservation,
+        AgentProfile, ControlPlaneBudgetSnapshot, CriticReviewObservation, DelegationObservation,
+        ExternalObservationRequest, PermissionDeniedObservation, PlannedExecutionPath,
+        PlannerContextPacket, PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId,
+        TaskStepKind, TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -1300,6 +1300,12 @@ mod tests {
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
                 critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 4,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
             })
             .expect("serialize packet"),
             &AgentProfile::coding_default(),
