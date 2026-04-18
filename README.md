@@ -266,6 +266,18 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 runtime 现在会优先走这两个专用入口；只有 provider 还没实现这些能力时，才会回退到旧的 `complete(...)` 路径。因此 `worker completion`、`planner routing`、`critic review` 现在已经开始共享同一个 binding，但不再共享同一个调用面。
 
+最新一轮里，这组 capability 又进入了 profile 装配层：
+
+- `planner_brain_binding`
+- `critic_brain_binding`
+
+这两个字段允许 profile 显式声明：
+
+- planner 应该用哪个 model-capable binding
+- critic 应该用哪个 model-capable binding
+
+如果不显式设置，它们会回退到普通 `brain_bindings` 里解析出来的 worker model；如果显式设置了非 model binding，profile 校验会直接失败。
+
 ## Profile 装配
 
 当前内置两个 profile 文件：

@@ -10,6 +10,8 @@
     "max_children_per_task": 0
   },
   "planner_router_binding": "disabled",
+  "planner_brain_binding": null,
+  "critic_brain_binding": null,
   "tool_allowlist": [],
   "brain_bindings": [
     "knowledge.placeholder"

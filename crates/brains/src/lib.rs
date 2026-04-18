@@ -136,6 +136,8 @@ type ActionProviderFactory = fn() -> Arc<dyn ActionProvider>;
 #[derive(Default)]
 pub struct BrainProviders {
     pub model: Option<Arc<dyn ModelProvider>>,
+    pub planner_model: Option<Arc<dyn ModelProvider>>,
+    pub critic_model: Option<Arc<dyn ModelProvider>>,
     pub knowledge: Vec<Arc<dyn KnowledgeProvider>>,
     pub action: Vec<Arc<dyn ActionProvider>>,
 }
@@ -191,6 +193,16 @@ impl BrainRegistry {
         Ok(())
     }
 
+    pub fn validate_model_binding(&self, binding: &str) -> Result<()> {
+        match self.resolve(binding) {
+            Some(BrainBindingKind::Model) => Ok(()),
+            Some(other) => Err(anyhow!(
+                "brain binding `{binding}` must resolve to a model provider, got {other:?}"
+            )),
+            None => Err(anyhow!("unknown brain binding `{binding}`")),
+        }
+    }
+
     pub fn resolve_bindings(&self, bindings: &[String]) -> Result<BrainProviders> {
         self.validate_bindings(bindings)?;
         let mut providers = BrainProviders::default();
@@ -230,7 +242,36 @@ impl BrainRegistry {
     }
 
     pub fn resolve_for_profile(&self, profile: &AgentProfile) -> Result<BrainProviders> {
-        self.resolve_bindings(&profile.brain_bindings)
+        let mut providers = self.resolve_bindings(&profile.brain_bindings)?;
+
+        providers.planner_model = self.resolve_profile_model_binding(
+            profile.planner_brain_binding.as_deref(),
+            providers.model.as_ref(),
+        )?;
+        providers.critic_model = self.resolve_profile_model_binding(
+            profile.critic_brain_binding.as_deref(),
+            providers.model.as_ref(),
+        )?;
+
+        Ok(providers)
+    }
+
+    fn resolve_profile_model_binding(
+        &self,
+        explicit_binding: Option<&str>,
+        default_model: Option<&Arc<dyn ModelProvider>>,
+    ) -> Result<Option<Arc<dyn ModelProvider>>> {
+        match explicit_binding {
+            Some(binding) => {
+                self.validate_model_binding(binding)?;
+                let factory = self
+                    .model_factories
+                    .get(binding)
+                    .expect("validated model binding should have a factory");
+                Ok(Some(factory()))
+            }
+            None => Ok(default_model.cloned()),
+        }
     }
 }
 
@@ -908,6 +949,8 @@ mod tests {
             .expect("coding profile should resolve providers");
 
         assert!(providers.model.is_some());
+        assert!(providers.planner_model.is_some());
+        assert!(providers.critic_model.is_some());
         assert!(providers.knowledge.is_empty());
         assert!(providers.action.is_empty());
     }
@@ -924,6 +967,25 @@ mod tests {
             error
                 .to_string()
                 .contains("multiple model bindings are not supported yet")
+        );
+    }
+
+    #[test]
+    fn brain_registry_rejects_non_model_planner_binding() {
+        let registry = BrainRegistry::with_builtins();
+        let profile = AgentProfile {
+            planner_brain_binding: Some("knowledge.placeholder".to_string()),
+            ..AgentProfile::coding_default()
+        };
+
+        let error = registry
+            .resolve_for_profile(&profile)
+            .err()
+            .expect("non-model planner binding should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("must resolve to a model provider")
         );
     }
 

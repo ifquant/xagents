@@ -431,6 +431,10 @@ pub struct AgentProfile {
     pub sub_agent_policy: SubAgentPolicy,
     pub planner_router_binding: String,
     pub tool_allowlist: Vec<String>,
+    #[serde(default)]
+    pub planner_brain_binding: Option<String>,
+    #[serde(default)]
+    pub critic_brain_binding: Option<String>,
     pub brain_bindings: Vec<String>,
     pub budget: ExecutionBudget,
     pub timeout_secs: u64,
@@ -451,6 +455,8 @@ impl AgentProfile {
                 "filesystem".to_string(),
                 "search".to_string(),
             ],
+            planner_brain_binding: Some("model.stub".to_string()),
+            critic_brain_binding: Some("model.stub".to_string()),
             brain_bindings: vec!["model.stub".to_string()],
             budget: ExecutionBudget::default(),
             timeout_secs: 5,
@@ -478,6 +484,8 @@ impl AgentProfile {
             },
             planner_router_binding: "disabled".to_string(),
             tool_allowlist: Vec::new(),
+            planner_brain_binding: None,
+            critic_brain_binding: None,
             brain_bindings: vec!["knowledge.placeholder".to_string()],
             budget: ExecutionBudget::default(),
             timeout_secs: 5,

@@ -312,6 +312,12 @@ impl CapabilityRegistry {
         self.planner_routers
             .resolve(&profile.planner_router_binding)?;
         self.brains.validate_bindings(&profile.brain_bindings)?;
+        if let Some(binding) = profile.planner_brain_binding.as_deref() {
+            self.brains.validate_model_binding(binding)?;
+        }
+        if let Some(binding) = profile.critic_brain_binding.as_deref() {
+            self.brains.validate_model_binding(binding)?;
+        }
         Ok(())
     }
 
@@ -585,7 +591,7 @@ impl PlannerRouter for ModelBackedPlannerRouter {
             return None;
         }
 
-        let model_provider = brains.and_then(|providers| providers.model.as_ref())?;
+        let model_provider = brains.and_then(|providers| providers.planner_model.as_ref())?;
         if let Some(artifact) = model_provider
             .plan(request, planner_prompt, profile)
             .await
@@ -2657,9 +2663,9 @@ impl AgentRuntime {
         brains: &BrainProviders,
         prompt: &str,
     ) -> Result<String> {
-        let model_provider = brains.model.as_ref().ok_or_else(|| {
+        let model_provider = brains.critic_model.as_ref().ok_or_else(|| {
             anyhow!(
-                "profile `{}` does not provide a model binding",
+                "profile `{}` does not provide a critic-capable model binding",
                 profile.name
             )
         })?;
@@ -6069,6 +6075,22 @@ mod tests {
     }
 
     #[test]
+    fn capability_registry_rejects_non_model_planner_brain_binding() {
+        let registry = CapabilityRegistry::with_builtins();
+        let mut profile = AgentProfile::coding_default();
+        profile.planner_brain_binding = Some("knowledge.placeholder".to_string());
+
+        let error = registry
+            .validate_profile(&profile)
+            .expect_err("non-model planner binding should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("must resolve to a model provider")
+        );
+    }
+
+    #[test]
     fn capability_registry_rejects_unknown_planner_router_binding() {
         let registry = CapabilityRegistry::with_builtins();
         let mut profile = AgentProfile::coding_default();
@@ -6382,6 +6404,8 @@ mod tests {
             Arc::new(TypedPlannerArtifactModelProvider)
         });
         let profile = AgentProfile {
+            planner_brain_binding: Some("model.typed-planner".to_string()),
+            critic_brain_binding: Some("model.typed-planner".to_string()),
             brain_bindings: vec!["model.typed-planner".to_string()],
             ..AgentProfile::coding_default()
         };
@@ -6403,6 +6427,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_backed_router_uses_explicit_planner_binding() {
+        let mut registry = BrainRegistry::default();
+        registry.register_model("model.stub", || Arc::new(NullBrainProvider));
+        registry.register_model("model.typed-planner", || {
+            Arc::new(TypedPlannerArtifactModelProvider)
+        });
+        let profile = AgentProfile {
+            planner_brain_binding: Some("model.typed-planner".to_string()),
+            brain_bindings: vec!["model.stub".to_string()],
+            ..AgentProfile::coding_default()
+        };
+        let brains = registry
+            .resolve_for_profile(&profile)
+            .expect("resolve brains");
+        let router = ModelBackedPlannerRouter;
+
+        let decision = router
+            .route_request("summarize workspace", None, &profile, Some(&brains))
+            .await
+            .expect("route typed planner artifact");
+
+        assert_eq!(
+            decision.decision.instruction.as_deref(),
+            Some("shell:printf 'typed planner artifact\\n'")
+        );
+    }
+
+    #[tokio::test]
     async fn critic_review_prefers_typed_critic_response() {
         let dir = tempdir().expect("tempdir");
         let mut brain_registry = BrainRegistry::default();
@@ -6412,6 +6464,36 @@ mod tests {
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
         let mut profile = AgentProfile::coding_default();
         profile.brain_bindings = vec!["model.typed-critic".to_string()];
+        profile.planner_brain_binding = Some("model.typed-critic".to_string());
+        profile.critic_brain_binding = Some("model.typed-critic".to_string());
+
+        let critique = runtime
+            .execute_critic_review(
+                &profile,
+                &runtime
+                    .brain_registry
+                    .resolve_for_profile(&profile)
+                    .expect("resolve brains"),
+                "shell:false",
+            )
+            .await
+            .expect("critic review");
+
+        assert_eq!(critique, "typed critic review");
+    }
+
+    #[tokio::test]
+    async fn critic_review_uses_explicit_critic_binding() {
+        let dir = tempdir().expect("tempdir");
+        let mut brain_registry = BrainRegistry::default();
+        brain_registry.register_model("model.stub", || Arc::new(NullBrainProvider));
+        brain_registry.register_model("model.typed-critic", || {
+            Arc::new(TypedCriticReviewModelProvider)
+        });
+        let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
+        let mut profile = AgentProfile::coding_default();
+        profile.brain_bindings = vec!["model.stub".to_string()];
+        profile.critic_brain_binding = Some("model.typed-critic".to_string());
 
         let critique = runtime
             .execute_critic_review(
@@ -6470,6 +6552,8 @@ mod tests {
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
         let mut profile = AgentProfile::coding_default();
         profile.planner_router_binding = "heuristic".to_string();
+        profile.planner_brain_binding = Some("model.follow-up".to_string());
+        profile.critic_brain_binding = Some("model.follow-up".to_string());
         profile.brain_bindings = vec![
             "model.follow-up".to_string(),
             "knowledge.placeholder".to_string(),
@@ -6511,6 +6595,8 @@ mod tests {
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
         let mut profile = AgentProfile::coding_default();
         profile.planner_router_binding = "heuristic".to_string();
+        profile.planner_brain_binding = Some("model.append-follow-up".to_string());
+        profile.critic_brain_binding = Some("model.append-follow-up".to_string());
         profile.brain_bindings = vec![
             "model.append-follow-up".to_string(),
             "knowledge.placeholder".to_string(),

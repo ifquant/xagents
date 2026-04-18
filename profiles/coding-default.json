@@ -11,6 +11,8 @@
     "max_children_per_task": 2
   },
   "planner_router_binding": "model-backed",
+  "planner_brain_binding": "model.stub",
+  "critic_brain_binding": "model.stub",
   "tool_allowlist": [
     "shell",
     "filesystem",
