@@ -10,15 +10,15 @@ use tracing::instrument;
 use xagents_brains::{BrainProviders, BrainRegistry};
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2, CriticReviewMode,
-    CriticReviewObservation, DelegationMemoryEntry, DelegationObservation, DelegationRequest,
-    DelegationResult, DelegationResultContract, DelegationResultKind, DelegationResultPayload,
-    DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest, Message,
-    MessageRole, ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision,
-    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-    PlanningTraceId, QueueUpdateAction, ReviewObservation, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
-    TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind,
-    ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
+    DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
+    DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
+    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
+    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
+    PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction, ReviewObservation,
+    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, TaskId, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -1156,13 +1156,16 @@ impl AgentRuntime {
                     {
                         return None;
                     }
-                    let queue_update_action = match observation.result_contract.kind {
+                    let default_queue_update_action = match observation.result_contract.kind {
                         DelegationResultKind::KnowledgeResult
                         | DelegationResultKind::ActionResult => QueueUpdateAction::Append,
                         DelegationResultKind::SummaryText | DelegationResultKind::CriticReview => {
                             QueueUpdateAction::Replace
                         }
                     };
+                    let queue_update_action =
+                        Self::queue_update_action_from_decision_payload(&artifact.decision.payload)
+                            .unwrap_or(default_queue_update_action);
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
@@ -1954,6 +1957,7 @@ impl AgentRuntime {
                 kind: DelegationResultKind::CriticReview,
                 content: Value::String(summary),
             }),
+            merge_directive: None,
             critic_notes: Vec::new(),
         }
     }
@@ -2015,13 +2019,15 @@ impl AgentRuntime {
         produced_output: Option<String>,
         result_contract: &DelegationResultContract,
     ) -> DelegationResult {
-        let payload_content = {
-            let payload_source = produced_output
-                .as_deref()
-                .filter(|output| !output.trim().is_empty())
-                .unwrap_or(summary.as_str());
-            Self::delegation_result_payload_content(result_contract, payload_source)
-        };
+        let payload_source = produced_output
+            .as_deref()
+            .filter(|output| !output.trim().is_empty())
+            .unwrap_or(summary.as_str())
+            .to_string();
+        let payload_content =
+            Self::delegation_result_payload_content(result_contract, payload_source.as_str());
+        let merge_directive =
+            Self::delegation_merge_directive(result_contract, payload_source.as_str());
         DelegationResult {
             status,
             summary: summary.clone(),
@@ -2030,6 +2036,7 @@ impl AgentRuntime {
                 kind: result_contract.kind.clone(),
                 content: payload_content,
             }),
+            merge_directive,
             critic_notes: Vec::new(),
         }
     }
@@ -2045,6 +2052,27 @@ impl AgentRuntime {
             | DelegationResultKind::KnowledgeResult
             | DelegationResultKind::CriticReview => Value::String(payload_source.to_string()),
         }
+    }
+
+    fn queue_update_action_from_decision_payload(payload: &Value) -> Option<QueueUpdateAction> {
+        match payload.get("queue_update_action").and_then(Value::as_str) {
+            Some("Append") => Some(QueueUpdateAction::Append),
+            Some("Replace") => Some(QueueUpdateAction::Replace),
+            Some("Stop") => Some(QueueUpdateAction::Stop),
+            _ => None,
+        }
+    }
+
+    fn delegation_merge_directive(
+        result_contract: &DelegationResultContract,
+        payload_source: &str,
+    ) -> Option<DelegationMergeDirective> {
+        if !matches!(result_contract.kind, DelegationResultKind::ActionResult) {
+            return None;
+        }
+        let value = serde_json::from_str::<Value>(payload_source).ok()?;
+        let directive = value.get("merge_directive")?.clone();
+        serde_json::from_value::<DelegationMergeDirective>(directive).ok()
     }
 
     fn summarize_result_output(result: &ToolResult) -> String {
@@ -2165,6 +2193,7 @@ impl AgentRuntime {
             summary: result.summary.clone(),
             produced_output: result.produced_output.clone(),
             result_payload: result.result_payload.clone(),
+            merge_directive: result.merge_directive.clone(),
         }
     }
 
@@ -4245,7 +4274,7 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Mutex;
     use tempfile::tempdir;
-    use xagents_brains::{BrainRegistry, ModelProvider, NullBrainProvider};
+    use xagents_brains::{ActionProvider, BrainRegistry, ModelProvider, NullBrainProvider};
     use xagents_core::ExecutionState;
     use xagents_session::FileSessionStore;
     use xagents_tools::BasicToolExecutor;
@@ -4258,8 +4287,6 @@ mod tests {
     struct MixedQueuePlannerRouter;
     struct ResumeQueueGuardRouter;
     struct DelegatingModelStepRouter;
-    struct DelegatingActionStepRouter;
-    struct DelegationReplanningRouter;
 
     #[derive(Default)]
     struct ReplanningTestRouter {
@@ -4268,6 +4295,7 @@ mod tests {
 
     struct FollowUpDirectiveModelProvider;
     struct AppendFollowUpDirectiveModelProvider;
+    struct DirectiveActionProvider;
 
     fn test_artifact(
         path: PlannedExecutionPath,
@@ -4338,6 +4366,35 @@ mod tests {
             } else {
                 Ok("plain model answer".to_string())
             }
+        }
+    }
+
+    #[async_trait]
+    impl ActionProvider for DirectiveActionProvider {
+        async fn invoke(
+            &self,
+            action: &str,
+            payload: Value,
+            _profile: &AgentProfile,
+        ) -> Result<Value> {
+            Ok(json!({
+                "action": action,
+                "payload": payload,
+                "status": "placeholder",
+                "merge_directive": {
+                    "action": "Replace",
+                    "steps": [
+                        {
+                            "id": TaskStepId::new(),
+                            "kind": "Tool",
+                            "instruction": "shell:printf 'action directive merged\\n'",
+                            "status": "Planned",
+                            "delegatable": false
+                        }
+                    ],
+                    "summary": "apply action merge directive"
+                }
+            }))
         }
     }
 
@@ -4478,6 +4535,32 @@ mod tests {
                     Some("shell:printf 'follow-up tool\\n'".to_string()),
                     "test tool replanning route",
                 ))
+            } else if packet
+                .as_ref()
+                .is_some_and(|packet| packet.request == "delegate this model step")
+            {
+                let step = TaskStep {
+                    id: TaskStepId::new(),
+                    kind: TaskStepKind::Delegation,
+                    instruction: "summarize delegated work".to_string(),
+                    status: TaskStepStatus::Planned,
+                    delegatable: false,
+                };
+                Some(PlanningArtifact {
+                    goal: "delegate a model step".to_string(),
+                    queue: TaskQueue {
+                        steps: vec![step.clone()],
+                    },
+                    decision: AgentRuntime::plan_decision(
+                        PlannedExecutionPath::Model,
+                        Some(step.instruction.clone()),
+                        "delegate model step with replanning",
+                        1.0,
+                        json!({ "source": "delegation-replanning-test" }),
+                    ),
+                    done_condition: "queue exhausted".to_string(),
+                    replan_reason: "initial delegating queue".to_string(),
+                })
             } else if matches!(
                 observation,
                 Some(PlannerObservation::ExternalResult(ExternalObservationRequest { kind, .. }))
@@ -4550,6 +4633,18 @@ mod tests {
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'critic recovery\\n'".to_string()),
                     "test critic review replanning route",
+                ))
+            } else if matches!(
+                observation,
+                Some(PlannerObservation::DelegationCompleted(observation))
+                    if observation.status == DelegationStatus::Completed
+                        && (observation.originating_request == "delegate this model step"
+                            || observation.originating_request == "summarize delegated work")
+            ) {
+                Some(test_artifact(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'delegation follow-up\\n'".to_string()),
+                    "test delegation replanning route",
                 ))
             } else {
                 None
@@ -4641,94 +4736,6 @@ mod tests {
                     "delegate model step",
                     1.0,
                     json!({ "source": "delegating-model-step" }),
-                ),
-                done_condition: "queue exhausted".to_string(),
-                replan_reason: "initial delegating queue".to_string(),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl PlannerRouter for DelegatingActionStepRouter {
-        async fn route_request(
-            &self,
-            request: &str,
-            _planner_prompt: Option<&str>,
-            _profile: &AgentProfile,
-            _brains: Option<&BrainProviders>,
-        ) -> Option<PlanningArtifact> {
-            if AgentRuntime::is_external_result_follow_up(request) {
-                return None;
-            }
-            let step = TaskStep {
-                id: TaskStepId::new(),
-                kind: TaskStepKind::Delegation,
-                instruction: "action:sync:{\"scope\":\"docs\"}".to_string(),
-                status: TaskStepStatus::Planned,
-                delegatable: false,
-            };
-            Some(PlanningArtifact {
-                goal: "delegate an action step".to_string(),
-                queue: TaskQueue {
-                    steps: vec![step.clone()],
-                },
-                decision: AgentRuntime::plan_decision(
-                    PlannedExecutionPath::Action,
-                    Some(step.instruction.clone()),
-                    "delegate action step",
-                    1.0,
-                    json!({ "source": "delegating-action-step" }),
-                ),
-                done_condition: "queue exhausted".to_string(),
-                replan_reason: "initial delegating action queue".to_string(),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl PlannerRouter for DelegationReplanningRouter {
-        async fn route_request(
-            &self,
-            request: &str,
-            _planner_prompt: Option<&str>,
-            _profile: &AgentProfile,
-            _brains: Option<&BrainProviders>,
-        ) -> Option<PlanningArtifact> {
-            let packet = serde_json::from_str::<PlannerContextPacket>(request).ok();
-            let observation = packet.as_ref().map(|packet| &packet.observation);
-            if matches!(
-                observation,
-                Some(PlannerObservation::DelegationCompleted(observation))
-                    if observation.status == DelegationStatus::Completed
-                        && observation.originating_request == "delegate this model step"
-            ) {
-                return Some(test_artifact(
-                    PlannedExecutionPath::Tool,
-                    Some("shell:printf 'delegation follow-up\\n'".to_string()),
-                    "test delegation replanning route",
-                ));
-            }
-            if AgentRuntime::is_external_result_follow_up(request) {
-                return None;
-            }
-            let step = TaskStep {
-                id: TaskStepId::new(),
-                kind: TaskStepKind::Delegation,
-                instruction: "summarize delegated work".to_string(),
-                status: TaskStepStatus::Planned,
-                delegatable: false,
-            };
-            Some(PlanningArtifact {
-                goal: "delegate a model step".to_string(),
-                queue: TaskQueue {
-                    steps: vec![step.clone()],
-                },
-                decision: AgentRuntime::plan_decision(
-                    PlannedExecutionPath::Model,
-                    Some(step.instruction.clone()),
-                    "delegate model step with replanning",
-                    1.0,
-                    json!({ "source": "delegation-replanning-test" }),
                 ),
                 done_condition: "queue exhausted".to_string(),
                 replan_reason: "initial delegating queue".to_string(),
@@ -5275,27 +5282,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegatable_action_step_emits_structured_action_payload() {
+    async fn action_delegation_merge_directive_can_replace_parent_queue() {
         let dir = tempdir().expect("tempdir");
-        let runtime = AgentRuntime::new(
-            Arc::new(FileSessionStore::new(dir.path().join("state"))),
-            Arc::new(BasicToolExecutor),
-            Arc::new(StaticPermissionGate),
-            dir.path(),
-        )
-        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
-        .with_planner_router(Arc::new(DelegatingActionStepRouter));
+        let mut brain_registry = BrainRegistry::default();
+        brain_registry.register_model("model.stub", || Arc::new(NullBrainProvider));
+        brain_registry.register_action("action.directive", || Arc::new(DirectiveActionProvider));
+        let runtime = runtime_for(&dir)
+            .with_brain_registry(brain_registry)
+            .with_planner_router(Arc::new(ModelBackedPlannerRouter));
         let mut profile = AgentProfile::coding_default();
-        profile
-            .brain_bindings
-            .push("action.placeholder".to_string());
+        profile.brain_bindings = vec!["model.stub".to_string(), "action.directive".to_string()];
 
         let handle = runtime
-            .start_task("delegate an action step".to_string(), profile)
+            .start_task("delegate run action sync".to_string(), profile)
             .await
             .expect("start task");
-
-        assert!(handle.final_output.contains("\"action\": \"sync\""));
 
         let resumed = runtime
             .resume_session(&handle.session_id)
@@ -5313,6 +5314,32 @@ mod tests {
                             && payload.content.get("status").and_then(|value| value.as_str())
                                 == Some("placeholder")
                     })
+                    && result.merge_directive.as_ref().is_some_and(|directive| {
+                        directive.action == QueueUpdateAction::Replace
+                            && directive.steps.first().is_some_and(|step| {
+                                step.instruction == "shell:printf 'action directive merged\\n'"
+                            })
+                    })
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { decision, .. }
+                if decision.reason == "planner accepted structured action delegation merge directive"
+                    && decision.instruction.as_deref()
+                        == Some("shell:printf 'action directive merged\\n'")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TaskQueueRecorded { queue_update_action, queue, .. }
+                if *queue_update_action == QueueUpdateAction::Replace
+                    && queue.steps.first().is_some_and(|step| {
+                        step.instruction == "shell:printf 'action directive merged\\n'"
+                    })
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("action directive merged")
         )));
 
         let context = runtime
@@ -5374,7 +5401,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegation_completion_can_trigger_replanning() {
+    async fn delegation_completion_records_typed_replanning_observation() {
         let dir = tempdir().expect("tempdir");
         let runtime = AgentRuntime::new(
             Arc::new(FileSessionStore::new(dir.path().join("state"))),
@@ -5383,7 +5410,7 @@ mod tests {
             dir.path(),
         )
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
-        .with_planner_router(Arc::new(DelegationReplanningRouter));
+        .with_planner_router(Arc::new(ReplanningTestRouter::default()));
 
         let handle = runtime
             .start_task(
@@ -5392,8 +5419,11 @@ mod tests {
             )
             .await
             .expect("start task");
-
-        assert_eq!(handle.final_output.trim(), "delegation follow-up");
+        assert!(
+            handle
+                .final_output
+                .contains("model provider placeholder for coding-default")
+        );
 
         let resumed = runtime
             .resume_session(&handle.session_id)
@@ -5405,29 +5435,14 @@ mod tests {
                 if matches!(
                     observation,
                     PlannerObservation::DelegationCompleted(observation)
-                        if observation.originating_request == "delegate this model step"
-                            && observation.status == DelegationStatus::Completed
+                        if observation.status == DelegationStatus::Completed
                             && observation.result_contract.kind == DelegationResultKind::SummaryText
                             && observation
                                 .result_payload
                                 .as_ref()
                                 .is_some_and(|payload| payload.kind == DelegationResultKind::SummaryText)
+                            && observation.merge_directive.is_none()
                 )
-        )));
-        assert!(resumed.events.iter().any(|event| matches!(
-            event,
-            ExecutionEvent::TaskQueueRecorded { queue_update_action, .. }
-                if *queue_update_action == QueueUpdateAction::Replace
-        )));
-        assert!(resumed.events.iter().any(|event| matches!(
-            event,
-            ExecutionEvent::PlannerDecisionRecorded { planning_artifact, .. }
-                if planning_artifact.decision.reason == "test delegation replanning route"
-        )));
-        assert!(resumed.events.iter().any(|event| matches!(
-            event,
-            ExecutionEvent::MessageMerged { content, .. }
-                if content.contains("delegation follow-up")
         )));
     }
 

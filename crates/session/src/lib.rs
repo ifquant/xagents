@@ -494,7 +494,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             PlanningTraceNodeKind::Execute,
             "DelegationCompleted",
             format!(
-                "task_step_id={} status={:?} summary={} payload={}",
+                "task_step_id={} status={:?} summary={} payload={} merge={}",
                 task_step_id.0,
                 result.status,
                 preview_text(&result.summary),
@@ -504,6 +504,13 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
                         .as_ref()
                         .map(|payload| preview_json(&payload.content))
                         .as_deref()
+                ),
+                preview_option(
+                    result
+                        .merge_directive
+                        .as_ref()
+                        .and_then(|directive| directive.steps.first())
+                        .map(|step| step.instruction.as_str())
                 )
             ),
         ),
@@ -607,7 +614,7 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&review.critique)
         ),
         PlannerObservation::DelegationCompleted(observation) => format!(
-            "delegation_completed request={} goal={} contract={:?} status={:?} summary={} payload={}",
+            "delegation_completed request={} goal={} contract={:?} status={:?} summary={} payload={} merge={}",
             preview_text(&observation.originating_request),
             preview_text(&observation.goal),
             observation.result_contract.kind,
@@ -619,6 +626,13 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
                     .as_ref()
                     .map(|payload| preview_json(&payload.content))
                     .as_deref()
+            ),
+            preview_option(
+                observation
+                    .merge_directive
+                    .as_ref()
+                    .and_then(|directive| directive.steps.first())
+                    .map(|step| step.instruction.as_str())
             )
         ),
         PlannerObservation::PermissionDenied(denied) => format!(

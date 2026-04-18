@@ -266,6 +266,13 @@ pub struct ModelFollowUpDirective {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationMergeDirective {
+    pub action: QueueUpdateAction,
+    pub steps: Vec<TaskStep>,
+    pub summary: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ExternalObservationRequest {
     pub kind: String,
     pub originating_request: String,
@@ -303,6 +310,7 @@ pub struct DelegationObservation {
     pub summary: String,
     pub produced_output: Option<String>,
     pub result_payload: Option<DelegationResultPayload>,
+    pub merge_directive: Option<DelegationMergeDirective>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -412,6 +420,7 @@ pub struct DelegationResult {
     pub summary: String,
     pub produced_output: Option<String>,
     pub result_payload: Option<DelegationResultPayload>,
+    pub merge_directive: Option<DelegationMergeDirective>,
     pub critic_notes: Vec<String>,
 }
 
@@ -924,6 +933,7 @@ mod tests {
                 kind: DelegationResultKind::SummaryText,
                 content: Value::String("delegated step completed".to_string()),
             }),
+            merge_directive: None,
         };
 
         let json = serde_json::to_string(&observation).expect("serialize");

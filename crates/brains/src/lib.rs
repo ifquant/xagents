@@ -7,8 +7,8 @@ use xagents_core::{
     AgentProfile, CriticReviewObservation, DelegationObservation, DelegationResultKind,
     ExternalObservationRequest, Message, MessageRole, PermissionDeniedObservation, PlanDecision,
     PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-    ReviewObservation, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolFailureObservation,
+    QueueUpdateAction, ReviewObservation, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
+    TaskStepStatus, TimeoutObservation, ToolFailureObservation,
 };
 
 #[async_trait]
@@ -287,6 +287,39 @@ impl NullBrainProvider {
             Some(PlannerObservation::DelegationCompleted(observation)) => Some(observation.clone()),
             _ => serde_json::from_str::<DelegationObservation>(normalized).ok(),
         } {
+            if matches!(
+                observation.result_contract.kind,
+                DelegationResultKind::ActionResult
+            ) && let Some(merge_directive) = observation.merge_directive.as_ref()
+                && let Some(first_step) = merge_directive.steps.first()
+            {
+                return Self::serialize_planning_artifact(PlanningArtifact {
+                    goal: observation.originating_request.clone(),
+                    queue: TaskQueue {
+                        steps: merge_directive.steps.clone(),
+                    },
+                    decision: PlanDecision {
+                        path: Self::path_for_instruction(&first_step.instruction),
+                        instruction: Some(first_step.instruction.clone()),
+                        reason: "planner accepted structured action delegation merge directive"
+                            .to_string(),
+                        confidence: 0.9,
+                        payload: serde_json::json!({
+                            "kind": "delegation-action-merge-directive",
+                            "delegation_kind": format!("{:?}", observation.result_contract.kind),
+                            "queue_update_action": match merge_directive.action {
+                                QueueUpdateAction::Append => "Append",
+                                QueueUpdateAction::Replace => "Replace",
+                                QueueUpdateAction::Stop => "Stop",
+                            },
+                        }),
+                    },
+                    done_condition: merge_directive.summary.clone().unwrap_or_else(|| {
+                        "delegation merge queue exhausted or planner stops".to_string()
+                    }),
+                    replan_reason: "structured action delegation merge directive".to_string(),
+                });
+            }
             if matches!(
                 observation.result_contract.kind,
                 DelegationResultKind::KnowledgeResult | DelegationResultKind::ActionResult
@@ -850,6 +883,7 @@ mod tests {
                     kind: xagents_core::DelegationResultKind::SummaryText,
                     content: serde_json::Value::String("delegated step completed".to_string()),
                 }),
+                merge_directive: None,
             })
             .expect("serialize observation"),
             &AgentProfile::coding_default(),
@@ -881,6 +915,7 @@ mod tests {
                         "knowledge placeholder for workspace layout".to_string(),
                     ),
                 }),
+                merge_directive: None,
             })
             .expect("serialize observation"),
             &AgentProfile::coding_default(),
@@ -890,6 +925,58 @@ mod tests {
         assert_eq!(artifact.decision.path, PlannedExecutionPath::Model);
         assert_eq!(artifact.queue.steps.len(), 1);
         assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Model);
+    }
+
+    #[test]
+    fn planner_route_uses_structured_action_delegation_merge_directive() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&DelegationObservation {
+                originating_request: "delegate run action sync".to_string(),
+                task_step_id: TaskStepId("step-1".to_string()),
+                goal: "execute delegated step `action:sync:{}`".to_string(),
+                expected_output: "delegated step result".to_string(),
+                result_contract: xagents_core::DelegationResultContract {
+                    kind: xagents_core::DelegationResultKind::ActionResult,
+                    format: "application/json".to_string(),
+                },
+                status: xagents_core::DelegationStatus::Completed,
+                summary: "delegated step completed".to_string(),
+                produced_output: Some("{\"action\":\"sync\"}".to_string()),
+                result_payload: Some(xagents_core::DelegationResultPayload {
+                    kind: xagents_core::DelegationResultKind::ActionResult,
+                    content: serde_json::json!({
+                        "action": "sync",
+                        "status": "placeholder",
+                    }),
+                }),
+                merge_directive: Some(xagents_core::DelegationMergeDirective {
+                    action: xagents_core::QueueUpdateAction::Replace,
+                    steps: vec![xagents_core::TaskStep {
+                        id: TaskStepId("step-merge".to_string()),
+                        kind: xagents_core::TaskStepKind::Tool,
+                        instruction: "shell:printf 'merged from action directive\\n'".to_string(),
+                        status: xagents_core::TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
+                    summary: Some("execute action merge directive".to_string()),
+                }),
+            })
+            .expect("serialize observation"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Tool);
+        assert_eq!(
+            artifact.decision.instruction.as_deref(),
+            Some("shell:printf 'merged from action directive\\n'")
+        );
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Tool);
+        assert_eq!(
+            artifact.decision.payload.get("queue_update_action"),
+            Some(&serde_json::Value::String("Replace".to_string()))
+        );
     }
 
     #[test]
