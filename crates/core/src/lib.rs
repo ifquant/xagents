@@ -300,6 +300,8 @@ pub enum PlannerObservation {
         plan_control_kind_history: Vec<PlanControlKindHistoryEntry>,
         #[serde(default)]
         dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
+        #[serde(default)]
+        resumed_append_state: ResumedAppendState,
     },
     ExternalResult(ExternalObservationRequest),
     ToolFailure(ToolFailureObservation),
@@ -326,6 +328,8 @@ pub struct PlannerContextPacket {
     pub plan_control_kind_history: Vec<PlanControlKindHistoryEntry>,
     #[serde(default)]
     pub dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
+    #[serde(default)]
+    pub resumed_append_state: ResumedAppendState,
     pub remaining_steps: u32,
     pub remaining_tool_calls: u32,
     pub timeout_secs: u64,
@@ -377,6 +381,14 @@ pub struct PlanControlKindHistoryEntry {
 pub struct ResumeConfirmationPattern {
     pub source: ResumeConfirmationSource,
     pub control_kind: PlanControlKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub enum ResumedAppendState {
+    #[default]
+    None,
+    Single,
+    Multiple,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -492,6 +504,8 @@ pub struct SessionMemoryPacket {
     pub plan_control_kind_history: Vec<PlanControlKindHistoryEntry>,
     #[serde(default)]
     pub dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
+    #[serde(default)]
+    pub resumed_append_state: ResumedAppendState,
     #[serde(default)]
     pub delegation_history: Vec<DelegationMemoryEntry>,
 }
@@ -1220,6 +1234,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 delegation_history: vec![DelegationMemoryEntry {
                     task_step_id: TaskStepId("step-1".to_string()),
                     goal: "delegate summary".to_string(),
@@ -1237,6 +1252,7 @@ mod tests {
             resume_confirmation_source_history: vec![],
             plan_control_kind_history: vec![],
             dominant_resume_confirmation_pattern: None,
+            resumed_append_state: ResumedAppendState::None,
             remaining_steps: 8,
             remaining_tool_calls: 3,
             timeout_secs: 5,
@@ -1289,6 +1305,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
             }
         );
     }

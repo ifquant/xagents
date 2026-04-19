@@ -246,6 +246,8 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `trace-search` 现在也支持 `outcome + resume_confirmation_source + plan_control_kind` 三维组合，所以像 `outcome:message_merged + HistoryBased + ResumedHistoryConfirmationFollowUp` 这样的确认收尾结果模式也能直接聚合出来
 - 对 `Append` 型恢复续跑，`trace-search` 现在也支持把 `resume_confirmation_source` 和 `resumed_append_state` 直接组合分组，所以像 `HistoryBased + none`、`LowBudget + single`、`LowBudget + multiple` 这样的 resumed append pattern 已经可以直接聚合出来
 - 在此基础上，`trace-search` 现在还支持 `path + resume_confirmation_source + resumed_append_state` 和 `outcome + resume_confirmation_source + resumed_append_state`，因此 `Append` 型恢复确认已经能直接按执行路径和收尾结果做复合统计，而不是只看独立维度
+- 这组 `resumed append` 信号现在也开始回流到 control-plane：`SessionMemoryPacket`、`PlannerObservation::ResumedInput` 和 `PlannerContextPacket` 都会显式携带 `resumed_append_state`，所以 planner/runtime 不必再从 trace query 结果反推“这条恢复确认链是否已经 append 过很多次”
+- 在此基础上，如果 dominant low-budget confirmation 已经进入 `ResumedResumeConfirmationFollowUp`，并且恢复链里已经出现 `multiple` append，planner 现在会把后续弱确认的 frontloaded follow-up 从继续 `Append` 收紧成 `Stop` 型收尾，避免 continuation-preserving confirm 一直把 active queue 越接越长
 - 在此之外，`trace-search` 现在还支持直接聚合 `dominant_resume_confirmation_pattern` 本身，所以 mixed resumed-confirmation history 最终被系统解释成哪条主模式，已经可以跨 session 直接统计
 - 当 session 已经出现过 `LowBudgetStatusFollowUpConfirmation`，恢复后的弱确认词（如 `ok`、`okay`、`好的`、`行`）会在低 planner budget 下沿用这条恢复历史，继续按 direct resume policy 解释，而不是重新把它当成新 planning 请求
 - 这条恢复历史现在还可以跨出“最后一轮 budget”本身：只要 session 已经证明过一次 `status-check -> confirmation -> direct resume` 链成立，后续弱确认词也可以在非低预算场景下直接续跑 unfinished queue，并用新的 `HistoryBasedStatusFollowUpConfirmation` provenance 显式落盘

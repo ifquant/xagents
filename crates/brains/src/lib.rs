@@ -8,8 +8,8 @@ use xagents_core::{
     DelegationResultKind, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
     PermissionDeniedObservation, PlanControlKind, PlanControlMetadata, PlanDecision,
     PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-    QueueUpdateAction, ResumeConfirmationSource, ReviewObservation, TaskQueue, TaskStep,
-    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
+    QueueUpdateAction, ResumeConfirmationSource, ResumedAppendState, ReviewObservation, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -433,6 +433,15 @@ impl NullBrainProvider {
                 .as_ref()
                 .and_then(|packet| packet.dominant_resume_confirmation_pattern.clone()),
         };
+        let resumed_append_state = match observation {
+            Some(PlannerObservation::ResumedInput {
+                resumed_append_state,
+                ..
+            }) => resumed_append_state.clone(),
+            _ => packet.as_ref().map_or(ResumedAppendState::None, |packet| {
+                packet.resumed_append_state.clone()
+            }),
+        };
         let prior_low_budget_status_resume_confirmations = resume_confirmation_source_history
             .iter()
             .any(|entry| entry.source == ResumeConfirmationSource::LowBudget && entry.count > 0);
@@ -557,8 +566,18 @@ impl NullBrainProvider {
                     match dominant_resume_confirmation_control_kind {
                         Some(PlanControlKind::ResumedResumeConfirmationFollowUp) => (
                             PlanControlKind::ResumedResumeConfirmationFollowUp,
-                            "finish the resumed confirmation flow while preserving continuation context",
-                            QueueUpdateAction::Append,
+                            match resumed_append_state {
+                                ResumedAppendState::Multiple => {
+                                    "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms"
+                                }
+                                _ => {
+                                    "finish the resumed confirmation flow while preserving continuation context"
+                                }
+                            },
+                            match resumed_append_state {
+                                ResumedAppendState::Multiple => QueueUpdateAction::Stop,
+                                _ => QueueUpdateAction::Append,
+                            },
                         ),
                         _ => (
                             PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
@@ -1414,8 +1433,8 @@ mod tests {
         AgentProfile, ControlPlaneBudgetSnapshot, CriticReviewObservation, DelegationObservation,
         ExternalObservationRequest, PermissionDeniedObservation, PlanControlKind,
         PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-        QueueUpdateAction, ResumeConfirmationSource, ReviewObservation, TaskStepId, TaskStepKind,
-        TimeoutObservation, ToolFailureObservation,
+        QueueUpdateAction, ResumeConfirmationSource, ResumedAppendState, ReviewObservation,
+        TaskStepId, TaskStepKind, TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -1822,6 +1841,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1855,6 +1875,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1914,6 +1935,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1958,6 +1980,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2013,6 +2036,7 @@ mod tests {
                     resume_confirmation_source_history: vec![],
                     plan_control_kind_history: vec![],
                     dominant_resume_confirmation_pattern: None,
+                    resumed_append_state: ResumedAppendState::None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2020,6 +2044,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2079,6 +2104,7 @@ mod tests {
                     ],
                     plan_control_kind_history: vec![],
                     dominant_resume_confirmation_pattern: None,
+                    resumed_append_state: ResumedAppendState::None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2094,6 +2120,7 @@ mod tests {
                 ],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2143,6 +2170,7 @@ mod tests {
                         count: 1,
                     }],
                     dominant_resume_confirmation_pattern: None,
+                    resumed_append_state: ResumedAppendState::None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2153,6 +2181,7 @@ mod tests {
                     count: 1,
                 }],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2208,6 +2237,7 @@ mod tests {
                     ],
                     plan_control_kind_history: vec![],
                     dominant_resume_confirmation_pattern: None,
+                    resumed_append_state: ResumedAppendState::None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2224,6 +2254,7 @@ mod tests {
                 ],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2307,6 +2338,7 @@ mod tests {
                     ],
                     plan_control_kind_history: vec![],
                     dominant_resume_confirmation_pattern: None,
+                    resumed_append_state: ResumedAppendState::None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2322,6 +2354,7 @@ mod tests {
                 ],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2426,6 +2459,7 @@ mod tests {
                             control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                         },
                     ),
+                    resumed_append_state: ResumedAppendState::None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2467,6 +2501,7 @@ mod tests {
                         control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                     },
                 ),
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2530,6 +2565,7 @@ mod tests {
                             control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                         },
                     ),
+                    resumed_append_state: ResumedAppendState::None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2553,6 +2589,7 @@ mod tests {
                         control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                     },
                 ),
+                resumed_append_state: ResumedAppendState::None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2584,6 +2621,96 @@ mod tests {
             artifact.queue_update_action,
             Some(QueueUpdateAction::Append)
         );
+    }
+
+    #[test]
+    fn planner_route_stops_repeated_resumed_append_confirmations() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "ok".to_string(),
+                originating_request: Some("ok".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                        provenance:
+                            xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 2,
+                    }],
+                    resume_confirmation_source_history: vec![
+                        xagents_core::ResumeConfirmationSourceHistoryEntry {
+                            source: xagents_core::ResumeConfirmationSource::LowBudget,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                        count: 2,
+                    }],
+                    dominant_resume_confirmation_pattern: Some(
+                        xagents_core::ResumeConfirmationPattern {
+                            source: ResumeConfirmationSource::LowBudget,
+                            control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                        },
+                    ),
+                    resumed_append_state: ResumedAppendState::Multiple,
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                    provenance: xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![
+                    xagents_core::ResumeConfirmationSourceHistoryEntry {
+                        source: xagents_core::ResumeConfirmationSource::LowBudget,
+                        count: 2,
+                    },
+                ],
+                plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(
+                    xagents_core::ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    },
+                ),
+                resumed_append_state: ResumedAppendState::Multiple,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 1,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedResumeConfirmationFollowUp)
+        );
+        assert!(
+            artifact.queue.steps[1]
+                .instruction
+                .contains("stop after repeated continuation-preserving confirms")
+        );
+        assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
     }
 
     #[tokio::test]
