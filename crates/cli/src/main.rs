@@ -159,6 +159,7 @@ enum CliTraceSort {
 enum CliTraceGroupBy {
     Path,
     Outcome,
+    PlanControlKind,
     PathOutcome,
 }
 
@@ -637,6 +638,7 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
         match value {
             CliTraceGroupBy::Path => PlanningTraceGroupBy::Path,
             CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
+            CliTraceGroupBy::PlanControlKind => PlanningTraceGroupBy::PlanControlKind,
             CliTraceGroupBy::PathOutcome => PlanningTraceGroupBy::PathOutcome,
         }
     }

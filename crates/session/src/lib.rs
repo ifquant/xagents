@@ -190,6 +190,7 @@ pub struct PlanningTraceAggregateComparison {
 pub enum PlanningTraceGroupBy {
     Path,
     Outcome,
+    PlanControlKind,
     PathOutcome,
 }
 
@@ -1645,9 +1646,18 @@ fn aggregate_trace_stats(
         *outcome_counts.entry(outcome_key.clone()).or_insert(0) += 1;
 
         for group in &query.group_by {
+            let plan_control_kind_key = trace
+                .trace
+                .plan_control_kind
+                .as_ref()
+                .map(|kind| format!("{kind:?}"))
+                .unwrap_or_else(|| "unknown".to_string());
             let key = match group {
                 PlanningTraceGroupBy::Path => format!("path:{path_key}"),
                 PlanningTraceGroupBy::Outcome => format!("outcome:{outcome_key}"),
+                PlanningTraceGroupBy::PlanControlKind => {
+                    format!("plan_control_kind:{plan_control_kind_key}")
+                }
                 PlanningTraceGroupBy::PathOutcome => {
                     format!("path:{path_key}|outcome:{outcome_key}")
                 }
@@ -1753,9 +1763,9 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use xagents_core::{
-        AgentId, AgentRole, ExecutionState, PlanDecision, PlannerObservation, QueueUpdateAction,
-        ResumeProvenance, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-        ToolCall, ToolCallId,
+        AgentId, AgentRole, ExecutionState, PlanControlMetadata, PlanDecision, PlannerObservation,
+        QueueUpdateAction, ResumeProvenance, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
+        TaskStepStatus, ToolCall, ToolCallId,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -3862,5 +3872,138 @@ mod tests {
         assert_eq!(comparison.path_deltas.get("knowledge"), Some(&-1));
         assert_eq!(comparison.grouped_deltas.get("path:action"), Some(&1));
         assert_eq!(comparison.grouped_deltas.get("path:knowledge"), Some(&-1));
+    }
+
+    #[tokio::test]
+    async fn search_supports_plan_control_kind_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_one = SessionId("session-one".to_string());
+        let session_two = SessionId("session-two".to_string());
+
+        let frontloaded_decision = PlanDecision {
+            path: PlannedExecutionPath::Knowledge,
+            instruction: Some("knowledge:one".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::FrontloadedFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some("wrap up".to_string()),
+                delegation_result_kind: None,
+                confirmation_source: None,
+                status_answer_count: None,
+            }),
+            payload: serde_json::json!({}),
+        };
+        let delegation_decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("delegate".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::DelegationStep,
+                frontloaded: false,
+                follow_up_goal: None,
+                delegation_result_kind: None,
+                confirmation_source: None,
+                status_answer_count: None,
+            }),
+            payload: serde_json::json!({}),
+        };
+
+        store
+            .append(
+                &session_one,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-one".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "frontloaded".to_string(),
+                    decision: frontloaded_decision.clone(),
+                    planning_artifact: test_planning_artifact(&frontloaded_decision),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append one");
+
+        store
+            .append(
+                &session_two,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-two".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "delegation".to_string(),
+                    decision: delegation_decision.clone(),
+                    planning_artifact: test_planning_artifact(&delegation_decision),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append two");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::PlanControlKind],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::PlanControlKind]
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("plan_control_kind:FrontloadedFollowUp"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("plan_control_kind:DelegationStep"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .plan_control_kind_counts
+                .get("FrontloadedFollowUp"),
+            Some(&1)
+        );
+        assert_eq!(
+            result.stats.plan_control_kind_counts.get("DelegationStep"),
+            Some(&1)
+        );
     }
 }
