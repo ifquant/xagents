@@ -415,14 +415,42 @@ impl NullBrainProvider {
                 packet.resume_confirmation_source_history.clone()
             }),
         };
+        let plan_control_kind_history = match observation {
+            Some(PlannerObservation::ResumedInput {
+                plan_control_kind_history,
+                ..
+            }) => plan_control_kind_history.clone(),
+            _ => packet
+                .as_ref()
+                .map_or_else(Vec::new, |packet| packet.plan_control_kind_history.clone()),
+        };
         let prior_low_budget_status_resume_confirmations = resume_confirmation_source_history
             .iter()
             .any(|entry| entry.source == ResumeConfirmationSource::LowBudget && entry.count > 0);
         let prior_history_based_status_resume_confirmations = resume_confirmation_source_history
             .iter()
             .any(|entry| entry.source == ResumeConfirmationSource::HistoryBased && entry.count > 0);
+        let prior_low_budget_confirmation_controls =
+            plan_control_kind_history.iter().any(|entry| {
+                matches!(
+                    entry.kind,
+                    PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+                        | PlanControlKind::ResumedResumeConfirmationFollowUp
+                ) && entry.count > 0
+            });
+        let prior_history_based_confirmation_controls =
+            plan_control_kind_history.iter().any(|entry| {
+                entry.kind == PlanControlKind::ResumedHistoryConfirmationFollowUp && entry.count > 0
+            });
         let prior_status_resume_confirmations = prior_low_budget_status_resume_confirmations
-            || prior_history_based_status_resume_confirmations;
+            || prior_history_based_status_resume_confirmations
+            || prior_low_budget_confirmation_controls
+            || prior_history_based_confirmation_controls;
+        let effective_prior_low_budget_status_resume_confirmations =
+            prior_low_budget_status_resume_confirmations || prior_low_budget_confirmation_controls;
+        let effective_prior_history_based_status_resume_confirmations =
+            prior_history_based_status_resume_confirmations
+                || prior_history_based_confirmation_controls;
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -468,6 +496,7 @@ impl NullBrainProvider {
                     "kind": "resumed-status-follow-up",
                     "status_answer_count": prior_status_answers,
                     "resume_confirmation_source_history": resume_confirmation_source_history,
+                    "plan_control_kind_history": plan_control_kind_history,
                 }),
             });
         }
@@ -481,7 +510,9 @@ impl NullBrainProvider {
                 "ok" | "okay" | "sounds good" | "alright" | "fine" | "sure"
             )
         {
-            if should_frontload_follow_up && prior_history_based_status_resume_confirmations {
+            if should_frontload_follow_up
+                && effective_prior_history_based_status_resume_confirmations
+            {
                 return Self::serialize_frontloaded_control_follow_up_artifact(
                     request,
                     normalized,
@@ -490,7 +521,8 @@ impl NullBrainProvider {
                     QueueUpdateAction::Stop,
                 );
             }
-            if should_frontload_follow_up && prior_low_budget_status_resume_confirmations {
+            if should_frontload_follow_up && effective_prior_low_budget_status_resume_confirmations
+            {
                 return Self::serialize_frontloaded_control_follow_up_artifact(
                     request,
                     normalized,
@@ -507,7 +539,7 @@ impl NullBrainProvider {
                         .to_string(),
                 confidence: 0.74,
                 control: Some(PlanControlMetadata {
-                    kind: if prior_history_based_status_resume_confirmations {
+                    kind: if effective_prior_history_based_status_resume_confirmations {
                         PlanControlKind::ResumedHistoryConfirmationFollowUp
                     } else {
                         PlanControlKind::ResumedResumeConfirmationFollowUp
@@ -515,7 +547,7 @@ impl NullBrainProvider {
                     frontloaded: false,
                     follow_up_goal: None,
                     delegation_result_kind: None,
-                    confirmation_source: Some(if prior_history_based_status_resume_confirmations {
+                    confirmation_source: Some(if effective_prior_history_based_status_resume_confirmations {
                         ResumeConfirmationSource::HistoryBased
                     } else {
                         ResumeConfirmationSource::LowBudget
@@ -523,19 +555,20 @@ impl NullBrainProvider {
                     status_answer_count: Some(prior_status_answers),
                 }),
                 payload: serde_json::json!({
-                    "kind": if prior_history_based_status_resume_confirmations {
+                    "kind": if effective_prior_history_based_status_resume_confirmations {
                         "resumed-history-confirmation-follow-up"
                     } else {
                         "resumed-resume-confirmation-follow-up"
                     },
                     "status_answer_count": prior_status_answers,
-                    "confirmation_source": if prior_history_based_status_resume_confirmations {
+                    "confirmation_source": if effective_prior_history_based_status_resume_confirmations {
                         "history-based"
                     } else {
                         "low-budget-history"
                     },
                     "resume_provenance_history": resume_provenance_history,
                     "resume_confirmation_source_history": resume_confirmation_source_history,
+                    "plan_control_kind_history": plan_control_kind_history,
                 }),
             });
         }
@@ -1735,6 +1768,7 @@ mod tests {
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1766,6 +1800,7 @@ mod tests {
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1823,6 +1858,7 @@ mod tests {
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1865,6 +1901,7 @@ mod tests {
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1918,11 +1955,13 @@ mod tests {
                     status_answer_count: 2,
                     resume_provenance_history: vec![],
                     resume_confirmation_source_history: vec![],
+                    plan_control_kind_history: vec![],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1980,6 +2019,7 @@ mod tests {
                             count: 1,
                         },
                     ],
+                    plan_control_kind_history: vec![],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -1993,6 +2033,7 @@ mod tests {
                         count: 1,
                     },
                 ],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2024,6 +2065,63 @@ mod tests {
     }
 
     #[test]
+    fn planner_route_uses_plan_control_kind_history_for_weak_resumed_confirmation_fallback() {
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "ok".to_string(),
+                originating_request: Some("ok".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![],
+                    resume_confirmation_source_history: vec![],
+                    plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        count: 1,
+                    }],
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    count: 1,
+                }],
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 2,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ));
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+        assert_eq!(
+            decision.control.as_ref().map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedHistoryConfirmationFollowUp)
+        );
+        assert_eq!(
+            decision
+                .control
+                .as_ref()
+                .and_then(|control| control.confirmation_source.clone()),
+            Some(ResumeConfirmationSource::HistoryBased)
+        );
+    }
+
+    #[test]
     fn planner_route_frontloads_history_based_weak_resumed_confirmation_when_budget_is_low() {
         let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
             "planner router mode: model-backed",
@@ -2046,6 +2144,7 @@ mod tests {
                             count: 1,
                         },
                     ],
+                    plan_control_kind_history: vec![],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2060,6 +2159,7 @@ mod tests {
                         count: 1,
                     },
                 ],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2125,6 +2225,7 @@ mod tests {
                             count: 1,
                         },
                     ],
+                    plan_control_kind_history: vec![],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2138,6 +2239,7 @@ mod tests {
                         count: 1,
                     },
                 ],
+                plan_control_kind_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,

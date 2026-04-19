@@ -791,14 +791,16 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             status_answer_count,
             resume_provenance_history,
             resume_confirmation_source_history,
+            plan_control_kind_history,
         } => format!(
-            "resumed_input memory_present={} active_events={} prior_turns={} status_answers={} resume_history={} confirmation_history={}",
+            "resumed_input memory_present={} active_events={} prior_turns={} status_answers={} resume_history={} confirmation_history={} control_history={}",
             memory_present,
             active_event_count,
             prior_turns_completed,
             status_answer_count,
             resume_provenance_history.len(),
-            resume_confirmation_source_history.len()
+            resume_confirmation_source_history.len(),
+            plan_control_kind_history.len()
         ),
         PlannerObservation::ExternalResult(result) => format!(
             "external_result kind={} tool={} request={} result={}",
@@ -2182,6 +2184,7 @@ mod tests {
                         status_answer_count: 1,
                         resume_provenance_history: vec![],
                         resume_confirmation_source_history: vec![],
+                        plan_control_kind_history: vec![],
                     },
                     control_plane_budget: test_control_plane_budget(),
                 },
@@ -2259,6 +2262,7 @@ mod tests {
                         status_answer_count: 2,
                         resume_provenance_history: vec![],
                         resume_confirmation_source_history: vec![],
+                        plan_control_kind_history: vec![],
                     },
                     control_plane_budget: test_control_plane_budget(),
                 },

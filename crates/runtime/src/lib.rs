@@ -17,13 +17,14 @@ use xagents_core::{
     DelegationMergeDirective, DelegationObservation, DelegationRequest, DelegationResult,
     DelegationResultContract, DelegationResultKind, DelegationResultPayload, DelegationStatus,
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
-    ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
-    PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
-    ResumeProvenanceHistoryEntry, ReviewObservation, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
-    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ModelFollowUpDirective, PermissionDeniedObservation, PlanControlKind, PlanDecision,
+    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    PlanningTraceId, QueueUpdateAction, ResumeConfirmationSource,
+    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
+    ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -96,6 +97,7 @@ enum CoordinatorObservation {
         status_answer_count: usize,
         resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
         resume_confirmation_source_history: Vec<ResumeConfirmationSourceHistoryEntry>,
+        plan_control_kind_history: Vec<xagents_core::PlanControlKindHistoryEntry>,
         planner_prompt: String,
     },
     ToolSuccess {
@@ -803,6 +805,7 @@ impl AgentRuntime {
                 status_answer_count,
                 resume_provenance_history,
                 resume_confirmation_source_history,
+                plan_control_kind_history,
                 ..
             } => PlannerObservation::ResumedInput {
                 memory_present: *memory_present,
@@ -811,6 +814,7 @@ impl AgentRuntime {
                 status_answer_count: *status_answer_count,
                 resume_provenance_history: resume_provenance_history.clone(),
                 resume_confirmation_source_history: resume_confirmation_source_history.clone(),
+                plan_control_kind_history: plan_control_kind_history.clone(),
             },
             CoordinatorObservation::ToolSuccess {
                 originating_prompt,
@@ -958,6 +962,7 @@ impl AgentRuntime {
                 status_answer_count,
                 resume_provenance_history,
                 resume_confirmation_source_history,
+                plan_control_kind_history,
                 planner_prompt,
             } => {
                 if Self::request_prefers_resumed_status_check(&turn.prompt, *status_answer_count) {
@@ -1070,6 +1075,7 @@ impl AgentRuntime {
                         resume_provenance_history: resume_provenance_history.clone(),
                         resume_confirmation_source_history: resume_confirmation_source_history
                             .clone(),
+                        plan_control_kind_history: plan_control_kind_history.clone(),
                     },
                     memory_packet.clone(),
                     profile,
@@ -2294,6 +2300,7 @@ impl AgentRuntime {
         let mut resume_provenance_counts: HashMap<ResumeProvenance, usize> = HashMap::new();
         let mut resume_confirmation_source_counts: HashMap<ResumeConfirmationSource, usize> =
             HashMap::new();
+        let mut plan_control_kind_counts: HashMap<PlanControlKind, usize> = HashMap::new();
         let mut delegation_history: HashMap<TaskStepId, DelegationMemoryEntry> = HashMap::new();
 
         for event in events {
@@ -2303,10 +2310,17 @@ impl AgentRuntime {
                     session_goal = Some(input.clone());
                 }
                 ExecutionEvent::PlannerDecisionRecorded {
-                    planning_artifact, ..
+                    decision,
+                    planning_artifact,
+                    ..
                 } => {
                     if session_goal.is_none() {
                         session_goal = Some(planning_artifact.goal.clone());
+                    }
+                    if let Some(control) = &decision.control {
+                        *plan_control_kind_counts
+                            .entry(control.kind.clone())
+                            .or_insert(0) += 1;
                     }
                 }
                 ExecutionEvent::TaskQueueRecorded {
@@ -2498,6 +2512,9 @@ impl AgentRuntime {
             resume_confirmation_source_history: Self::resume_confirmation_source_history_entries(
                 &resume_confirmation_source_counts,
             ),
+            plan_control_kind_history: Self::plan_control_kind_history_entries(
+                &plan_control_kind_counts,
+            ),
             delegation_history: delegation_history.into_values().collect(),
         }
     }
@@ -2545,6 +2562,20 @@ impl AgentRuntime {
         entries.sort_by(|left, right| {
             format!("{:?}", left.source).cmp(&format!("{:?}", right.source))
         });
+        entries
+    }
+
+    fn plan_control_kind_history_entries(
+        counts: &HashMap<PlanControlKind, usize>,
+    ) -> Vec<xagents_core::PlanControlKindHistoryEntry> {
+        let mut entries: Vec<_> = counts
+            .iter()
+            .map(|(kind, count)| xagents_core::PlanControlKindHistoryEntry {
+                kind: kind.clone(),
+                count: *count,
+            })
+            .collect();
+        entries.sort_by(|left, right| format!("{:?}", left.kind).cmp(&format!("{:?}", right.kind)));
         entries
     }
 
@@ -2758,6 +2789,9 @@ impl AgentRuntime {
             memory_packet.as_ref().map_or_else(Vec::new, |packet| {
                 packet.resume_confirmation_source_history.clone()
             });
+        let plan_control_kind_history = memory_packet
+            .as_ref()
+            .map_or_else(Vec::new, |packet| packet.plan_control_kind_history.clone());
         serde_json::to_string(&PlannerContextPacket {
             request: request.to_string(),
             originating_request: originating_request.map(ToString::to_string),
@@ -2766,6 +2800,7 @@ impl AgentRuntime {
             status_answer_count,
             resume_provenance_history,
             resume_confirmation_source_history,
+            plan_control_kind_history,
             remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
             remaining_tool_calls: profile
                 .budget
@@ -3622,6 +3657,10 @@ impl AgentRuntime {
                     .map_or_else(Vec::new, |packet| {
                         packet.resume_confirmation_source_history.clone()
                     }),
+                plan_control_kind_history: context
+                    .memory_packet
+                    .as_ref()
+                    .map_or_else(Vec::new, |packet| packet.plan_control_kind_history.clone()),
                 planner_prompt: context.planner_prompt_for(&input),
             }
         } else {
@@ -6637,6 +6676,7 @@ mod tests {
                             count: 1,
                         },
                     ],
+                    plan_control_kind_history: vec![],
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -6650,6 +6690,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     count: 1,
                 }],
+                plan_control_kind_history: vec![],
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -6738,6 +6779,7 @@ mod tests {
                             count: 1,
                         },
                     ],
+                    plan_control_kind_history: vec![],
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -6751,6 +6793,7 @@ mod tests {
                     source: ResumeConfirmationSource::HistoryBased,
                     count: 1,
                 }],
+                plan_control_kind_history: vec![],
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -6805,6 +6848,7 @@ mod tests {
                     source: ResumeConfirmationSource::HistoryBased,
                     count: 1,
                 }],
+                plan_control_kind_history: vec![],
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -6852,6 +6896,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     count: 1,
                 }],
+                plan_control_kind_history: vec![],
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -9053,5 +9098,62 @@ mod tests {
         assert_eq!(packet.active_queue_preplanned, Some(true));
         let planner_prompt = context.planner_prompt_for("continue");
         assert!(planner_prompt.contains("preplanned=Some(true)"));
+    }
+
+    #[tokio::test]
+    async fn resume_context_carries_plan_control_kind_history() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+        let mut profile = AgentProfile::coding_default();
+        profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        profile.permission_policy.auto_allow = true;
+        profile.control_plane_policy.max_planner_rounds = 1;
+
+        let handle = runtime
+            .start_task("shell:printf 'deny recovery\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let context = runtime
+            .resume_context(&handle.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.clone().expect("memory packet");
+
+        assert!(
+            packet
+                .plan_control_kind_history
+                .iter()
+                .any(|entry| { entry.kind == PlanControlKind::ControlFollowUp && entry.count > 0 })
+        );
+        let planner_request = AgentRuntime::planner_context_packet(
+            "ok",
+            Some("ok"),
+            PlannerObservation::ResumedInput {
+                memory_present: true,
+                active_event_count: context.active_events.len(),
+                prior_turns_completed: context.turns_completed,
+                status_answer_count: packet.status_answer_count,
+                resume_provenance_history: packet.resume_provenance_history.clone(),
+                resume_confirmation_source_history: packet
+                    .resume_confirmation_source_history
+                    .clone(),
+                plan_control_kind_history: packet.plan_control_kind_history.clone(),
+            },
+            Some(packet.clone()),
+            &AgentProfile::coding_default(),
+            context.turns_completed,
+            0,
+            0,
+            0,
+        );
+        let parsed = AgentRuntime::planner_context_packet_from_request(&planner_request)
+            .expect("planner packet");
+        assert!(
+            parsed
+                .plan_control_kind_history
+                .iter()
+                .any(|entry| { entry.kind == PlanControlKind::ControlFollowUp && entry.count > 0 })
+        );
     }
 }
