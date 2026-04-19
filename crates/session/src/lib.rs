@@ -205,13 +205,17 @@ pub enum PlanningTraceGroupBy {
     Path,
     Outcome,
     PlanControlKind,
+    ResumedAppendState,
     DominantResumeConfirmationPattern,
     PathDominantResumeConfirmationPattern,
     OutcomeDominantResumeConfirmationPattern,
+    PathResumedAppendState,
+    OutcomeResumedAppendState,
     ResumeConfirmationSourcePlanControlKind,
     OutcomeResumeConfirmationSourcePlanControlKind,
     PathOutcome,
     PathOutcomeDominantResumeConfirmationPattern,
+    PathOutcomeResumedAppendState,
     PathPlanControlKind,
     OutcomePlanControlKind,
     PathOutcomePlanControlKind,
@@ -1832,11 +1836,16 @@ fn aggregate_trace_stats(
                     )
                 })
                 .unwrap_or_else(|| "unknown".to_string());
+            let resumed_append_state_key =
+                resumed_append_state_key(trace.trace.resumed_append_count);
             let key = match group {
                 PlanningTraceGroupBy::Path => format!("path:{path_key}"),
                 PlanningTraceGroupBy::Outcome => format!("outcome:{outcome_key}"),
                 PlanningTraceGroupBy::PlanControlKind => {
                     format!("plan_control_kind:{plan_control_kind_key}")
+                }
+                PlanningTraceGroupBy::ResumedAppendState => {
+                    format!("resumed_append_state:{resumed_append_state_key}")
                 }
                 PlanningTraceGroupBy::DominantResumeConfirmationPattern => {
                     format!(
@@ -1852,6 +1861,12 @@ fn aggregate_trace_stats(
                     format!(
                         "outcome:{outcome_key}|dominant_resume_confirmation_pattern:{dominant_resume_confirmation_pattern_key}"
                     )
+                }
+                PlanningTraceGroupBy::PathResumedAppendState => {
+                    format!("path:{path_key}|resumed_append_state:{resumed_append_state_key}")
+                }
+                PlanningTraceGroupBy::OutcomeResumedAppendState => {
+                    format!("outcome:{outcome_key}|resumed_append_state:{resumed_append_state_key}")
                 }
                 PlanningTraceGroupBy::ResumeConfirmationSourcePlanControlKind => {
                     format!(
@@ -1869,6 +1884,11 @@ fn aggregate_trace_stats(
                 PlanningTraceGroupBy::PathOutcomeDominantResumeConfirmationPattern => {
                     format!(
                         "path:{path_key}|outcome:{outcome_key}|dominant_resume_confirmation_pattern:{dominant_resume_confirmation_pattern_key}"
+                    )
+                }
+                PlanningTraceGroupBy::PathOutcomeResumedAppendState => {
+                    format!(
+                        "path:{path_key}|outcome:{outcome_key}|resumed_append_state:{resumed_append_state_key}"
                     )
                 }
                 PlanningTraceGroupBy::PathPlanControlKind => {
@@ -1972,6 +1992,14 @@ fn diff_count_maps(
     }
 
     deltas
+}
+
+fn resumed_append_state_key(count: usize) -> &'static str {
+    match count {
+        0 => "none",
+        1 => "single",
+        _ => "multiple",
+    }
 }
 
 fn current_timestamp_ns() -> Result<u128> {
@@ -6107,5 +6135,270 @@ mod tests {
         assert_eq!(result.traces[0].trace.resumed_append_count, 2);
         assert_eq!(result.traces[1].trace.trace_id.0, "trace-low");
         assert_eq!(result.traces[1].trace.resumed_append_count, 1);
+    }
+
+    #[tokio::test]
+    async fn search_supports_resumed_append_state_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_id = SessionId("session-resumed-append-state".to_string());
+        fs::create_dir_all(dir.path().join("trace-summaries"))
+            .await
+            .expect("trace summaries dir");
+
+        fs::write(
+            store.trace_summaries_path(&session_id),
+            serde_json::to_vec_pretty(&vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-none".to_string()),
+                    request: Some("none".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    resume_provenance: None,
+                    resume_confirmation_source: None,
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 1,
+                    non_consuming_resumed_count: 0,
+                    status_answer_count: 0,
+                    resumed_append_count: 0,
+                    event_count: 2,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-single".to_string()),
+                    request: Some("single".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 1,
+                    event_count: 3,
+                    last_updated_at_ns: 20,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-multiple".to_string()),
+                    request: Some("multiple".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 2,
+                    event_count: 4,
+                    last_updated_at_ns: 30,
+                },
+            ])
+            .expect("serialize summaries"),
+        )
+        .await
+        .expect("write summaries");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::ResumedAppendState],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::ResumedAppendState]
+        );
+        assert_eq!(
+            result.stats.grouped_counts.get("resumed_append_state:none"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("resumed_append_state:single"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("resumed_append_state:multiple"),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_supports_path_outcome_resumed_append_state_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_id = SessionId("session-path-outcome-resumed-append".to_string());
+        fs::create_dir_all(dir.path().join("trace-summaries"))
+            .await
+            .expect("trace summaries dir");
+
+        fs::write(
+            store.trace_summaries_path(&session_id),
+            serde_json::to_vec_pretty(&vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-model-single".to_string()),
+                    request: Some("model single".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 1,
+                    event_count: 3,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-model-multiple".to_string()),
+                    request: Some("model multiple".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 2,
+                    event_count: 4,
+                    last_updated_at_ns: 20,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-knowledge-none".to_string()),
+                    request: Some("knowledge none".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: None,
+                    instruction: None,
+                    outcome: Some("tool_failed".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    resume_provenance: None,
+                    resume_confirmation_source: None,
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 1,
+                    non_consuming_resumed_count: 0,
+                    status_answer_count: 0,
+                    resumed_append_count: 0,
+                    event_count: 2,
+                    last_updated_at_ns: 30,
+                },
+            ])
+            .expect("serialize summaries"),
+        )
+        .await
+        .expect("write summaries");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::PathOutcomeResumedAppendState],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::PathOutcomeResumedAppendState]
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("path:model|outcome:message_merged|resumed_append_state:single"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("path:model|outcome:message_merged|resumed_append_state:multiple"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("path:knowledge|outcome:tool_failed|resumed_append_state:none"),
+            Some(&1)
+        );
     }
 }

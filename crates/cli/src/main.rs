@@ -177,13 +177,17 @@ enum CliTraceGroupBy {
     Path,
     Outcome,
     PlanControlKind,
+    ResumedAppendState,
     DominantResumeConfirmationPattern,
     PathDominantResumeConfirmationPattern,
     OutcomeDominantResumeConfirmationPattern,
+    PathResumedAppendState,
+    OutcomeResumedAppendState,
     ResumeConfirmationSourcePlanControlKind,
     OutcomeResumeConfirmationSourcePlanControlKind,
     PathOutcome,
     PathOutcomeDominantResumeConfirmationPattern,
+    PathOutcomeResumedAppendState,
     PathPlanControlKind,
     OutcomePlanControlKind,
     PathOutcomePlanControlKind,
@@ -728,6 +732,7 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             CliTraceGroupBy::Path => PlanningTraceGroupBy::Path,
             CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
             CliTraceGroupBy::PlanControlKind => PlanningTraceGroupBy::PlanControlKind,
+            CliTraceGroupBy::ResumedAppendState => PlanningTraceGroupBy::ResumedAppendState,
             CliTraceGroupBy::DominantResumeConfirmationPattern => {
                 PlanningTraceGroupBy::DominantResumeConfirmationPattern
             }
@@ -736,6 +741,10 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             }
             CliTraceGroupBy::OutcomeDominantResumeConfirmationPattern => {
                 PlanningTraceGroupBy::OutcomeDominantResumeConfirmationPattern
+            }
+            CliTraceGroupBy::PathResumedAppendState => PlanningTraceGroupBy::PathResumedAppendState,
+            CliTraceGroupBy::OutcomeResumedAppendState => {
+                PlanningTraceGroupBy::OutcomeResumedAppendState
             }
             CliTraceGroupBy::ResumeConfirmationSourcePlanControlKind => {
                 PlanningTraceGroupBy::ResumeConfirmationSourcePlanControlKind
@@ -746,6 +755,9 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             CliTraceGroupBy::PathOutcome => PlanningTraceGroupBy::PathOutcome,
             CliTraceGroupBy::PathOutcomeDominantResumeConfirmationPattern => {
                 PlanningTraceGroupBy::PathOutcomeDominantResumeConfirmationPattern
+            }
+            CliTraceGroupBy::PathOutcomeResumedAppendState => {
+                PlanningTraceGroupBy::PathOutcomeResumedAppendState
             }
             CliTraceGroupBy::PathPlanControlKind => PlanningTraceGroupBy::PathPlanControlKind,
             CliTraceGroupBy::OutcomePlanControlKind => PlanningTraceGroupBy::OutcomePlanControlKind,
