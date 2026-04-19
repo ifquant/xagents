@@ -191,6 +191,7 @@ pub enum PlanningTraceGroupBy {
     Path,
     Outcome,
     PlanControlKind,
+    ResumeConfirmationSourcePlanControlKind,
     PathOutcome,
     PathPlanControlKind,
     OutcomePlanControlKind,
@@ -1675,6 +1676,17 @@ fn aggregate_trace_stats(
                 PlanningTraceGroupBy::Outcome => format!("outcome:{outcome_key}"),
                 PlanningTraceGroupBy::PlanControlKind => {
                     format!("plan_control_kind:{plan_control_kind_key}")
+                }
+                PlanningTraceGroupBy::ResumeConfirmationSourcePlanControlKind => {
+                    let resume_confirmation_source_key = trace
+                        .trace
+                        .resume_confirmation_source
+                        .as_ref()
+                        .map(|source| format!("{source:?}"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    format!(
+                        "resume_confirmation_source:{resume_confirmation_source_key}|plan_control_kind:{plan_control_kind_key}"
+                    )
                 }
                 PlanningTraceGroupBy::PathOutcome => {
                     format!("path:{path_key}|outcome:{outcome_key}")
@@ -4412,6 +4424,134 @@ mod tests {
                 .stats
                 .grouped_counts
                 .get("path:action|outcome:tool_failed|plan_control_kind:DelegationStep"),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_supports_resume_confirmation_source_plan_control_kind_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_one = SessionId("session-one".to_string());
+        let session_two = SessionId("session-two".to_string());
+
+        let history_frontloaded = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some(
+                    "finish the resumed confirmation flow and stop cleanly".to_string(),
+                ),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({}),
+        };
+        let low_budget_frontloaded = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some("finish the resumed confirmation flow".to_string()),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({}),
+        };
+
+        store
+            .append(
+                &session_one,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-one".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "history".to_string(),
+                    decision: history_frontloaded.clone(),
+                    planning_artifact: test_planning_artifact(&history_frontloaded),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append one");
+
+        store
+            .append(
+                &session_two,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-two".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "low-budget".to_string(),
+                    decision: low_budget_frontloaded.clone(),
+                    planning_artifact: test_planning_artifact(&low_budget_frontloaded),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append two");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::ResumeConfirmationSourcePlanControlKind],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::ResumeConfirmationSourcePlanControlKind]
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get(
+                    "resume_confirmation_source:HistoryBased|plan_control_kind:ResumedHistoryConfirmationFollowUp"
+                ),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get(
+                    "resume_confirmation_source:LowBudget|plan_control_kind:ResumedLowBudgetConfirmationFollowUp"
+                ),
             Some(&1)
         );
     }
