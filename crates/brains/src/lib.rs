@@ -7,8 +7,9 @@ use xagents_core::{
     AgentProfile, CriticReviewObservation, DelegationMergeDirective, DelegationObservation,
     DelegationResultKind, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
     PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    PlannerObservation, PlanningArtifact, QueueUpdateAction, ReviewObservation, TaskQueue,
-    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
+    PlannerObservation, PlanningArtifact, QueueUpdateAction, ResumeConfirmationSource,
+    ReviewObservation, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolFailureObservation,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -383,18 +384,21 @@ impl NullBrainProvider {
                 .as_ref()
                 .map_or_else(Vec::new, |packet| packet.resume_provenance_history.clone()),
         };
-        let prior_low_budget_status_resume_confirmations =
-            resume_provenance_history.iter().any(|entry| {
-                entry.provenance
-                    == xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation
-                    && entry.count > 0
-            });
-        let prior_history_based_status_resume_confirmations =
-            resume_provenance_history.iter().any(|entry| {
-                entry.provenance
-                    == xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation
-                    && entry.count > 0
-            });
+        let resume_confirmation_source_history = match observation {
+            Some(PlannerObservation::ResumedInput {
+                resume_confirmation_source_history,
+                ..
+            }) => resume_confirmation_source_history.clone(),
+            _ => packet.as_ref().map_or_else(Vec::new, |packet| {
+                packet.resume_confirmation_source_history.clone()
+            }),
+        };
+        let prior_low_budget_status_resume_confirmations = resume_confirmation_source_history
+            .iter()
+            .any(|entry| entry.source == ResumeConfirmationSource::LowBudget && entry.count > 0);
+        let prior_history_based_status_resume_confirmations = resume_confirmation_source_history
+            .iter()
+            .any(|entry| entry.source == ResumeConfirmationSource::HistoryBased && entry.count > 0);
         let prior_status_resume_confirmations = prior_low_budget_status_resume_confirmations
             || prior_history_based_status_resume_confirmations;
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
@@ -433,6 +437,7 @@ impl NullBrainProvider {
                 payload: serde_json::json!({
                     "kind": "resumed-status-follow-up",
                     "status_answer_count": prior_status_answers,
+                    "resume_confirmation_source_history": resume_confirmation_source_history,
                 }),
             });
         }
@@ -475,6 +480,7 @@ impl NullBrainProvider {
                         "low-budget-history"
                     },
                     "resume_provenance_history": resume_provenance_history,
+                    "resume_confirmation_source_history": resume_confirmation_source_history,
                 }),
             });
         }
@@ -1580,6 +1586,7 @@ mod tests {
                 memory_packet: None,
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1610,6 +1617,7 @@ mod tests {
                 memory_packet: None,
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1664,6 +1672,7 @@ mod tests {
                 memory_packet: None,
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1705,6 +1714,7 @@ mod tests {
                 memory_packet: None,
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1754,10 +1764,12 @@ mod tests {
                     prior_turns_completed: 3,
                     status_answer_count: 2,
                     resume_provenance_history: vec![],
+                    resume_confirmation_source_history: vec![],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
                 resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1808,6 +1820,12 @@ mod tests {
                             xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
                         count: 1,
                     }],
+                    resume_confirmation_source_history: vec![
+                        xagents_core::ResumeConfirmationSourceHistoryEntry {
+                            source: xagents_core::ResumeConfirmationSource::LowBudget,
+                            count: 1,
+                        },
+                    ],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -1815,6 +1833,12 @@ mod tests {
                     provenance: xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
                     count: 1,
                 }],
+                resume_confirmation_source_history: vec![
+                    xagents_core::ResumeConfirmationSourceHistoryEntry {
+                        source: xagents_core::ResumeConfirmationSource::LowBudget,
+                        count: 1,
+                    },
+                ],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1861,6 +1885,12 @@ mod tests {
                             xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                         count: 1,
                     }],
+                    resume_confirmation_source_history: vec![
+                        xagents_core::ResumeConfirmationSourceHistoryEntry {
+                            source: xagents_core::ResumeConfirmationSource::HistoryBased,
+                            count: 1,
+                        },
+                    ],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -1869,6 +1899,12 @@ mod tests {
                         xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                     count: 1,
                 }],
+                resume_confirmation_source_history: vec![
+                    xagents_core::ResumeConfirmationSourceHistoryEntry {
+                        source: xagents_core::ResumeConfirmationSource::HistoryBased,
+                        count: 1,
+                    },
+                ],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,

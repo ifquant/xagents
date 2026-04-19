@@ -226,9 +226,10 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - direct resume 产生的 `TaskQueueRecorded` 现在会显式使用 `QueueUpdateAction::Resume`，不再把“继续旧 queue”伪装成一次新的 `Replace`
 - 对于 `QueueUpdateAction::Resume`，事件和 memory 现在还会显式带 `ResumeProvenance`，区分这是显式 `continue/resume`、low-budget preplanned wrap-up，还是“status-check 之后的确认继续”
 - `SessionMemoryPacket` 现在还会累计 `resume_provenance_history`，而且 `PlannerObservation::ResumedInput` / `PlannerContextPacket` 也会显式带上这组历史计数，不必再从事件流倒推“恢复 heuristic 之前命中过几次”
+- `SessionMemoryPacket` 现在还会进一步累计 `resume_confirmation_source_history`，并为当前 active queue 单独保存 `active_queue_resume_confirmation_source`；`PlannerObservation::ResumedInput` / `PlannerContextPacket` 也会直接带上这组 source history，所以 runtime 和 planner 不必继续靠 provenance 名字字符串去判断“这是一条 LowBudget 确认链，还是一条 HistoryBased 确认链”
 - 当 session 已经出现过 `LowBudgetStatusFollowUpConfirmation`，恢复后的弱确认词（如 `ok`、`okay`、`好的`、`行`）会在低 planner budget 下沿用这条恢复历史，继续按 direct resume policy 解释，而不是重新把它当成新 planning 请求
 - 这条恢复历史现在还可以跨出“最后一轮 budget”本身：只要 session 已经证明过一次 `status-check -> confirmation -> direct resume` 链成立，后续弱确认词也可以在非低预算场景下直接续跑 unfinished queue，并用新的 `HistoryBasedStatusFollowUpConfirmation` provenance 显式落盘
-- 一旦恢复确认已经进入 `HistoryBasedStatusFollowUpConfirmation` 阶段，runtime 和 built-in planner 都会优先沿用这条“历史链已成立”的 provenance，而不再继续把后续弱确认词记成新的 `LowBudgetStatusFollowUpConfirmation`；在 planner 真被调用的 fallback 路径里，这种 history-based 确认在最后一轮 budget 下还会直接前置成一个收尾型 control follow-up artifact
+- 一旦恢复确认已经进入 `HistoryBasedStatusFollowUpConfirmation` 阶段，runtime 和 built-in planner 现在都会优先读取显式 `resume_confirmation_source_history`，沿用这条“历史链已成立”的 source，而不再继续把后续弱确认词记成新的 `LowBudgetStatusFollowUpConfirmation`；在 planner 真被调用的 fallback 路径里，这种 history-based 确认在最后一轮 budget 下还会直接前置成一个收尾型 control follow-up artifact
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
 - `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，并在 summary 里直接显示 `ResumeProvenance`；trace summary 也会记录 `resume_count`
 - `xagents trace` / `xagents trace-search` 现在还可以直接按 `resume_provenance` 过滤，快速找出“显式 continue”、“low-budget preplanned wrap-up”、“status-follow-up confirmation”，以及新的 `HistoryBasedStatusFollowUpConfirmation` 触发的 direct resume traces
@@ -619,7 +620,7 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget、worker timeout、critic mode 和显式 `control_plane_budget`。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
 
-这个 packet 现在还会显式带上 `status_answer_count`，而且 `PlannerObservation::ResumedInput` 自身也会携带同名字段，不再要求 planner 或 replay 逻辑自己去解析 `memory_packet` 才知道“这个 resumed session 已经连续答过几次状态问题”。built-in `model-backed` planner 也会直接消费这条恢复观察信号：当 observation 是 `ResumedInput`，且已经出现过 status answer 时，像 `then what` / `what now` 这类模糊追问会被保守地识别成“继续状态 follow-up”，而不是再被当成新的执行请求。
+这个 packet 现在还会显式带上 `status_answer_count`、`resume_provenance_history` 和 `resume_confirmation_source_history`，而且 `PlannerObservation::ResumedInput` 自身也会携带同名字段，不再要求 planner 或 replay 逻辑自己去解析 `memory_packet` 才知道“这个 resumed session 已经连续答过几次状态问题”、“之前的恢复确认属于哪种 source”。built-in `model-backed` planner 也会直接消费这组恢复观察信号：当 observation 是 `ResumedInput`，且已经出现过 status answer 时，像 `then what` / `what now` 这类模糊追问会被保守地识别成“继续状态 follow-up”，而不是再被当成新的执行请求。
 
 runtime 侧现在也开始利用这条信号做更窄的 low-budget continuation：如果用户刚通过 resumed status-check 看过当前进度，然后在 planner budget 已经很低的情况下只回一句 `go ahead` / `continue then` / `那就继续` 之类的确认词，runtime 会把它当成“按刚才那条状态说明继续执行”，直接恢复 active queue，而不是再让 planner 为这类低信息量确认词做一次重解释。
 

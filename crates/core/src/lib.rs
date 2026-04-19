@@ -260,6 +260,8 @@ pub enum PlannerObservation {
         status_answer_count: usize,
         #[serde(default)]
         resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
+        #[serde(default)]
+        resume_confirmation_source_history: Vec<ResumeConfirmationSourceHistoryEntry>,
     },
     ExternalResult(ExternalObservationRequest),
     ToolFailure(ToolFailureObservation),
@@ -280,6 +282,8 @@ pub struct PlannerContextPacket {
     pub status_answer_count: usize,
     #[serde(default)]
     pub resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
+    #[serde(default)]
+    pub resume_confirmation_source_history: Vec<ResumeConfirmationSourceHistoryEntry>,
     pub remaining_steps: u32,
     pub remaining_tool_calls: u32,
     pub timeout_secs: u64,
@@ -296,6 +300,12 @@ pub enum QueueUpdateAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum ResumeConfirmationSource {
+    LowBudget,
+    HistoryBased,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum ResumeProvenance {
     ExplicitContinue,
     LowBudgetPreplannedWrapUp,
@@ -306,6 +316,12 @@ pub enum ResumeProvenance {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ResumeProvenanceHistoryEntry {
     pub provenance: ResumeProvenance,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeConfirmationSourceHistoryEntry {
+    pub source: ResumeConfirmationSource,
     pub count: usize,
 }
 
@@ -407,6 +423,8 @@ pub struct SessionMemoryPacket {
     #[serde(default)]
     pub active_queue_resume_provenance: Option<ResumeProvenance>,
     #[serde(default)]
+    pub active_queue_resume_confirmation_source: Option<ResumeConfirmationSource>,
+    #[serde(default)]
     pub active_queue_trace_id: Option<PlanningTraceId>,
     #[serde(default)]
     pub active_queue_preplanned: Option<bool>,
@@ -414,6 +432,8 @@ pub struct SessionMemoryPacket {
     pub status_answer_count: usize,
     #[serde(default)]
     pub resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
+    #[serde(default)]
+    pub resume_confirmation_source_history: Vec<ResumeConfirmationSourceHistoryEntry>,
     #[serde(default)]
     pub delegation_history: Vec<DelegationMemoryEntry>,
 }
@@ -1105,10 +1125,12 @@ mod tests {
                 active_queue_done_condition: Some("queue exhausted".to_string()),
                 last_queue_update_action: Some(QueueUpdateAction::Replace),
                 active_queue_resume_provenance: None,
+                active_queue_resume_confirmation_source: None,
                 active_queue_trace_id: Some(PlanningTraceId("trace-1".to_string())),
                 active_queue_preplanned: Some(false),
                 status_answer_count: 1,
                 resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
                 delegation_history: vec![DelegationMemoryEntry {
                     task_step_id: TaskStepId("step-1".to_string()),
                     goal: "delegate summary".to_string(),
@@ -1123,6 +1145,7 @@ mod tests {
             }),
             status_answer_count: 1,
             resume_provenance_history: vec![],
+            resume_confirmation_source_history: vec![],
             remaining_steps: 8,
             remaining_tool_calls: 3,
             timeout_secs: 5,
@@ -1172,6 +1195,7 @@ mod tests {
                 prior_turns_completed: 1,
                 status_answer_count: 0,
                 resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
             }
         );
     }

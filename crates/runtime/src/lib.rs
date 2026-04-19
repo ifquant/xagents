@@ -19,10 +19,11 @@ use xagents_core::{
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
     ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    ResumeProvenance, ResumeProvenanceHistoryEntry, ReviewObservation, SessionCompaction,
-    SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue,
-    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
+    ResumeProvenanceHistoryEntry, ReviewObservation, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
+    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
+    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -94,6 +95,7 @@ enum CoordinatorObservation {
         prior_turns_completed: u32,
         status_answer_count: usize,
         resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
+        resume_confirmation_source_history: Vec<ResumeConfirmationSourceHistoryEntry>,
         planner_prompt: String,
     },
     ToolSuccess {
@@ -800,6 +802,7 @@ impl AgentRuntime {
                 prior_turns_completed,
                 status_answer_count,
                 resume_provenance_history,
+                resume_confirmation_source_history,
                 ..
             } => PlannerObservation::ResumedInput {
                 memory_present: *memory_present,
@@ -807,6 +810,7 @@ impl AgentRuntime {
                 prior_turns_completed: *prior_turns_completed,
                 status_answer_count: *status_answer_count,
                 resume_provenance_history: resume_provenance_history.clone(),
+                resume_confirmation_source_history: resume_confirmation_source_history.clone(),
             },
             CoordinatorObservation::ToolSuccess {
                 originating_prompt,
@@ -949,6 +953,7 @@ impl AgentRuntime {
                 prior_turns_completed,
                 status_answer_count,
                 resume_provenance_history,
+                resume_confirmation_source_history,
                 planner_prompt,
             } => {
                 if Self::request_prefers_resumed_status_check(&turn.prompt, *status_answer_count) {
@@ -985,17 +990,15 @@ impl AgentRuntime {
                 let confirmation_request = Self::request_prefers_status_answer_resume_confirmation(
                     &turn.prompt,
                     *status_answer_count,
-                    resume_provenance_history,
+                    resume_confirmation_source_history,
                 );
                 let has_low_budget_status_resume_history =
-                    resume_provenance_history.iter().any(|entry| {
-                        entry.provenance == ResumeProvenance::LowBudgetStatusFollowUpConfirmation
-                            && entry.count > 0
+                    resume_confirmation_source_history.iter().any(|entry| {
+                        entry.source == ResumeConfirmationSource::LowBudget && entry.count > 0
                     });
                 let has_history_based_status_resume_history =
-                    resume_provenance_history.iter().any(|entry| {
-                        entry.provenance == ResumeProvenance::HistoryBasedStatusFollowUpConfirmation
-                            && entry.count > 0
+                    resume_confirmation_source_history.iter().any(|entry| {
+                        entry.source == ResumeConfirmationSource::HistoryBased && entry.count > 0
                     });
                 let history_based_status_resume_confirmation = confirmation_request
                     && (has_low_budget_status_resume_history
@@ -1061,6 +1064,8 @@ impl AgentRuntime {
                         prior_turns_completed: *prior_turns_completed,
                         status_answer_count: *status_answer_count,
                         resume_provenance_history: resume_provenance_history.clone(),
+                        resume_confirmation_source_history: resume_confirmation_source_history
+                            .clone(),
                     },
                     memory_packet.clone(),
                     profile,
@@ -2027,7 +2032,7 @@ impl AgentRuntime {
     fn request_prefers_status_answer_resume_confirmation(
         request: &str,
         prior_status_answers: usize,
-        resume_provenance_history: &[ResumeProvenanceHistoryEntry],
+        resume_confirmation_source_history: &[ResumeConfirmationSourceHistoryEntry],
     ) -> bool {
         if prior_status_answers == 0 {
             return false;
@@ -2049,13 +2054,9 @@ impl AgentRuntime {
         ) {
             return true;
         }
-        let prior_status_resume_confirmations = resume_provenance_history.iter().any(|entry| {
-            matches!(
-                entry.provenance,
-                ResumeProvenance::LowBudgetStatusFollowUpConfirmation
-                    | ResumeProvenance::HistoryBasedStatusFollowUpConfirmation
-            ) && entry.count > 0
-        });
+        let prior_status_resume_confirmations = resume_confirmation_source_history
+            .iter()
+            .any(|entry| entry.count > 0);
         if !prior_status_resume_confirmations {
             return false;
         }
@@ -2110,6 +2111,7 @@ impl AgentRuntime {
                         "request": request,
                         "last_queue_update_action": memory_packet.last_queue_update_action,
                         "active_queue_resume_provenance": memory_packet.active_queue_resume_provenance,
+                        "active_queue_resume_confirmation_source": memory_packet.active_queue_resume_confirmation_source,
                         "active_queue_trace_id": memory_packet.active_queue_trace_id,
                         "active_queue_preplanned": memory_packet.active_queue_preplanned,
                     }),
@@ -2260,10 +2262,13 @@ impl AgentRuntime {
         let mut current_queue_done_condition = None;
         let mut last_queue_update_action = None;
         let mut current_queue_resume_provenance = None;
+        let mut current_queue_resume_confirmation_source = None;
         let mut current_queue_trace_id = None;
         let mut current_queue_preplanned = None;
         let mut status_answer_count = 0usize;
         let mut resume_provenance_counts: HashMap<ResumeProvenance, usize> = HashMap::new();
+        let mut resume_confirmation_source_counts: HashMap<ResumeConfirmationSource, usize> =
+            HashMap::new();
         let mut delegation_history: HashMap<TaskStepId, DelegationMemoryEntry> = HashMap::new();
 
         for event in events {
@@ -2293,10 +2298,19 @@ impl AgentRuntime {
                     current_queue_preplanned = Some(*preplanned);
                     last_queue_update_action = Some(queue_update_action.clone());
                     current_queue_resume_provenance = resume_provenance.clone();
+                    current_queue_resume_confirmation_source = resume_provenance
+                        .as_ref()
+                        .and_then(Self::resume_confirmation_source_from_provenance);
                     if *queue_update_action == QueueUpdateAction::Resume
                         && let Some(provenance) = resume_provenance.clone()
                     {
                         *resume_provenance_counts.entry(provenance).or_insert(0) += 1;
+                        if let Some(source) = resume_provenance
+                            .as_ref()
+                            .and_then(Self::resume_confirmation_source_from_provenance)
+                        {
+                            *resume_confirmation_source_counts.entry(source).or_insert(0) += 1;
+                        }
                     }
                     current_queue_goal = Some(goal.clone());
                     current_queue_done_condition = Some(done_condition.clone());
@@ -2449,11 +2463,15 @@ impl AgentRuntime {
             active_queue_done_condition: current_queue_done_condition,
             last_queue_update_action,
             active_queue_resume_provenance: current_queue_resume_provenance,
+            active_queue_resume_confirmation_source: current_queue_resume_confirmation_source,
             active_queue_trace_id: current_queue_trace_id,
             active_queue_preplanned: current_queue_preplanned,
             status_answer_count,
             resume_provenance_history: Self::resume_provenance_history_entries(
                 &resume_provenance_counts,
+            ),
+            resume_confirmation_source_history: Self::resume_confirmation_source_history_entries(
+                &resume_confirmation_source_counts,
             ),
             delegation_history: delegation_history.into_values().collect(),
         }
@@ -2471,6 +2489,36 @@ impl AgentRuntime {
             .collect();
         entries.sort_by(|left, right| {
             format!("{:?}", left.provenance).cmp(&format!("{:?}", right.provenance))
+        });
+        entries
+    }
+
+    fn resume_confirmation_source_from_provenance(
+        provenance: &ResumeProvenance,
+    ) -> Option<ResumeConfirmationSource> {
+        match provenance {
+            ResumeProvenance::LowBudgetStatusFollowUpConfirmation => {
+                Some(ResumeConfirmationSource::LowBudget)
+            }
+            ResumeProvenance::HistoryBasedStatusFollowUpConfirmation => {
+                Some(ResumeConfirmationSource::HistoryBased)
+            }
+            _ => None,
+        }
+    }
+
+    fn resume_confirmation_source_history_entries(
+        counts: &HashMap<ResumeConfirmationSource, usize>,
+    ) -> Vec<ResumeConfirmationSourceHistoryEntry> {
+        let mut entries: Vec<_> = counts
+            .iter()
+            .map(|(source, count)| ResumeConfirmationSourceHistoryEntry {
+                source: source.clone(),
+                count: *count,
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            format!("{:?}", left.source).cmp(&format!("{:?}", right.source))
         });
         entries
     }
@@ -2674,6 +2722,10 @@ impl AgentRuntime {
         let resume_provenance_history = memory_packet
             .as_ref()
             .map_or_else(Vec::new, |packet| packet.resume_provenance_history.clone());
+        let resume_confirmation_source_history =
+            memory_packet.as_ref().map_or_else(Vec::new, |packet| {
+                packet.resume_confirmation_source_history.clone()
+            });
         serde_json::to_string(&PlannerContextPacket {
             request: request.to_string(),
             originating_request: originating_request.map(ToString::to_string),
@@ -2681,6 +2733,7 @@ impl AgentRuntime {
             memory_packet,
             status_answer_count,
             resume_provenance_history,
+            resume_confirmation_source_history,
             remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
             remaining_tool_calls: profile
                 .budget
@@ -3531,6 +3584,12 @@ impl AgentRuntime {
                     .memory_packet
                     .as_ref()
                     .map_or_else(Vec::new, |packet| packet.resume_provenance_history.clone()),
+                resume_confirmation_source_history: context
+                    .memory_packet
+                    .as_ref()
+                    .map_or_else(Vec::new, |packet| {
+                        packet.resume_confirmation_source_history.clone()
+                    }),
                 planner_prompt: context.planner_prompt_for(&input),
             }
         } else {
@@ -6466,8 +6525,8 @@ mod tests {
             AgentRuntime::request_prefers_status_answer_resume_confirmation(
                 "ok",
                 1,
-                &[ResumeProvenanceHistoryEntry {
-                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                &[ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::LowBudget,
                     count: 1,
                 }],
             )
@@ -6477,8 +6536,8 @@ mod tests {
             AgentRuntime::request_prefers_status_answer_resume_confirmation(
                 "ok",
                 1,
-                &[ResumeProvenanceHistoryEntry {
-                    provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                &[ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::HistoryBased,
                     count: 1,
                 }],
             )
@@ -6525,6 +6584,9 @@ mod tests {
                     active_queue_resume_provenance: Some(
                         ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
                     ),
+                    active_queue_resume_confirmation_source: Some(
+                        ResumeConfirmationSource::LowBudget,
+                    ),
                     active_queue_trace_id: None,
                     active_queue_preplanned: Some(false),
                     status_answer_count: 1,
@@ -6532,6 +6594,12 @@ mod tests {
                         provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
                         count: 1,
                     }],
+                    resume_confirmation_source_history: vec![
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::LowBudget,
+                            count: 1,
+                        },
+                    ],
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -6539,6 +6607,10 @@ mod tests {
                 status_answer_count: 1,
                 resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
                     provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::LowBudget,
                     count: 1,
                 }],
                 planner_prompt: "resume context".to_string(),
@@ -6613,6 +6685,9 @@ mod tests {
                     active_queue_resume_provenance: Some(
                         ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                     ),
+                    active_queue_resume_confirmation_source: Some(
+                        ResumeConfirmationSource::HistoryBased,
+                    ),
                     active_queue_trace_id: None,
                     active_queue_preplanned: Some(false),
                     status_answer_count: 1,
@@ -6620,6 +6695,12 @@ mod tests {
                         provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                         count: 1,
                     }],
+                    resume_confirmation_source_history: vec![
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::HistoryBased,
+                            count: 1,
+                        },
+                    ],
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -6627,6 +6708,10 @@ mod tests {
                 status_answer_count: 1,
                 resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
                     provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::HistoryBased,
                     count: 1,
                 }],
                 planner_prompt: "resume context".to_string(),

@@ -12,6 +12,8 @@ use xagents_core::{
     SessionMemoryPacket, SessionSnapshot,
 };
 
+pub use xagents_core::ResumeConfirmationSource;
+
 #[derive(Clone, Debug)]
 pub struct SessionRecord {
     pub session_id: SessionId,
@@ -185,12 +187,6 @@ pub enum PlanningTraceGroupBy {
     PathOutcome,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ResumeConfirmationSource {
-    LowBudget,
-    HistoryBased,
-}
-
 impl ResumedContext {
     #[must_use]
     pub fn planner_prompt_for(&self, request: &str) -> String {
@@ -202,7 +198,7 @@ impl ResumedContext {
             .and_then(|packet| {
                 packet.active_queue.as_ref().map(|queue| {
                     format!(
-                        "trace_id={}; preplanned={:?}; action={:?}; provenance={:?}; goal={}; steps={}",
+                        "trace_id={}; preplanned={:?}; action={:?}; provenance={:?}; confirmation_source={:?}; goal={}; steps={}",
                         packet
                             .active_queue_trace_id
                             .as_ref()
@@ -211,6 +207,7 @@ impl ResumedContext {
                         packet.active_queue_preplanned,
                         packet.last_queue_update_action,
                         packet.active_queue_resume_provenance,
+                        packet.active_queue_resume_confirmation_source,
                         packet.active_queue_goal.as_deref().unwrap_or("none"),
                         queue.steps.len()
                     )
@@ -765,13 +762,15 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             prior_turns_completed,
             status_answer_count,
             resume_provenance_history,
+            resume_confirmation_source_history,
         } => format!(
-            "resumed_input memory_present={} active_events={} prior_turns={} status_answers={} resume_history={}",
+            "resumed_input memory_present={} active_events={} prior_turns={} status_answers={} resume_history={} confirmation_history={}",
             memory_present,
             active_event_count,
             prior_turns_completed,
             status_answer_count,
-            resume_provenance_history.len()
+            resume_provenance_history.len(),
+            resume_confirmation_source_history.len()
         ),
         PlannerObservation::ExternalResult(result) => format!(
             "external_result kind={} tool={} request={} result={}",
@@ -2068,6 +2067,7 @@ mod tests {
                         prior_turns_completed: 2,
                         status_answer_count: 1,
                         resume_provenance_history: vec![],
+                        resume_confirmation_source_history: vec![],
                     },
                     control_plane_budget: test_control_plane_budget(),
                 },
@@ -2144,6 +2144,7 @@ mod tests {
                         prior_turns_completed: 3,
                         status_answer_count: 2,
                         resume_provenance_history: vec![],
+                        resume_confirmation_source_history: vec![],
                     },
                     control_plane_budget: test_control_plane_budget(),
                 },
