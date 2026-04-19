@@ -291,6 +291,13 @@ pub enum QueueUpdateAction {
     Stop,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ResumeProvenance {
+    ExplicitContinue,
+    LowBudgetPreplannedWrapUp,
+    LowBudgetStatusFollowUpConfirmation,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelFollowUpDirective {
     pub action: QueueUpdateAction,
@@ -386,6 +393,8 @@ pub struct SessionMemoryPacket {
     pub active_queue_done_condition: Option<String>,
     #[serde(default)]
     pub last_queue_update_action: Option<QueueUpdateAction>,
+    #[serde(default)]
+    pub active_queue_resume_provenance: Option<ResumeProvenance>,
     #[serde(default)]
     pub active_queue_trace_id: Option<PlanningTraceId>,
     #[serde(default)]
@@ -655,6 +664,8 @@ pub enum ExecutionEvent {
         turn_index: u32,
         preplanned: bool,
         queue_update_action: QueueUpdateAction,
+        #[serde(default)]
+        resume_provenance: Option<ResumeProvenance>,
         queue: TaskQueue,
         goal: String,
         done_condition: String,
@@ -1080,6 +1091,7 @@ mod tests {
                 active_queue_goal: Some("inspect workspace".to_string()),
                 active_queue_done_condition: Some("queue exhausted".to_string()),
                 last_queue_update_action: Some(QueueUpdateAction::Replace),
+                active_queue_resume_provenance: None,
                 active_queue_trace_id: Some(PlanningTraceId("trace-1".to_string())),
                 active_queue_preplanned: Some(false),
                 status_answer_count: 1,

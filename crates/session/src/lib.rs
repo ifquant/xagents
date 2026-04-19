@@ -186,7 +186,7 @@ impl ResumedContext {
             .and_then(|packet| {
                 packet.active_queue.as_ref().map(|queue| {
                     format!(
-                        "trace_id={}; preplanned={:?}; action={:?}; goal={}; steps={}",
+                        "trace_id={}; preplanned={:?}; action={:?}; provenance={:?}; goal={}; steps={}",
                         packet
                             .active_queue_trace_id
                             .as_ref()
@@ -194,6 +194,7 @@ impl ResumedContext {
                             .unwrap_or("none"),
                         packet.active_queue_preplanned,
                         packet.last_queue_update_action,
+                        packet.active_queue_resume_provenance,
                         packet.active_queue_goal.as_deref().unwrap_or("none"),
                         queue.steps.len()
                     )
@@ -537,6 +538,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
         ),
         ExecutionEvent::TaskQueueRecorded {
             queue_update_action,
+            resume_provenance,
             queue,
             goal,
             done_condition,
@@ -556,7 +558,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             },
             "TaskQueueRecorded",
             format!(
-                "action={queue_update_action:?} goal={} steps={} done_condition={}",
+                "action={queue_update_action:?} provenance={resume_provenance:?} goal={} steps={} done_condition={}",
                 preview_text(goal),
                 queue.steps.len(),
                 preview_text(done_condition)
@@ -1589,8 +1591,8 @@ mod tests {
     use tempfile::tempdir;
     use xagents_core::{
         AgentId, AgentRole, ExecutionState, PlanDecision, PlannerObservation, QueueUpdateAction,
-        TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, ToolCall,
-        ToolCallId,
+        ResumeProvenance, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+        ToolCall, ToolCallId,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -1840,6 +1842,7 @@ mod tests {
                     turn_index: 1,
                     preplanned: false,
                     queue_update_action: QueueUpdateAction::Replace,
+                    resume_provenance: None,
                     queue: TaskQueue {
                         steps: vec![TaskStep {
                             id: TaskStepId::new(),
@@ -1991,6 +1994,7 @@ mod tests {
                     turn_index: 3,
                     preplanned: true,
                     queue_update_action: QueueUpdateAction::Resume,
+                    resume_provenance: Some(ResumeProvenance::ExplicitContinue),
                     queue: TaskQueue {
                         steps: vec![TaskStep {
                             id: TaskStepId("step-1".to_string()),
@@ -2029,6 +2033,11 @@ mod tests {
         assert_eq!(nodes[0].kind, PlanningTraceNodeKind::PreparedResumeObserve);
         assert_eq!(nodes[1].kind, PlanningTraceNodeKind::PreparedResumePlan);
         assert!(nodes[1].summary.contains("action=Resume"));
+        assert!(
+            nodes[1]
+                .summary
+                .contains("provenance=Some(ExplicitContinue)")
+        );
 
         let summary = PlanningTraceSummary::from_trace(&trace);
         assert_eq!(summary.resume_count, 1);

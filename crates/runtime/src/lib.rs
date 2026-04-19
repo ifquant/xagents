@@ -19,10 +19,10 @@ use xagents_core::{
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
     ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
-    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, WorkerSpawnStrategy,
+    ResumeProvenance, ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket,
+    SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
+    TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind,
+    ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -138,6 +138,7 @@ struct CoordinatorDecision {
     planner_artifact: Option<PlanningArtifact>,
     planning_trace_id: Option<PlanningTraceId>,
     queue_update_action: Option<QueueUpdateAction>,
+    resume_provenance: Option<ResumeProvenance>,
     control_plane_budget: ControlPlaneBudgetSnapshot,
     preplanned: bool,
     consumed_planner_round: bool,
@@ -931,6 +932,7 @@ impl AgentRuntime {
                     planner_artifact: routed,
                     planning_trace_id,
                     queue_update_action: Some(QueueUpdateAction::Replace),
+                    resume_provenance: None,
                     control_plane_budget,
                     preplanned: false,
                     consumed_planner_round: true,
@@ -963,6 +965,7 @@ impl AgentRuntime {
                         planner_artifact: None,
                         planning_trace_id: None,
                         queue_update_action: None,
+                        resume_provenance: None,
                         control_plane_budget,
                         preplanned: false,
                         consumed_planner_round: false,
@@ -994,6 +997,13 @@ impl AgentRuntime {
                         .clone()
                         .or_else(|| memory_packet.session_goal.clone())
                         .unwrap_or_else(|| turn.prompt.clone());
+                    let resume_provenance = if low_budget_status_resume_confirmation {
+                        Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
+                    } else if low_budget_preplanned_wrap_up {
+                        Some(ResumeProvenance::LowBudgetPreplannedWrapUp)
+                    } else {
+                        Some(ResumeProvenance::ExplicitContinue)
+                    };
                     return Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &turn.prompt,
@@ -1010,6 +1020,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Resume),
+                        resume_provenance,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: memory_packet.active_queue_preplanned.unwrap_or(false),
                         consumed_planner_round: false,
@@ -1081,6 +1092,7 @@ impl AgentRuntime {
                     planner_artifact: routed,
                     planning_trace_id,
                     queue_update_action: Some(QueueUpdateAction::Replace),
+                    resume_provenance: None,
                     control_plane_budget,
                     preplanned: false,
                     consumed_planner_round: true,
@@ -1114,6 +1126,7 @@ impl AgentRuntime {
                             planner_artifact: None,
                             planning_trace_id: None,
                             queue_update_action: None,
+                            resume_provenance: None,
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
                             consumed_planner_round: false,
@@ -1166,6 +1179,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1194,6 +1208,7 @@ impl AgentRuntime {
                         planner_artifact: None,
                         planning_trace_id: None,
                         queue_update_action: None,
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: false,
@@ -1245,6 +1260,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1297,6 +1313,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1365,6 +1382,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(queue_update_action),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1416,6 +1434,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1451,6 +1470,7 @@ impl AgentRuntime {
                             planner_artifact: None,
                             planning_trace_id: None,
                             queue_update_action: None,
+                            resume_provenance: None,
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
                             consumed_planner_round: false,
@@ -1506,6 +1526,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1541,6 +1562,7 @@ impl AgentRuntime {
                             planner_artifact: None,
                             planning_trace_id: None,
                             queue_update_action: None,
+                            resume_provenance: None,
                             control_plane_budget: control_plane_budget.clone(),
                             preplanned: false,
                             consumed_planner_round: false,
@@ -1596,6 +1618,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1656,6 +1679,7 @@ impl AgentRuntime {
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
                         queue_update_action: Some(QueueUpdateAction::Replace),
+                        resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
                         consumed_planner_round: true,
@@ -1712,6 +1736,7 @@ impl AgentRuntime {
                     planner_artifact: Some(artifact),
                     planning_trace_id: Some(planning_trace_id),
                     queue_update_action: Some(directive.action.clone()),
+                    resume_provenance: None,
                     control_plane_budget: control_plane_budget.clone(),
                     preplanned: false,
                     consumed_planner_round: false,
@@ -2041,6 +2066,7 @@ impl AgentRuntime {
                         "kind": "resume-active-queue",
                         "request": request,
                         "last_queue_update_action": memory_packet.last_queue_update_action,
+                        "active_queue_resume_provenance": memory_packet.active_queue_resume_provenance,
                         "active_queue_trace_id": memory_packet.active_queue_trace_id,
                         "active_queue_preplanned": memory_packet.active_queue_preplanned,
                     }),
@@ -2190,6 +2216,7 @@ impl AgentRuntime {
         let mut current_queue_goal = None;
         let mut current_queue_done_condition = None;
         let mut last_queue_update_action = None;
+        let mut current_queue_resume_provenance = None;
         let mut current_queue_trace_id = None;
         let mut current_queue_preplanned = None;
         let mut status_answer_count = 0usize;
@@ -2212,6 +2239,7 @@ impl AgentRuntime {
                     trace_id,
                     preplanned,
                     queue_update_action,
+                    resume_provenance,
                     queue,
                     goal,
                     done_condition,
@@ -2220,6 +2248,7 @@ impl AgentRuntime {
                     current_queue_trace_id = trace_id.clone();
                     current_queue_preplanned = Some(*preplanned);
                     last_queue_update_action = Some(queue_update_action.clone());
+                    current_queue_resume_provenance = resume_provenance.clone();
                     current_queue_goal = Some(goal.clone());
                     current_queue_done_condition = Some(done_condition.clone());
                     match queue_update_action {
@@ -2370,6 +2399,7 @@ impl AgentRuntime {
             active_queue_goal: current_queue_goal,
             active_queue_done_condition: current_queue_done_condition,
             last_queue_update_action,
+            active_queue_resume_provenance: current_queue_resume_provenance,
             active_queue_trace_id: current_queue_trace_id,
             active_queue_preplanned: current_queue_preplanned,
             status_answer_count,
@@ -3282,6 +3312,7 @@ impl AgentRuntime {
                         .queue_update_action
                         .clone()
                         .unwrap_or(QueueUpdateAction::Replace),
+                    resume_provenance: decision.resume_provenance.clone(),
                     queue: planning_artifact.queue.clone(),
                     goal: planning_artifact.goal.clone(),
                     done_condition: planning_artifact.done_condition.clone(),
@@ -6055,6 +6086,7 @@ mod tests {
                 if instruction == "shell:printf 'wrong resumed planner route\\n'"
                     && reason.contains("route resumed request via planner")
         )));
+
     }
 
     #[tokio::test]
@@ -6257,6 +6289,7 @@ mod tests {
                 if instruction == "shell:printf 'wrong resumed planner route\\n'"
                     && reason.contains("route resumed request via planner")
         )));
+
     }
 
     #[tokio::test]
@@ -6335,6 +6368,18 @@ mod tests {
                 if instruction == "shell:printf 'wrong resumed planner route\\n'"
                     && reason.contains("route resumed request via planner")
         )));
+
+        let context = runtime
+            .resume_context(&first.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.clone().expect("memory packet");
+        assert_eq!(
+            packet.active_queue_resume_provenance,
+            Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
+        );
+        let planner_prompt = context.planner_prompt_for("continue");
+        assert!(planner_prompt.contains("provenance=Some(LowBudgetStatusFollowUpConfirmation)"));
     }
 
     #[tokio::test]

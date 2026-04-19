@@ -224,8 +224,9 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 这类 resumed status-check，以及 direct resume unfinished queue 这类“不消耗 planner round 的恢复回合”，现在也会显式写进 coordinator 事件协议：`CoordinatorObservationRecorded`、`PlannerDecisionRecorded`、`CoordinatorPlanned` 都会带 `non_consuming_resumed`
 - 如果这条 unfinished queue 原本来自 `preplanned` control-path continuation，direct resume 现在会继续把它当成 prepared continuation 落盘，而不是在恢复时退化回普通 coordinator planning
 - direct resume 产生的 `TaskQueueRecorded` 现在会显式使用 `QueueUpdateAction::Resume`，不再把“继续旧 queue”伪装成一次新的 `Replace`
+- 对于 `QueueUpdateAction::Resume`，事件和 memory 现在还会显式带 `ResumeProvenance`，区分这是显式 `continue/resume`、low-budget preplanned wrap-up，还是“status-check 之后的确认继续”
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
-- `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，trace summary 也会记录 `resume_count`
+- `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，并在 summary 里直接显示 `ResumeProvenance`；trace summary 也会记录 `resume_count`
 - 对于不带 queue update 的 resumed status-check，trace 现在也会直接显示成 `resume-observe` / `prepared-resume-observe`，而不是继续混在普通 `observe` 里
 - `PlannerDecisionRecorded` 现在还会显式区分这次 decision 是否真的消耗了一轮 planner budget；direct resume 和 model follow-up 这类“有 artifact 但没走 planner router”的决策不会再污染后续 control-plane 预算
 - `PlanningTraceSummary` 和跨 session aggregate 现在也会记录 `planner_rounds_consumed`，所以 trace 列表和全局搜索都能直接看出哪些 traces 真正花掉了 planner budget
