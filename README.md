@@ -220,6 +220,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 如果这条 unfinished queue 来自 `preplanned` control-path continuation，而且 planner budget 已经很低，像 `finish it` / `wrap up` / `收尾` 这类低信息量收尾请求也会直接续跑 active queue，避免恢复时再白白消耗一轮 planner
 - 恢复后的 `status-check` 类请求（如 `what next`、`what should we do next`、`当前状态`）现在会优先直接用 resumed planner prompt 里的 `SessionMemoryPacket` 和 queue 线索生成状态答复，不再默认调用 model provider；它仍然不会误触发 queue 续跑或再消耗一轮 planner routing
 - 当 session memory 已经记录过 status answer 时，恢复后的模糊追问（如 `then what`、`然后呢`、`下一步呢`）也会直接走这条 memory-based status path，而不是重新触发 planner/model
+- 如果 session memory 已经记录过 status answer，而且 planner budget 已经很低，恢复后的低信息量确认词（如 `go ahead`、`continue then`、`那就继续`）现在也会直接续跑 unfinished queue，而不是再为这种“看完状态后确认继续”的请求白白走一轮 planner
 - 这类 resumed status-check，以及 direct resume unfinished queue 这类“不消耗 planner round 的恢复回合”，现在也会显式写进 coordinator 事件协议：`CoordinatorObservationRecorded`、`PlannerDecisionRecorded`、`CoordinatorPlanned` 都会带 `non_consuming_resumed`
 - 如果这条 unfinished queue 原本来自 `preplanned` control-path continuation，direct resume 现在会继续把它当成 prepared continuation 落盘，而不是在恢复时退化回普通 coordinator planning
 - direct resume 产生的 `TaskQueueRecorded` 现在会显式使用 `QueueUpdateAction::Resume`，不再把“继续旧 queue”伪装成一次新的 `Replace`
@@ -606,6 +607,8 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget、worker timeout、critic mode 和显式 `control_plane_budget`。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
 
 这个 packet 现在还会显式带上 `status_answer_count`，而且 `PlannerObservation::ResumedInput` 自身也会携带同名字段，不再要求 planner 或 replay 逻辑自己去解析 `memory_packet` 才知道“这个 resumed session 已经连续答过几次状态问题”。built-in `model-backed` planner 也会直接消费这条恢复观察信号：当 observation 是 `ResumedInput`，且已经出现过 status answer 时，像 `then what` / `what now` 这类模糊追问会被保守地识别成“继续状态 follow-up”，而不是再被当成新的执行请求。
+
+runtime 侧现在也开始利用这条信号做更窄的 low-budget continuation：如果用户刚通过 resumed status-check 看过当前进度，然后在 planner budget 已经很低的情况下只回一句 `go ahead` / `continue then` / `那就继续` 之类的确认词，runtime 会把它当成“按刚才那条状态说明继续执行”，直接恢复 active queue，而不是再让 planner 为这类低信息量确认词做一次重解释。
 
 planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue-aware `PlanningArtifact`：里面会带主决策、`TaskQueue`、goal、done_condition 和 replan_reason。当前 runtime 仍保持线性执行，每轮只消费 queue 里的一个 step，但事件流已经会显式落盘：
 
