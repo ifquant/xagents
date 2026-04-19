@@ -56,6 +56,7 @@ pub enum PlanningTraceNodeKind {
     PreparedResumeObserve,
     Plan,
     ResumePlan,
+    ResumeAppendPlan,
     PreparedPlan,
     PreparedResumePlan,
     StepStart,
@@ -489,6 +490,8 @@ impl PlanningTraceSummary {
             ExecutionEvent::TaskQueueRecorded {
                 queue_update_action,
                 resume_provenance,
+                resume_confirmation_source,
+                plan_control_kind,
                 ..
             } => {
                 if *queue_update_action == QueueUpdateAction::Resume {
@@ -498,6 +501,27 @@ impl PlanningTraceSummary {
                         Self::confirmation_source_from_resume_provenance(
                             resume_provenance.as_ref(),
                         );
+                } else if *queue_update_action == QueueUpdateAction::Append
+                    && matches!(
+                        plan_control_kind,
+                        Some(
+                            PlanControlKind::ResumedResumeConfirmationFollowUp
+                                | PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+                                | PlanControlKind::ResumedHistoryConfirmationFollowUp
+                        )
+                    )
+                {
+                    if self.plan_control_kind.is_none() {
+                        self.plan_control_kind = plan_control_kind.clone();
+                    }
+                    if self.resume_confirmation_source.is_none() {
+                        self.resume_confirmation_source =
+                            resume_confirmation_source.clone().or_else(|| {
+                                Self::confirmation_source_from_resume_provenance(
+                                    resume_provenance.as_ref(),
+                                )
+                            });
+                    }
                 }
             }
             ExecutionEvent::ToolCallCompleted { .. } => {
@@ -640,6 +664,8 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
         ExecutionEvent::TaskQueueRecorded {
             queue_update_action,
             resume_provenance,
+            resume_confirmation_source,
+            plan_control_kind,
             queue,
             goal,
             done_condition,
@@ -652,6 +678,17 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
                 } else {
                     PlanningTraceNodeKind::ResumePlan
                 }
+            } else if *queue_update_action == QueueUpdateAction::Append
+                && matches!(
+                    plan_control_kind,
+                    Some(
+                        PlanControlKind::ResumedResumeConfirmationFollowUp
+                            | PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+                            | PlanControlKind::ResumedHistoryConfirmationFollowUp
+                    )
+                )
+            {
+                PlanningTraceNodeKind::ResumeAppendPlan
             } else if *preplanned {
                 PlanningTraceNodeKind::PreparedPlan
             } else {
@@ -659,7 +696,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             },
             "TaskQueueRecorded",
             format!(
-                "action={queue_update_action:?} provenance={resume_provenance:?} goal={} steps={} done_condition={}",
+                "action={queue_update_action:?} provenance={resume_provenance:?} confirmation_source={resume_confirmation_source:?} plan_control_kind={plan_control_kind:?} goal={} steps={} done_condition={}",
                 preview_text(goal),
                 queue.steps.len(),
                 preview_text(done_condition)
@@ -2169,6 +2206,8 @@ mod tests {
                     preplanned: false,
                     queue_update_action: QueueUpdateAction::Replace,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
+                    plan_control_kind: None,
                     queue: TaskQueue {
                         steps: vec![TaskStep {
                             id: TaskStepId::new(),
@@ -2327,6 +2366,8 @@ mod tests {
                     preplanned: true,
                     queue_update_action: QueueUpdateAction::Resume,
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
+                    resume_confirmation_source: None,
+                    plan_control_kind: None,
                     queue: TaskQueue {
                         steps: vec![TaskStep {
                             id: TaskStepId("step-1".to_string()),
@@ -2374,6 +2415,53 @@ mod tests {
         let summary = PlanningTraceSummary::from_trace(&trace);
         assert_eq!(summary.resume_count, 1);
         assert_eq!(summary.planner_rounds_consumed, 0);
+    }
+
+    #[test]
+    fn planning_trace_nodes_expose_resumed_append_queue_nodes() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![ExecutionEvent::TaskQueueRecorded {
+                trace_id: Some(trace_id.clone()),
+                turn_index: 4,
+                preplanned: false,
+                queue_update_action: QueueUpdateAction::Append,
+                resume_provenance: None,
+                resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                queue: TaskQueue {
+                    steps: vec![TaskStep {
+                        id: TaskStepId("step-1".to_string()),
+                        kind: TaskStepKind::Model,
+                        instruction: "finish resumed queue while preserving continuation context"
+                            .to_string(),
+                        status: TaskStepStatus::Planned,
+                        delegatable: false,
+                    }],
+                },
+                goal: "resume unfinished work".to_string(),
+                done_condition: "queue exhausted".to_string(),
+                replan_reason: "append resumed confirmation follow-up".to_string(),
+            }],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let nodes = trace.nodes();
+
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::ResumeAppendPlan);
+        assert!(
+            nodes[0]
+                .summary
+                .contains("plan_control_kind=Some(ResumedResumeConfirmationFollowUp)")
+        );
     }
 
     #[test]
@@ -4093,6 +4181,8 @@ mod tests {
                     preplanned: false,
                     queue_update_action: QueueUpdateAction::Resume,
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
+                    resume_confirmation_source: None,
+                    plan_control_kind: None,
                     queue: TaskQueue { steps: vec![] },
                     goal: "resume baseline".to_string(),
                     done_condition: "done".to_string(),
@@ -4151,6 +4241,8 @@ mod tests {
                     preplanned: false,
                     queue_update_action: QueueUpdateAction::Resume,
                     resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+                    resume_confirmation_source: None,
+                    plan_control_kind: None,
                     queue: TaskQueue { steps: vec![] },
                     goal: "resume current".to_string(),
                     done_condition: "done".to_string(),

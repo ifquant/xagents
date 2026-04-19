@@ -757,6 +757,10 @@ pub enum ExecutionEvent {
         queue_update_action: QueueUpdateAction,
         #[serde(default)]
         resume_provenance: Option<ResumeProvenance>,
+        #[serde(default)]
+        resume_confirmation_source: Option<ResumeConfirmationSource>,
+        #[serde(default)]
+        plan_control_kind: Option<PlanControlKind>,
         queue: TaskQueue,
         goal: String,
         done_condition: String,

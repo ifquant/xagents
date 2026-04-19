@@ -652,6 +652,7 @@ fn format_trace_node_kind(kind: PlanningTraceNodeKind) -> &'static str {
         PlanningTraceNodeKind::PreparedResumeObserve => "prepared-resume-observe",
         PlanningTraceNodeKind::Plan => "plan",
         PlanningTraceNodeKind::ResumePlan => "resume-plan",
+        PlanningTraceNodeKind::ResumeAppendPlan => "resume-append-plan",
         PlanningTraceNodeKind::PreparedPlan => "prepared-plan",
         PlanningTraceNodeKind::PreparedResumePlan => "prepared-resume-plan",
         PlanningTraceNodeKind::StepStart => "step-start",

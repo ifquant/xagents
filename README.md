@@ -235,6 +235,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 更进一步，frontloaded resumed confirmation 现在也不再只按 dominant pattern 的 `source` 决策；如果 dominant pattern 已经明确到 `ResumedResumeConfirmationFollowUp` 这种 low-budget 侧的具体 `control_kind`，planner/runtime 会把这个 typed control kind 保留下来，而不是前置时又统一压回 `ResumedLowBudgetConfirmationFollowUp`
 - 与此同时，这两个 low-budget 侧的 typed control kind 也不再共用完全相同的 frontloaded follow-up goal：`ResumedResumeConfirmationFollowUp` 会显式强调“保留 continuation context 后再收尾”，而基础的 `ResumedLowBudgetConfirmationFollowUp` 仍保持更通用的 low-budget 收尾语义
 - 这条分化现在也进入了 queue action：基础的 `ResumedLowBudgetConfirmationFollowUp` 仍然走 `Replace` 型 frontload，而强调 continuation context 的 `ResumedResumeConfirmationFollowUp` 会改走 `Append`，把确认式收尾接回现有上下文，而不是覆盖掉它
+- 为了让这类 `Append` 型 resumed confirmation 不再和普通 append merge 混在一起，`TaskQueueRecorded` 现在也会显式带上 resumed-confirmation 的 typed metadata，session trace 则会把它显示成单独的 `resume-append-plan`
 - `PlanningTraceSummary`、trace query 和 aggregate 现在也会把这条 dominant pattern 当成正式分析维度：可以直接按 dominant source / dominant control kind 过滤，也可以用 `dominant-resume-confirmation-pattern` 做 group-by，而不必再把 source history 和 control history 手工 join 一遍
 - 在此基础上，`trace-search` 现在还支持 `path + dominant_resume_confirmation_pattern` 和 `outcome + dominant_resume_confirmation_pattern` 复合分组，所以 dominant pattern 不再只是“最终解释结果”的单维统计，也能直接和执行路径、收尾结果一起做跨 session 聚合
 - 这条分析轴现在也补成了三维：`path + outcome + dominant_resume_confirmation_pattern` 可以直接聚合“哪类 dominant resumed-confirmation pattern，最终沿哪条执行路径，落成什么收尾结果”，不需要再手工拼两次 grouped query

@@ -3675,6 +3675,16 @@ impl AgentRuntime {
                         .clone()
                         .unwrap_or(QueueUpdateAction::Replace),
                     resume_provenance: decision.resume_provenance.clone(),
+                    resume_confirmation_source: planning_artifact
+                        .decision
+                        .control
+                        .as_ref()
+                        .and_then(|control| control.confirmation_source.clone()),
+                    plan_control_kind: planning_artifact
+                        .decision
+                        .control
+                        .as_ref()
+                        .map(|control| control.kind.clone()),
                     queue: planning_artifact.queue.clone(),
                     goal: planning_artifact.goal.clone(),
                     done_condition: planning_artifact.done_condition.clone(),
@@ -9575,6 +9585,8 @@ mod tests {
                 preplanned: false,
                 queue_update_action: QueueUpdateAction::Resume,
                 resume_provenance: None,
+                resume_confirmation_source: None,
+                plan_control_kind: None,
                 queue: artifact.queue.clone(),
                 goal: artifact.goal.clone(),
                 done_condition: artifact.done_condition.clone(),
