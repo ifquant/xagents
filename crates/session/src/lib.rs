@@ -178,6 +178,7 @@ pub struct PlanningTraceAggregateStats {
     pub status_answer_traces: usize,
     pub resumed_append_total: usize,
     pub resumed_append_traces: usize,
+    pub resumed_append_state_counts: BTreeMap<String, usize>,
     pub resume_provenance_counts: BTreeMap<String, usize>,
     pub resume_confirmation_source_counts: BTreeMap<String, usize>,
     pub dominant_resume_confirmation_pattern_counts: BTreeMap<String, usize>,
@@ -191,6 +192,7 @@ pub struct PlanningTraceAggregateStats {
 pub struct PlanningTraceAggregateComparison {
     pub plan_control_kind_deltas: BTreeMap<String, isize>,
     pub baseline_stats: PlanningTraceAggregateStats,
+    pub resumed_append_state_deltas: BTreeMap<String, isize>,
     pub resume_provenance_deltas: BTreeMap<String, isize>,
     pub resume_confirmation_source_deltas: BTreeMap<String, isize>,
     pub dominant_resume_confirmation_pattern_deltas: BTreeMap<String, isize>,
@@ -1218,6 +1220,10 @@ impl FileSessionStore {
                     &stats.plan_control_kind_counts,
                     &baseline_stats.plan_control_kind_counts,
                 ),
+                resumed_append_state_deltas: diff_count_maps(
+                    &stats.resumed_append_state_counts,
+                    &baseline_stats.resumed_append_state_counts,
+                ),
                 resume_provenance_deltas: diff_count_maps(
                     &stats.resume_provenance_counts,
                     &baseline_stats.resume_provenance_counts,
@@ -1760,6 +1766,7 @@ fn aggregate_trace_stats(
     let mut status_answer_traces = 0;
     let mut resumed_append_total = 0;
     let mut resumed_append_traces = 0;
+    let mut resumed_append_state_counts = BTreeMap::new();
 
     for trace in traces {
         planner_rounds_consumed_total += trace.trace.planner_rounds_consumed;
@@ -1778,6 +1785,10 @@ fn aggregate_trace_stats(
         if trace.trace.resumed_append_count > 0 {
             resumed_append_traces += 1;
         }
+        let resumed_append_state = resumed_append_state_key(trace.trace.resumed_append_count);
+        *resumed_append_state_counts
+            .entry(resumed_append_state.to_string())
+            .or_insert(0) += 1;
         if let Some(resume_provenance) = &trace.trace.resume_provenance {
             let key = format!("{resume_provenance:?}");
             *resume_provenance_counts.entry(key).or_insert(0) += 1;
@@ -1921,6 +1932,8 @@ fn aggregate_trace_stats(
 
     let plan_control_kind_counts =
         maybe_limit_count_map(plan_control_kind_counts, query.top_groups_limit);
+    let resumed_append_state_counts =
+        maybe_limit_count_map(resumed_append_state_counts, query.top_groups_limit);
     let resume_provenance_counts =
         maybe_limit_count_map(resume_provenance_counts, query.top_groups_limit);
     let resume_confirmation_source_counts =
@@ -1947,6 +1960,7 @@ fn aggregate_trace_stats(
         status_answer_traces,
         resumed_append_total,
         resumed_append_traces,
+        resumed_append_state_counts,
         resume_provenance_counts,
         resume_confirmation_source_counts,
         dominant_resume_confirmation_pattern_counts,
@@ -4572,6 +4586,18 @@ mod tests {
                 .get("LowBudget"),
             Some(&1)
         );
+        assert_eq!(
+            comparison
+                .baseline_stats
+                .resumed_append_state_counts
+                .get("none"),
+            Some(&1)
+        );
+        assert_eq!(
+            comparison.resumed_append_state_deltas.get("none"),
+            Some(&0)
+        );
+        assert_eq!(comparison.resumed_append_state_deltas.get("single"), None);
         assert_eq!(comparison.path_deltas.get("action"), Some(&1));
         assert_eq!(comparison.path_deltas.get("knowledge"), Some(&-1));
         assert_eq!(comparison.grouped_deltas.get("path:action"), Some(&1));
@@ -6131,6 +6157,14 @@ mod tests {
         assert_eq!(result.total, 2);
         assert_eq!(result.stats.resumed_append_total, 3);
         assert_eq!(result.stats.resumed_append_traces, 2);
+        assert_eq!(
+            result.stats.resumed_append_state_counts.get("single"),
+            Some(&1)
+        );
+        assert_eq!(
+            result.stats.resumed_append_state_counts.get("multiple"),
+            Some(&1)
+        );
         assert_eq!(result.traces[0].trace.trace_id.0, "trace-high");
         assert_eq!(result.traces[0].trace.resumed_append_count, 2);
         assert_eq!(result.traces[1].trace.trace_id.0, "trace-low");

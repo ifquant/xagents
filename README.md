@@ -537,6 +537,12 @@ xagents trace-search --group-by resumed-append-state
 xagents trace-search --group-by path-outcome-resumed-append-state
 ```
 
+同时，这组状态现在也已经进入 aggregate/comparison 主路径，会像其他正式分析维度一样给出：
+
+- `stats_resumed_append_state_<state>`
+- `baseline_stats_resumed_append_state_<state>`
+- `delta_resumed_append_state_<state>`
+
 如果你只想看某个时间窗口内的 trace，可以直接用纳秒时间戳过滤：
 
 ```bash

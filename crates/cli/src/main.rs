@@ -567,6 +567,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         "stats_resumed_append_traces={}",
         result.stats.resumed_append_traces
     );
+    for (state, count) in &result.stats.resumed_append_state_counts {
+        println!("stats_resumed_append_state_{state}={count}");
+    }
     for (provenance, count) in &result.stats.resume_provenance_counts {
         println!("stats_resume_provenance_{provenance}={count}");
     }
@@ -623,6 +626,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
             "baseline_stats_resumed_append_traces={}",
             comparison.baseline_stats.resumed_append_traces
         );
+        for (state, count) in &comparison.baseline_stats.resumed_append_state_counts {
+            println!("baseline_stats_resumed_append_state_{state}={count}");
+        }
         for (provenance, count) in &comparison.baseline_stats.resume_provenance_counts {
             println!("baseline_stats_resume_provenance_{provenance}={count}");
         }
@@ -655,6 +661,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (kind, delta) in &comparison.plan_control_kind_deltas {
             println!("delta_plan_control_kind_{kind}={delta}");
+        }
+        for (state, delta) in &comparison.resumed_append_state_deltas {
+            println!("delta_resumed_append_state_{state}={delta}");
         }
         for (source, delta) in &comparison.resume_confirmation_source_deltas {
             println!("delta_resume_confirmation_source_{source}={delta}");
