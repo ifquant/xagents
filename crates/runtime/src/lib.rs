@@ -982,6 +982,16 @@ impl AgentRuntime {
                             && memory_packet.active_queue_preplanned.unwrap_or(false)
                             && Self::request_prefers_preplanned_queue_wrap_up(&turn.prompt)
                     });
+                let history_based_status_resume_confirmation =
+                    Self::request_prefers_status_answer_resume_confirmation(
+                        &turn.prompt,
+                        *status_answer_count,
+                        resume_provenance_history,
+                    ) && resume_provenance_history.iter().any(|entry| {
+                        entry.provenance
+                            == ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+                            && entry.count > 0
+                    });
                 let low_budget_status_resume_confirmation =
                     control_plane_budget.remaining_planner_rounds <= 1
                         && Self::request_prefers_status_answer_resume_confirmation(
@@ -991,6 +1001,7 @@ impl AgentRuntime {
                         );
                 if let Some(memory_packet) = memory_packet
                     && (Self::request_prefers_resume_queue(&turn.prompt)
+                        || history_based_status_resume_confirmation
                         || low_budget_preplanned_wrap_up
                         || low_budget_status_resume_confirmation)
                     && let Some((artifact, restored_trace_id)) =
@@ -1002,7 +1013,11 @@ impl AgentRuntime {
                         .clone()
                         .or_else(|| memory_packet.session_goal.clone())
                         .unwrap_or_else(|| turn.prompt.clone());
-                    let resume_provenance = if low_budget_status_resume_confirmation {
+                    let resume_provenance = if history_based_status_resume_confirmation
+                        && !low_budget_status_resume_confirmation
+                    {
+                        Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation)
+                    } else if low_budget_status_resume_confirmation {
                         Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
                     } else if low_budget_preplanned_wrap_up {
                         Some(ResumeProvenance::LowBudgetPreplannedWrapUp)
@@ -1019,7 +1034,7 @@ impl AgentRuntime {
                             Some(*active_event_count),
                         ),
                         reason: format!(
-                            "resume unfinished queue directly from session memory; active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}, low_budget_preplanned_wrap_up={low_budget_preplanned_wrap_up}, low_budget_status_resume_confirmation={low_budget_status_resume_confirmation}"
+                            "resume unfinished queue directly from session memory; active_event_count={active_event_count}, prior_turns_completed={prior_turns_completed}, history_based_status_resume_confirmation={history_based_status_resume_confirmation}, low_budget_preplanned_wrap_up={low_budget_preplanned_wrap_up}, low_budget_status_resume_confirmation={low_budget_status_resume_confirmation}"
                         ),
                         planner_request: Some(turn.prompt.clone()),
                         planner_artifact: Some(artifact),
@@ -6452,6 +6467,83 @@ mod tests {
             1,
             &[],
         ));
+    }
+
+    #[tokio::test]
+    async fn history_based_status_confirmation_can_resume_without_low_budget() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let profile = AgentProfile::coding_default();
+        let turn = CoordinatorTurn {
+            prompt: "ok".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: Some(SessionMemoryPacket {
+                    session_goal: Some("resume guarded queue".to_string()),
+                    completed_steps: vec!["step one".to_string()],
+                    open_steps: vec!["shell:printf 'step two\\n'".to_string()],
+                    important_outputs: vec![],
+                    tool_findings: vec![],
+                    critic_findings: vec![],
+                    pending_questions: vec![],
+                    last_user_intent: Some("run a guarded queue".to_string()),
+                    active_queue: Some(TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'step two\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    }),
+                    active_queue_goal: Some("resume guarded queue".to_string()),
+                    active_queue_done_condition: Some("queue exhausted".to_string()),
+                    last_queue_update_action: Some(QueueUpdateAction::Resume),
+                    active_queue_resume_provenance: Some(
+                        ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    ),
+                    active_queue_trace_id: None,
+                    active_queue_preplanned: Some(false),
+                    status_answer_count: 1,
+                    resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                        provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 1,
+                    }],
+                    delegation_history: vec![],
+                }),
+                active_event_count: 4,
+                prior_turns_completed: 2,
+                status_answer_count: 1,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(!decision.consumed_planner_round);
+        assert!(decision.non_consuming_resumed);
+        assert_eq!(decision.queue_update_action, Some(QueueUpdateAction::Resume));
+        assert_eq!(
+            decision.resume_provenance,
+            Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation)
+        );
+        assert!(decision
+            .reason
+            .contains("history_based_status_resume_confirmation=true"));
     }
 
     #[tokio::test]

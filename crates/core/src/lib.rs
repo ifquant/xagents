@@ -300,6 +300,7 @@ pub enum ResumeProvenance {
     ExplicitContinue,
     LowBudgetPreplannedWrapUp,
     LowBudgetStatusFollowUpConfirmation,
+    HistoryBasedStatusFollowUpConfirmation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
