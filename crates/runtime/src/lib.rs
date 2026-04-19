@@ -20,11 +20,11 @@ use xagents_core::{
     ModelFollowUpDirective, PermissionDeniedObservation, PlanControlKind,
     PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
-    ResumeProvenanceHistoryEntry, ReviewObservation, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
-    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ResumeConfirmationPattern, ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry,
+    ResumeProvenance, ResumeProvenanceHistoryEntry, ReviewObservation, SessionCompaction,
+    SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -98,6 +98,7 @@ enum CoordinatorObservation {
         resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
         resume_confirmation_source_history: Vec<ResumeConfirmationSourceHistoryEntry>,
         plan_control_kind_history: Vec<xagents_core::PlanControlKindHistoryEntry>,
+        dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
         planner_prompt: String,
     },
     ToolSuccess {
@@ -806,6 +807,7 @@ impl AgentRuntime {
                 resume_provenance_history,
                 resume_confirmation_source_history,
                 plan_control_kind_history,
+                dominant_resume_confirmation_pattern,
                 ..
             } => PlannerObservation::ResumedInput {
                 memory_present: *memory_present,
@@ -815,6 +817,7 @@ impl AgentRuntime {
                 resume_provenance_history: resume_provenance_history.clone(),
                 resume_confirmation_source_history: resume_confirmation_source_history.clone(),
                 plan_control_kind_history: plan_control_kind_history.clone(),
+                dominant_resume_confirmation_pattern: dominant_resume_confirmation_pattern.clone(),
             },
             CoordinatorObservation::ToolSuccess {
                 originating_prompt,
@@ -963,6 +966,7 @@ impl AgentRuntime {
                 resume_provenance_history,
                 resume_confirmation_source_history,
                 plan_control_kind_history,
+                dominant_resume_confirmation_pattern,
                 planner_prompt,
             } => {
                 if Self::request_prefers_resumed_status_check(&turn.prompt, *status_answer_count) {
@@ -1029,13 +1033,40 @@ impl AgentRuntime {
                 let effective_history_based_status_resume_history =
                     has_history_based_status_resume_history
                         || has_history_based_confirmation_control_history;
+                let dominant_resume_confirmation_source = dominant_resume_confirmation_pattern
+                    .as_ref()
+                    .map(|pattern| pattern.source.clone())
+                    .or_else(|| {
+                        memory_packet.as_ref().and_then(|packet| {
+                            packet
+                                .dominant_resume_confirmation_pattern
+                                .as_ref()
+                                .map(|pattern| pattern.source.clone())
+                        })
+                    });
                 let history_based_status_resume_confirmation = confirmation_request
-                    && (effective_low_budget_status_resume_history
-                        || effective_history_based_status_resume_history);
+                    && match dominant_resume_confirmation_source {
+                        Some(ResumeConfirmationSource::HistoryBased) => true,
+                        Some(ResumeConfirmationSource::LowBudget) => false,
+                        None => effective_history_based_status_resume_history,
+                    };
                 let low_budget_status_resume_confirmation =
                     control_plane_budget.remaining_planner_rounds <= 1
                         && confirmation_request
-                        && !history_based_status_resume_confirmation;
+                        && match dominant_resume_confirmation_source {
+                            Some(ResumeConfirmationSource::LowBudget) => true,
+                            Some(ResumeConfirmationSource::HistoryBased) => false,
+                            None => {
+                                if Self::request_is_weak_status_answer_resume_confirmation(
+                                    &turn.prompt,
+                                ) {
+                                    effective_low_budget_status_resume_history
+                                        && !history_based_status_resume_confirmation
+                                } else {
+                                    true
+                                }
+                            }
+                        };
                 if let Some(memory_packet) = memory_packet
                     && (Self::request_prefers_resume_queue(&turn.prompt)
                         || history_based_status_resume_confirmation
@@ -1096,6 +1127,8 @@ impl AgentRuntime {
                         resume_confirmation_source_history: resume_confirmation_source_history
                             .clone(),
                         plan_control_kind_history: plan_control_kind_history.clone(),
+                        dominant_resume_confirmation_pattern: dominant_resume_confirmation_pattern
+                            .clone(),
                     },
                     memory_packet.clone(),
                     profile,
@@ -2119,6 +2152,11 @@ impl AgentRuntime {
         if !prior_status_resume_confirmations {
             return false;
         }
+        Self::request_is_weak_status_answer_resume_confirmation(request)
+    }
+
+    fn request_is_weak_status_answer_resume_confirmation(request: &str) -> bool {
+        let normalized = request.trim().to_ascii_lowercase();
         matches!(
             normalized.as_str(),
             "ok" | "okay" | "sounds good" | "alright" | "fine" | "sure"
@@ -2522,6 +2560,14 @@ impl AgentRuntime {
             .map(|step| step.instruction.clone())
             .collect();
 
+        let dominant_resume_confirmation_pattern = Self::dominant_resume_confirmation_pattern(
+            &resume_confirmation_source_counts,
+            &plan_control_kind_counts,
+            current_queue_resume_confirmation_source
+                .clone()
+                .or_else(|| last_planner_resume_confirmation_source.clone()),
+        );
+
         SessionMemoryPacket {
             session_goal,
             completed_steps,
@@ -2559,6 +2605,7 @@ impl AgentRuntime {
             plan_control_kind_history: Self::plan_control_kind_history_entries(
                 &plan_control_kind_counts,
             ),
+            dominant_resume_confirmation_pattern,
             delegation_history: delegation_history.into_values().collect(),
         }
     }
@@ -2627,6 +2674,48 @@ impl AgentRuntime {
         entries
     }
 
+    fn dominant_resume_confirmation_pattern(
+        source_counts: &HashMap<ResumeConfirmationSource, usize>,
+        control_kind_counts: &HashMap<PlanControlKind, usize>,
+        preferred_source: Option<ResumeConfirmationSource>,
+    ) -> Option<ResumeConfirmationPattern> {
+        let dominant_source = preferred_source.or_else(|| {
+            source_counts
+                .iter()
+                .max_by(|(left_source, left_count), (right_source, right_count)| {
+                    left_count.cmp(right_count).then_with(|| {
+                        format!("{:?}", left_source).cmp(&format!("{:?}", right_source))
+                    })
+                })
+                .map(|(source, _)| source.clone())
+        })?;
+        let dominant_control_kind = control_kind_counts
+            .iter()
+            .filter(|(kind, count)| {
+                **count > 0
+                    && Self::resume_confirmation_source_for_control_kind(kind)
+                        .is_some_and(|source| source == dominant_source)
+            })
+            .max_by(|(left_kind, left_count), (right_kind, right_count)| {
+                left_count
+                    .cmp(right_count)
+                    .then_with(|| format!("{:?}", left_kind).cmp(&format!("{:?}", right_kind)))
+            })
+            .map(|(kind, _)| kind.clone())
+            .unwrap_or_else(|| match dominant_source {
+                ResumeConfirmationSource::HistoryBased => {
+                    PlanControlKind::ResumedHistoryConfirmationFollowUp
+                }
+                ResumeConfirmationSource::LowBudget => {
+                    PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+                }
+            });
+        Some(ResumeConfirmationPattern {
+            source: dominant_source,
+            control_kind: dominant_control_kind,
+        })
+    }
+
     fn plan_control_kind_history_entries(
         counts: &HashMap<PlanControlKind, usize>,
     ) -> Vec<xagents_core::PlanControlKindHistoryEntry> {
@@ -2639,6 +2728,21 @@ impl AgentRuntime {
             .collect();
         entries.sort_by(|left, right| format!("{:?}", left.kind).cmp(&format!("{:?}", right.kind)));
         entries
+    }
+
+    fn resume_confirmation_source_for_control_kind(
+        kind: &PlanControlKind,
+    ) -> Option<ResumeConfirmationSource> {
+        match kind {
+            PlanControlKind::ResumedHistoryConfirmationFollowUp => {
+                Some(ResumeConfirmationSource::HistoryBased)
+            }
+            PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+            | PlanControlKind::ResumedResumeConfirmationFollowUp => {
+                Some(ResumeConfirmationSource::LowBudget)
+            }
+            _ => None,
+        }
     }
 
     fn critic_delegation_request(
@@ -2854,6 +2958,9 @@ impl AgentRuntime {
         let plan_control_kind_history = memory_packet
             .as_ref()
             .map_or_else(Vec::new, |packet| packet.plan_control_kind_history.clone());
+        let dominant_resume_confirmation_pattern = memory_packet
+            .as_ref()
+            .and_then(|packet| packet.dominant_resume_confirmation_pattern.clone());
         serde_json::to_string(&PlannerContextPacket {
             request: request.to_string(),
             originating_request: originating_request.map(ToString::to_string),
@@ -2863,6 +2970,7 @@ impl AgentRuntime {
             resume_provenance_history,
             resume_confirmation_source_history,
             plan_control_kind_history,
+            dominant_resume_confirmation_pattern,
             remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
             remaining_tool_calls: profile
                 .budget
@@ -3723,6 +3831,10 @@ impl AgentRuntime {
                     .memory_packet
                     .as_ref()
                     .map_or_else(Vec::new, |packet| packet.plan_control_kind_history.clone()),
+                dominant_resume_confirmation_pattern: context
+                    .memory_packet
+                    .as_ref()
+                    .and_then(|packet| packet.dominant_resume_confirmation_pattern.clone()),
                 planner_prompt: context.planner_prompt_for(&input),
             }
         } else {
@@ -6735,39 +6847,47 @@ mod tests {
                     active_queue_done_condition: Some("queue exhausted".to_string()),
                     last_queue_update_action: Some(QueueUpdateAction::Resume),
                     active_queue_resume_provenance: Some(
-                        ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                     ),
                     active_queue_resume_confirmation_source: Some(
-                        ResumeConfirmationSource::LowBudget,
+                        ResumeConfirmationSource::HistoryBased,
                     ),
                     active_queue_trace_id: None,
                     active_queue_preplanned: Some(false),
                     status_answer_count: 1,
                     resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
-                        provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                         count: 1,
                     }],
                     resume_confirmation_source_history: vec![
                         ResumeConfirmationSourceHistoryEntry {
-                            source: ResumeConfirmationSource::LowBudget,
+                            source: ResumeConfirmationSource::HistoryBased,
                             count: 1,
                         },
                     ],
                     plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
                 prior_turns_completed: 2,
                 status_answer_count: 1,
                 resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
-                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                     count: 1,
                 }],
                 resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
-                    source: ResumeConfirmationSource::LowBudget,
+                    source: ResumeConfirmationSource::HistoryBased,
                     count: 1,
                 }],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                }),
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -6857,6 +6977,10 @@ mod tests {
                         },
                     ],
                     plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -6871,6 +6995,10 @@ mod tests {
                     count: 1,
                 }],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                }),
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -6944,6 +7072,10 @@ mod tests {
                         kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                         count: 1,
                     }],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -6955,6 +7087,10 @@ mod tests {
                     kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     count: 1,
                 }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                }),
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -7035,6 +7171,10 @@ mod tests {
                         kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                         count: 1,
                     }],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                    }),
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -7046,6 +7186,10 @@ mod tests {
                     kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                     count: 1,
                 }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::LowBudget,
+                    control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                }),
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -7063,15 +7207,160 @@ mod tests {
         );
         assert_eq!(
             decision.resume_provenance,
-            Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation)
+            Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
         );
         assert!(
-            decision
+            !decision
                 .reason
                 .contains("history_based_status_resume_confirmation=true")
         );
         assert!(
+            decision
+                .reason
+                .contains("low_budget_status_resume_confirmation=true")
+        );
+    }
+
+    #[tokio::test]
+    async fn dominant_resume_confirmation_pattern_overrides_mixed_history() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut profile = AgentProfile::coding_default();
+        profile.control_plane_policy.max_planner_rounds = 1;
+        let turn = CoordinatorTurn {
+            prompt: "ok".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: Some(SessionMemoryPacket {
+                    session_goal: Some("resume guarded queue".to_string()),
+                    completed_steps: vec![],
+                    open_steps: vec!["shell:printf 'step two\\n'".to_string()],
+                    important_outputs: vec![],
+                    tool_findings: vec![],
+                    critic_findings: vec![],
+                    pending_questions: vec![],
+                    last_user_intent: Some("run a guarded queue".to_string()),
+                    active_queue: Some(TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'step two\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    }),
+                    active_queue_goal: Some("resume guarded queue".to_string()),
+                    active_queue_done_condition: Some("queue exhausted".to_string()),
+                    last_queue_update_action: Some(QueueUpdateAction::Resume),
+                    active_queue_resume_provenance: Some(
+                        ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    ),
+                    active_queue_resume_confirmation_source: Some(
+                        ResumeConfirmationSource::LowBudget,
+                    ),
+                    active_queue_trace_id: None,
+                    active_queue_preplanned: Some(false),
+                    status_answer_count: 1,
+                    resume_provenance_history: vec![
+                        ResumeProvenanceHistoryEntry {
+                            provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                            count: 1,
+                        },
+                        ResumeProvenanceHistoryEntry {
+                            provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                            count: 2,
+                        },
+                    ],
+                    resume_confirmation_source_history: vec![
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::HistoryBased,
+                            count: 1,
+                        },
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::LowBudget,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![
+                        PlanControlKindHistoryEntry {
+                            kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                            count: 1,
+                        },
+                        PlanControlKindHistoryEntry {
+                            kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                            count: 2,
+                        },
+                    ],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                    }),
+                    delegation_history: vec![],
+                }),
+                active_event_count: 4,
+                prior_turns_completed: 2,
+                status_answer_count: 1,
+                resume_provenance_history: vec![
+                    ResumeProvenanceHistoryEntry {
+                        provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                        count: 1,
+                    },
+                    ResumeProvenanceHistoryEntry {
+                        provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 2,
+                    },
+                ],
+                resume_confirmation_source_history: vec![
+                    ResumeConfirmationSourceHistoryEntry {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        count: 1,
+                    },
+                    ResumeConfirmationSourceHistoryEntry {
+                        source: ResumeConfirmationSource::LowBudget,
+                        count: 2,
+                    },
+                ],
+                plan_control_kind_history: vec![
+                    PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        count: 1,
+                    },
+                    PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                        count: 2,
+                    },
+                ],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::LowBudget,
+                    control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                }),
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert_eq!(
+            decision.resume_provenance,
+            Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
+        );
+        assert!(
             !decision
+                .reason
+                .contains("history_based_status_resume_confirmation=true")
+        );
+        assert!(
+            decision
                 .reason
                 .contains("low_budget_status_resume_confirmation=true")
         );
@@ -7107,6 +7396,10 @@ mod tests {
                     count: 1,
                 }],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                }),
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -7155,6 +7448,10 @@ mod tests {
                     count: 1,
                 }],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::LowBudget,
+                    control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                }),
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -9537,6 +9834,9 @@ mod tests {
                     .resume_confirmation_source_history
                     .clone(),
                 plan_control_kind_history: packet.plan_control_kind_history.clone(),
+                dominant_resume_confirmation_pattern: packet
+                    .dominant_resume_confirmation_pattern
+                    .clone(),
             },
             Some(packet.clone()),
             &AgentProfile::coding_default(),

@@ -808,6 +808,7 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             resume_provenance_history,
             resume_confirmation_source_history,
             plan_control_kind_history,
+            ..
         } => format!(
             "resumed_input memory_present={} active_events={} prior_turns={} status_answers={} resume_history={} confirmation_history={} control_history={}",
             memory_present,
@@ -2222,6 +2223,7 @@ mod tests {
                         resume_provenance_history: vec![],
                         resume_confirmation_source_history: vec![],
                         plan_control_kind_history: vec![],
+                        dominant_resume_confirmation_pattern: None,
                     },
                     control_plane_budget: test_control_plane_budget(),
                 },
@@ -2300,6 +2302,7 @@ mod tests {
                         resume_provenance_history: vec![],
                         resume_confirmation_source_history: vec![],
                         plan_control_kind_history: vec![],
+                        dominant_resume_confirmation_pattern: None,
                     },
                     control_plane_budget: test_control_plane_budget(),
                 },

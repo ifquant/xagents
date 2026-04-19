@@ -424,6 +424,15 @@ impl NullBrainProvider {
                 .as_ref()
                 .map_or_else(Vec::new, |packet| packet.plan_control_kind_history.clone()),
         };
+        let dominant_resume_confirmation_pattern = match observation {
+            Some(PlannerObservation::ResumedInput {
+                dominant_resume_confirmation_pattern,
+                ..
+            }) => dominant_resume_confirmation_pattern.clone(),
+            _ => packet
+                .as_ref()
+                .and_then(|packet| packet.dominant_resume_confirmation_pattern.clone()),
+        };
         let prior_low_budget_status_resume_confirmations = resume_confirmation_source_history
             .iter()
             .any(|entry| entry.source == ResumeConfirmationSource::LowBudget && entry.count > 0);
@@ -446,11 +455,27 @@ impl NullBrainProvider {
             || prior_history_based_status_resume_confirmations
             || prior_low_budget_confirmation_controls
             || prior_history_based_confirmation_controls;
+        let dominant_resume_confirmation_source = dominant_resume_confirmation_pattern
+            .as_ref()
+            .map(|pattern| pattern.source.clone());
         let effective_prior_low_budget_status_resume_confirmations =
-            prior_low_budget_status_resume_confirmations || prior_low_budget_confirmation_controls;
+            match dominant_resume_confirmation_source {
+                Some(ResumeConfirmationSource::LowBudget) => true,
+                Some(ResumeConfirmationSource::HistoryBased) => false,
+                None => {
+                    prior_low_budget_status_resume_confirmations
+                        || prior_low_budget_confirmation_controls
+                }
+            };
         let effective_prior_history_based_status_resume_confirmations =
-            prior_history_based_status_resume_confirmations
-                || prior_history_based_confirmation_controls;
+            match dominant_resume_confirmation_source {
+                Some(ResumeConfirmationSource::HistoryBased) => true,
+                Some(ResumeConfirmationSource::LowBudget) => false,
+                None => {
+                    prior_history_based_status_resume_confirmations
+                        || prior_history_based_confirmation_controls
+                }
+            };
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -1780,6 +1805,7 @@ mod tests {
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1812,6 +1838,7 @@ mod tests {
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1870,6 +1897,7 @@ mod tests {
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1913,6 +1941,7 @@ mod tests {
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1967,12 +1996,14 @@ mod tests {
                     resume_provenance_history: vec![],
                     resume_confirmation_source_history: vec![],
                     plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
                 resume_provenance_history: vec![],
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2031,6 +2062,7 @@ mod tests {
                         },
                     ],
                     plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2045,6 +2077,7 @@ mod tests {
                     },
                 ],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2093,6 +2126,7 @@ mod tests {
                         kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                         count: 1,
                     }],
+                    dominant_resume_confirmation_pattern: None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2102,6 +2136,7 @@ mod tests {
                     kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     count: 1,
                 }],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2156,6 +2191,7 @@ mod tests {
                         },
                     ],
                     plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2171,6 +2207,7 @@ mod tests {
                     },
                 ],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2253,6 +2290,7 @@ mod tests {
                         },
                     ],
                     plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: None,
                 },
                 memory_packet: None,
                 status_answer_count: 2,
@@ -2267,6 +2305,7 @@ mod tests {
                     },
                 ],
                 plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -2314,6 +2353,127 @@ mod tests {
                 .as_ref()
                 .and_then(|control| control.status_answer_count),
             Some(2)
+        );
+        assert_eq!(
+            artifact.queue_update_action,
+            Some(QueueUpdateAction::Replace)
+        );
+    }
+
+    #[test]
+    fn planner_route_uses_dominant_resume_confirmation_pattern_when_history_is_mixed() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "ok".to_string(),
+                originating_request: Some("ok".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![
+                        xagents_core::ResumeProvenanceHistoryEntry {
+                            provenance:
+                                xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                            count: 1,
+                        },
+                        xagents_core::ResumeProvenanceHistoryEntry {
+                            provenance:
+                                xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                            count: 2,
+                        },
+                    ],
+                    resume_confirmation_source_history: vec![
+                        xagents_core::ResumeConfirmationSourceHistoryEntry {
+                            source: xagents_core::ResumeConfirmationSource::HistoryBased,
+                            count: 1,
+                        },
+                        xagents_core::ResumeConfirmationSourceHistoryEntry {
+                            source: xagents_core::ResumeConfirmationSource::LowBudget,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![
+                        xagents_core::PlanControlKindHistoryEntry {
+                            kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                            count: 1,
+                        },
+                        xagents_core::PlanControlKindHistoryEntry {
+                            kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                            count: 2,
+                        },
+                    ],
+                    dominant_resume_confirmation_pattern: Some(
+                        xagents_core::ResumeConfirmationPattern {
+                            source: ResumeConfirmationSource::LowBudget,
+                            control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                        },
+                    ),
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![
+                    xagents_core::ResumeProvenanceHistoryEntry {
+                        provenance:
+                            xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                        count: 1,
+                    },
+                    xagents_core::ResumeProvenanceHistoryEntry {
+                        provenance:
+                            xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 2,
+                    },
+                ],
+                resume_confirmation_source_history: vec![
+                    xagents_core::ResumeConfirmationSourceHistoryEntry {
+                        source: xagents_core::ResumeConfirmationSource::HistoryBased,
+                        count: 1,
+                    },
+                    xagents_core::ResumeConfirmationSourceHistoryEntry {
+                        source: xagents_core::ResumeConfirmationSource::LowBudget,
+                        count: 2,
+                    },
+                ],
+                plan_control_kind_history: vec![
+                    xagents_core::PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        count: 1,
+                    },
+                    xagents_core::PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                        count: 2,
+                    },
+                ],
+                dominant_resume_confirmation_pattern: Some(
+                    xagents_core::ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                    },
+                ),
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 1,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedLowBudgetConfirmationFollowUp)
         );
         assert_eq!(
             artifact.queue_update_action,
