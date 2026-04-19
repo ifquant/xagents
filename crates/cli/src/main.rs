@@ -60,6 +60,10 @@ enum Commands {
         resume_provenance: Option<CliResumeProvenance>,
         #[arg(long, value_enum)]
         resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        #[arg(long, value_enum)]
+        dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        #[arg(long, value_enum)]
+        dominant_resume_confirmation_control_kind: Option<CliPlanControlKind>,
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
         #[arg(long)]
@@ -100,6 +104,10 @@ enum Commands {
         resume_provenance: Option<CliResumeProvenance>,
         #[arg(long, value_enum)]
         resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        #[arg(long, value_enum)]
+        dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        #[arg(long, value_enum)]
+        dominant_resume_confirmation_control_kind: Option<CliPlanControlKind>,
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
         #[arg(long)]
@@ -160,6 +168,7 @@ enum CliTraceGroupBy {
     Path,
     Outcome,
     PlanControlKind,
+    DominantResumeConfirmationPattern,
     ResumeConfirmationSourcePlanControlKind,
     OutcomeResumeConfirmationSourcePlanControlKind,
     PathOutcome,
@@ -274,6 +283,8 @@ async fn main() -> Result<()> {
             outcome,
             resume_provenance,
             resume_confirmation_source,
+            dominant_resume_confirmation_source,
+            dominant_resume_confirmation_control_kind,
             planner_rounds_consumed_min,
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
@@ -305,6 +316,10 @@ async fn main() -> Result<()> {
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
+                    dominant_resume_confirmation_source: dominant_resume_confirmation_source
+                        .map(Into::into),
+                    dominant_resume_confirmation_control_kind:
+                        dominant_resume_confirmation_control_kind.map(Into::into),
                     planner_rounds_consumed_min,
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
@@ -335,6 +350,8 @@ async fn main() -> Result<()> {
             outcome,
             resume_provenance,
             resume_confirmation_source,
+            dominant_resume_confirmation_source,
+            dominant_resume_confirmation_control_kind,
             planner_rounds_consumed_min,
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
@@ -360,6 +377,10 @@ async fn main() -> Result<()> {
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
+                    dominant_resume_confirmation_source: dominant_resume_confirmation_source
+                        .map(Into::into),
+                    dominant_resume_confirmation_control_kind:
+                        dominant_resume_confirmation_control_kind.map(Into::into),
                     planner_rounds_consumed_min,
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
@@ -456,6 +477,17 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     if let Some(resume_confirmation_source) = &trace.resume_confirmation_source {
         println!("trace_resume_confirmation_source={resume_confirmation_source:?}");
     }
+    if let Some(dominant_resume_confirmation_pattern) = &trace.dominant_resume_confirmation_pattern
+    {
+        println!(
+            "trace_dominant_resume_confirmation_source={:?}",
+            dominant_resume_confirmation_pattern.source
+        );
+        println!(
+            "trace_dominant_resume_confirmation_control_kind={:?}",
+            dominant_resume_confirmation_pattern.control_kind
+        );
+    }
     println!(
         "trace_planner_rounds_consumed={}",
         trace.planner_rounds_consumed
@@ -511,6 +543,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for (source, count) in &result.stats.resume_confirmation_source_counts {
         println!("stats_resume_confirmation_source_{source}={count}");
     }
+    for (pattern, count) in &result.stats.dominant_resume_confirmation_pattern_counts {
+        println!("stats_dominant_resume_confirmation_pattern_{pattern}={count}");
+    }
     if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
         println!("stats_bucket_size_ns={bucket_size_ns}");
     }
@@ -556,6 +591,12 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for (source, count) in &comparison.baseline_stats.resume_confirmation_source_counts {
             println!("baseline_stats_resume_confirmation_source_{source}={count}");
         }
+        for (pattern, count) in &comparison
+            .baseline_stats
+            .dominant_resume_confirmation_pattern_counts
+        {
+            println!("baseline_stats_dominant_resume_confirmation_pattern_{pattern}={count}");
+        }
         for (path, count) in &comparison.baseline_stats.path_counts {
             println!("baseline_stats_path_{path}={count}");
         }
@@ -576,6 +617,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (source, delta) in &comparison.resume_confirmation_source_deltas {
             println!("delta_resume_confirmation_source_{source}={delta}");
+        }
+        for (pattern, delta) in &comparison.dominant_resume_confirmation_pattern_deltas {
+            println!("delta_dominant_resume_confirmation_pattern_{pattern}={delta}");
         }
         for (path, delta) in &comparison.path_deltas {
             println!("delta_path_{path}={delta}");
@@ -645,6 +689,9 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             CliTraceGroupBy::Path => PlanningTraceGroupBy::Path,
             CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
             CliTraceGroupBy::PlanControlKind => PlanningTraceGroupBy::PlanControlKind,
+            CliTraceGroupBy::DominantResumeConfirmationPattern => {
+                PlanningTraceGroupBy::DominantResumeConfirmationPattern
+            }
             CliTraceGroupBy::ResumeConfirmationSourcePlanControlKind => {
                 PlanningTraceGroupBy::ResumeConfirmationSourcePlanControlKind
             }

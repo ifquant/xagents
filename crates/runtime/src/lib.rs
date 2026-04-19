@@ -1050,23 +1050,23 @@ impl AgentRuntime {
                         Some(ResumeConfirmationSource::LowBudget) => false,
                         None => effective_history_based_status_resume_history,
                     };
-                let low_budget_status_resume_confirmation =
-                    control_plane_budget.remaining_planner_rounds <= 1
-                        && confirmation_request
-                        && match dominant_resume_confirmation_source {
-                            Some(ResumeConfirmationSource::LowBudget) => true,
-                            Some(ResumeConfirmationSource::HistoryBased) => false,
-                            None => {
-                                if Self::request_is_weak_status_answer_resume_confirmation(
-                                    &turn.prompt,
-                                ) {
-                                    effective_low_budget_status_resume_history
-                                        && !history_based_status_resume_confirmation
-                                } else {
-                                    true
-                                }
+                let low_budget_status_resume_confirmation = control_plane_budget
+                    .remaining_planner_rounds
+                    <= 1
+                    && confirmation_request
+                    && match dominant_resume_confirmation_source {
+                        Some(ResumeConfirmationSource::LowBudget) => true,
+                        Some(ResumeConfirmationSource::HistoryBased) => false,
+                        None => {
+                            if Self::request_is_weak_status_answer_resume_confirmation(&turn.prompt)
+                            {
+                                effective_low_budget_status_resume_history
+                                    && !history_based_status_resume_confirmation
+                            } else {
+                                true
                             }
-                        };
+                        }
+                    };
                 if let Some(memory_packet) = memory_packet
                     && (Self::request_prefers_resume_queue(&turn.prompt)
                         || history_based_status_resume_confirmation
