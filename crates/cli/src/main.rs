@@ -174,6 +174,7 @@ enum CliTraceGroupBy {
     ResumeConfirmationSourcePlanControlKind,
     OutcomeResumeConfirmationSourcePlanControlKind,
     PathOutcome,
+    PathOutcomeDominantResumeConfirmationPattern,
     PathPlanControlKind,
     OutcomePlanControlKind,
     PathOutcomePlanControlKind,
@@ -707,6 +708,9 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
                 PlanningTraceGroupBy::OutcomeResumeConfirmationSourcePlanControlKind
             }
             CliTraceGroupBy::PathOutcome => PlanningTraceGroupBy::PathOutcome,
+            CliTraceGroupBy::PathOutcomeDominantResumeConfirmationPattern => {
+                PlanningTraceGroupBy::PathOutcomeDominantResumeConfirmationPattern
+            }
             CliTraceGroupBy::PathPlanControlKind => PlanningTraceGroupBy::PathPlanControlKind,
             CliTraceGroupBy::OutcomePlanControlKind => PlanningTraceGroupBy::OutcomePlanControlKind,
             CliTraceGroupBy::PathOutcomePlanControlKind => {
