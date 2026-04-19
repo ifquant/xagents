@@ -519,6 +519,8 @@ impl NullBrainProvider {
                     "finish the resumed confirmation flow and stop cleanly",
                     PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     QueueUpdateAction::Stop,
+                    Some(ResumeConfirmationSource::HistoryBased),
+                    Some(prior_status_answers),
                 );
             }
             if should_frontload_follow_up && effective_prior_low_budget_status_resume_confirmations
@@ -529,6 +531,8 @@ impl NullBrainProvider {
                     "finish the resumed confirmation flow",
                     PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                     QueueUpdateAction::Replace,
+                    Some(ResumeConfirmationSource::LowBudget),
+                    Some(prior_status_answers),
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -709,6 +713,8 @@ impl NullBrainProvider {
                         "integrate the delegated result and finish the task",
                         PlanControlKind::DelegationResultMerge,
                         QueueUpdateAction::Append,
+                        None,
+                        None,
                     );
                 }
                 return Self::serialize_planning_artifact(PlanningArtifact {
@@ -770,6 +776,8 @@ impl NullBrainProvider {
                     "finish the control-path recovery",
                     PlanControlKind::ControlFollowUp,
                     QueueUpdateAction::Replace,
+                    None,
+                    None,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -802,6 +810,8 @@ impl NullBrainProvider {
                     "recover from the timeout and finish the task",
                     PlanControlKind::ControlFollowUp,
                     QueueUpdateAction::Replace,
+                    None,
+                    None,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -832,6 +842,8 @@ impl NullBrainProvider {
                     "integrate the critic review and finish the task",
                     PlanControlKind::ControlFollowUp,
                     QueueUpdateAction::Replace,
+                    None,
+                    None,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -1174,6 +1186,8 @@ impl NullBrainProvider {
         follow_up_goal: &str,
         kind: PlanControlKind,
         queue_update_action: QueueUpdateAction,
+        confirmation_source: Option<ResumeConfirmationSource>,
+        status_answer_count: Option<usize>,
     ) -> String {
         let artifact = PlanningArtifact {
             goal: logical_request.to_string(),
@@ -1207,21 +1221,18 @@ impl NullBrainProvider {
                     frontloaded: true,
                     follow_up_goal: Some(follow_up_goal.to_string()),
                     delegation_result_kind: None,
-                    confirmation_source: match kind {
-                        PlanControlKind::ResumedHistoryConfirmationFollowUp => {
-                            Some(ResumeConfirmationSource::HistoryBased)
-                        }
-                        PlanControlKind::ResumedLowBudgetConfirmationFollowUp => {
-                            Some(ResumeConfirmationSource::LowBudget)
-                        }
-                        _ => None,
-                    },
-                    status_answer_count: None,
+                    confirmation_source: confirmation_source.clone(),
+                    status_answer_count,
                 }),
                 payload: serde_json::json!({
                     "kind": Self::plan_control_label(&kind),
                     "frontloaded": true,
                     "follow_up_goal": follow_up_goal,
+                    "confirmation_source": confirmation_source.as_ref().map(|source| match source {
+                        ResumeConfirmationSource::HistoryBased => "history-based",
+                        ResumeConfirmationSource::LowBudget => "low-budget",
+                    }),
+                    "status_answer_count": status_answer_count,
                 }),
             },
             done_condition: "control recovery and follow-up steps completed".to_string(),
@@ -2199,6 +2210,22 @@ mod tests {
                 .as_ref()
                 .is_some_and(|control| control.frontloaded)
         );
+        assert_eq!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .and_then(|control| control.confirmation_source.clone()),
+            Some(ResumeConfirmationSource::HistoryBased)
+        );
+        assert_eq!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .and_then(|control| control.status_answer_count),
+            Some(2)
+        );
         assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
     }
 
@@ -2271,6 +2298,22 @@ mod tests {
                 .as_ref()
                 .map(|control| &control.kind),
             Some(&PlanControlKind::ResumedLowBudgetConfirmationFollowUp)
+        );
+        assert_eq!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .and_then(|control| control.confirmation_source.clone()),
+            Some(ResumeConfirmationSource::LowBudget)
+        );
+        assert_eq!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .and_then(|control| control.status_answer_count),
+            Some(2)
         );
         assert_eq!(
             artifact.queue_update_action,
