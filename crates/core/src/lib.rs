@@ -237,7 +237,39 @@ pub struct PlanDecision {
     pub instruction: Option<String>,
     pub reason: String,
     pub confidence: f32,
+    #[serde(default)]
+    pub control: Option<PlanControlMetadata>,
     pub payload: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PlanControlKind {
+    DelegationStep,
+    DelegationMergeDirective,
+    DelegationResultMerge,
+    FrontloadedFollowUp,
+    ControlFollowUp,
+    ExternalResultFollowUp,
+    ExplicitFollowUp,
+    ResumedStatusFollowUp,
+    ResumedResumeConfirmationFollowUp,
+    ResumedHistoryConfirmationFollowUp,
+    ResumedLowBudgetConfirmationFollowUp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanControlMetadata {
+    pub kind: PlanControlKind,
+    #[serde(default)]
+    pub frontloaded: bool,
+    #[serde(default)]
+    pub follow_up_goal: Option<String>,
+    #[serde(default)]
+    pub delegation_result_kind: Option<DelegationResultKind>,
+    #[serde(default)]
+    pub confirmation_source: Option<ResumeConfirmationSource>,
+    #[serde(default)]
+    pub status_answer_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -988,6 +1020,31 @@ mod tests {
         let json = serde_json::to_string(&directive).expect("serialize");
         let decoded: ModelFollowUpDirective = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, directive);
+    }
+
+    #[test]
+    fn plan_decision_control_metadata_round_trips() {
+        let decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("follow up".to_string()),
+            reason: "planner front-loaded a control-path follow-up".to_string(),
+            confidence: 0.79,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some("finish the resumed confirmation flow".to_string()),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({
+                "kind": "legacy-frontloaded-follow-up"
+            }),
+        };
+
+        let json = serde_json::to_string(&decision).expect("serialize");
+        let decoded: PlanDecision = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, decision);
     }
 
     #[test]

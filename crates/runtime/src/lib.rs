@@ -1907,6 +1907,7 @@ impl AgentRuntime {
             instruction,
             reason: reason.into(),
             confidence,
+            control: None,
             payload,
         }
     }
@@ -8791,6 +8792,7 @@ mod tests {
             instruction: Some("model step".to_string()),
             reason: "planner route".to_string(),
             confidence: 0.9,
+            control: None,
             payload: json!({}),
         };
         let resume_decision = PlanDecision {
@@ -8798,6 +8800,7 @@ mod tests {
             instruction: Some("resume step".to_string()),
             reason: "resume queue".to_string(),
             confidence: 0.8,
+            control: None,
             payload: json!({}),
         };
         let budget = ControlPlaneBudgetSnapshot {

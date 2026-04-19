@@ -534,11 +534,22 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             },
             "PlannerDecisionRecorded",
             format!(
-                "path={:?} instruction={} confidence={:.2} reason={} planner_round_consumed={} non_consuming_resumed={} {}",
+                "path={:?} instruction={} confidence={:.2} reason={} control={} frontloaded={} planner_round_consumed={} non_consuming_resumed={} {}",
                 decision.path,
                 preview_option(decision.instruction.as_deref()),
                 decision.confidence,
                 preview_text(&decision.reason),
+                preview_option(
+                    decision
+                        .control
+                        .as_ref()
+                        .map(|control| format!("{:?}", control.kind))
+                        .as_deref()
+                ),
+                decision
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| control.frontloaded),
                 consumed_planner_round,
                 non_consuming_resumed,
                 describe_control_plane_budget(control_plane_budget)
@@ -1811,6 +1822,7 @@ mod tests {
                         instruction: Some("knowledge:docs".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&xagents_core::PlanDecision {
@@ -1818,6 +1830,7 @@ mod tests {
                         instruction: Some("knowledge:docs".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -1897,6 +1910,7 @@ mod tests {
                         instruction: Some("knowledge:docs".to_string()),
                         reason: "need a knowledge lookup".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -1904,6 +1918,7 @@ mod tests {
                         instruction: Some("knowledge:docs".to_string()),
                         reason: "need a knowledge lookup".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -2011,6 +2026,7 @@ mod tests {
                         reason: "planner front-loaded a control-path follow-up due to low planner budget"
                             .to_string(),
                         confidence: 0.79,
+                        control: None,
                         payload: serde_json::json!({ "frontloaded": true }),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -2019,6 +2035,7 @@ mod tests {
                         reason: "planner front-loaded a control-path follow-up due to low planner budget"
                             .to_string(),
                         confidence: 0.79,
+                        control: None,
                         payload: serde_json::json!({ "frontloaded": true }),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -2227,6 +2244,7 @@ mod tests {
                     instruction: Some("knowledge:docs".to_string()),
                     reason: "test".to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({}),
                 },
                 planning_artifact: test_planning_artifact(&PlanDecision {
@@ -2234,6 +2252,7 @@ mod tests {
                     instruction: Some("knowledge:docs".to_string()),
                     reason: "test".to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({}),
                 }),
                 control_plane_budget: test_control_plane_budget(),
@@ -2294,6 +2313,7 @@ mod tests {
                         instruction: Some("knowledge:docs".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -2301,6 +2321,7 @@ mod tests {
                         instruction: Some("knowledge:docs".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -2360,6 +2381,7 @@ mod tests {
                         instruction: Some("knowledge:first".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -2367,6 +2389,7 @@ mod tests {
                         instruction: Some("knowledge:first".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -2383,6 +2406,7 @@ mod tests {
                         instruction: Some("action:second:{}".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -2390,6 +2414,7 @@ mod tests {
                         instruction: Some("action:second:{}".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -3011,6 +3036,7 @@ mod tests {
                     instruction: Some("knowledge:docs".to_string()),
                     reason: "test".to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({}),
                 },
                 planning_artifact: test_planning_artifact(&PlanDecision {
@@ -3018,6 +3044,7 @@ mod tests {
                     instruction: Some("knowledge:docs".to_string()),
                     reason: "test".to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({}),
                 }),
                 control_plane_budget: test_control_plane_budget(),
@@ -3044,6 +3071,7 @@ mod tests {
                     instruction: Some("action:run:{}".to_string()),
                     reason: "test".to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({}),
                 },
                 planning_artifact: test_planning_artifact(&PlanDecision {
@@ -3051,6 +3079,7 @@ mod tests {
                     instruction: Some("action:run:{}".to_string()),
                     reason: "test".to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({}),
                 }),
                 control_plane_budget: test_control_plane_budget(),
@@ -3133,6 +3162,7 @@ mod tests {
                         instruction: Some("knowledge:old".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -3140,6 +3170,7 @@ mod tests {
                         instruction: Some("knowledge:old".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -3165,6 +3196,7 @@ mod tests {
                         instruction: Some("knowledge:new".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -3172,6 +3204,7 @@ mod tests {
                         instruction: Some("knowledge:new".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -3334,6 +3367,7 @@ mod tests {
                             instruction: Some("test".to_string()),
                             reason: "test".to_string(),
                             confidence: 0.9,
+                            control: None,
                             payload: serde_json::json!({}),
                         },
                         planning_artifact: test_planning_artifact(&PlanDecision {
@@ -3341,6 +3375,7 @@ mod tests {
                             instruction: Some("test".to_string()),
                             reason: "test".to_string(),
                             confidence: 0.9,
+                            control: None,
                             payload: serde_json::json!({}),
                         }),
                         control_plane_budget: test_control_plane_budget(),
@@ -3448,6 +3483,7 @@ mod tests {
                         instruction: Some("knowledge:baseline".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -3455,6 +3491,7 @@ mod tests {
                         instruction: Some("knowledge:baseline".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),
@@ -3504,6 +3541,7 @@ mod tests {
                         instruction: Some("action:current:{}".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     },
                     planning_artifact: test_planning_artifact(&PlanDecision {
@@ -3511,6 +3549,7 @@ mod tests {
                         instruction: Some("action:current:{}".to_string()),
                         reason: "test".to_string(),
                         confidence: 0.9,
+                        control: None,
                         payload: serde_json::json!({}),
                     }),
                     control_plane_budget: test_control_plane_budget(),

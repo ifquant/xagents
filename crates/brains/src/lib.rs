@@ -6,10 +6,10 @@ use std::sync::Arc;
 use xagents_core::{
     AgentProfile, CriticReviewObservation, DelegationMergeDirective, DelegationObservation,
     DelegationResultKind, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PermissionDeniedObservation, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    PlannerObservation, PlanningArtifact, QueueUpdateAction, ResumeConfirmationSource,
-    ReviewObservation, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolFailureObservation,
+    PermissionDeniedObservation, PlanControlKind, PlanControlMetadata, PlanDecision,
+    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    QueueUpdateAction, ResumeConfirmationSource, ReviewObservation, TaskQueue, TaskStep,
+    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolFailureObservation,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +355,28 @@ impl ActionProvider for NullBrainProvider {
 }
 
 impl NullBrainProvider {
+    fn plan_control_label(kind: &PlanControlKind) -> &'static str {
+        match kind {
+            PlanControlKind::DelegationStep => "delegation-step",
+            PlanControlKind::DelegationMergeDirective => "delegation-merge-directive",
+            PlanControlKind::DelegationResultMerge => "delegation-result-merge",
+            PlanControlKind::FrontloadedFollowUp => "frontloaded-follow-up",
+            PlanControlKind::ControlFollowUp => "control-follow-up",
+            PlanControlKind::ExternalResultFollowUp => "external-result-follow-up",
+            PlanControlKind::ExplicitFollowUp => "explicit-follow-up",
+            PlanControlKind::ResumedStatusFollowUp => "resumed-status-follow-up",
+            PlanControlKind::ResumedResumeConfirmationFollowUp => {
+                "resumed-resume-confirmation-follow-up"
+            }
+            PlanControlKind::ResumedHistoryConfirmationFollowUp => {
+                "resumed-history-confirmation-follow-up"
+            }
+            PlanControlKind::ResumedLowBudgetConfirmationFollowUp => {
+                "resumed-low-budget-confirmation-follow-up"
+            }
+        }
+    }
+
     fn planner_route(planner_context: &str, request: &str, profile: &AgentProfile) -> String {
         let packet = serde_json::from_str::<PlannerContextPacket>(request).ok();
         let normalized = packet
@@ -434,6 +456,14 @@ impl NullBrainProvider {
                 reason: "planner preserved resumed status follow-up after prior status answers"
                     .to_string(),
                 confidence: 0.76,
+                control: Some(PlanControlMetadata {
+                    kind: PlanControlKind::ResumedStatusFollowUp,
+                    frontloaded: false,
+                    follow_up_goal: None,
+                    delegation_result_kind: None,
+                    confirmation_source: None,
+                    status_answer_count: Some(prior_status_answers),
+                }),
                 payload: serde_json::json!({
                     "kind": "resumed-status-follow-up",
                     "status_answer_count": prior_status_answers,
@@ -456,7 +486,7 @@ impl NullBrainProvider {
                     request,
                     normalized,
                     "finish the resumed confirmation flow and stop cleanly",
-                    "resumed-history-confirmation-follow-up",
+                    PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     QueueUpdateAction::Stop,
                 );
             }
@@ -465,7 +495,7 @@ impl NullBrainProvider {
                     request,
                     normalized,
                     "finish the resumed confirmation flow",
-                    "resumed-low-budget-confirmation-follow-up",
+                    PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                     QueueUpdateAction::Replace,
                 );
             }
@@ -476,6 +506,22 @@ impl NullBrainProvider {
                     "planner preserved resumed resume-confirmation follow-up after prior continuation history"
                         .to_string(),
                 confidence: 0.74,
+                control: Some(PlanControlMetadata {
+                    kind: if prior_history_based_status_resume_confirmations {
+                        PlanControlKind::ResumedHistoryConfirmationFollowUp
+                    } else {
+                        PlanControlKind::ResumedResumeConfirmationFollowUp
+                    },
+                    frontloaded: false,
+                    follow_up_goal: None,
+                    delegation_result_kind: None,
+                    confirmation_source: Some(if prior_history_based_status_resume_confirmations {
+                        ResumeConfirmationSource::HistoryBased
+                    } else {
+                        ResumeConfirmationSource::LowBudget
+                    }),
+                    status_answer_count: Some(prior_status_answers),
+                }),
                 payload: serde_json::json!({
                     "kind": if prior_history_based_status_resume_confirmations {
                         "resumed-history-confirmation-follow-up"
@@ -520,6 +566,14 @@ impl NullBrainProvider {
                         instruction: Some(delegated_instruction),
                         reason: "planner selected an explicit delegation step".to_string(),
                         confidence: 0.86,
+                        control: Some(PlanControlMetadata {
+                            kind: PlanControlKind::DelegationStep,
+                            frontloaded: false,
+                            follow_up_goal: None,
+                            delegation_result_kind: None,
+                            confirmation_source: None,
+                            status_answer_count: None,
+                        }),
                         payload: serde_json::json!({ "kind": "delegation-step" }),
                     },
                     done_condition: "delegation step completed or planner stops".to_string(),
@@ -541,6 +595,14 @@ impl NullBrainProvider {
                     instruction: Some(original.to_string()),
                     reason: "planner kept explicit execution follow-up unchanged".to_string(),
                     confidence: 0.3,
+                    control: Some(PlanControlMetadata {
+                        kind: PlanControlKind::ExplicitFollowUp,
+                        frontloaded: false,
+                        follow_up_goal: None,
+                        delegation_result_kind: None,
+                        confirmation_source: None,
+                        status_answer_count: None,
+                    }),
                     payload: serde_json::json!({ "kind": "explicit-follow-up" }),
                 });
             }
@@ -549,6 +611,14 @@ impl NullBrainProvider {
                 instruction: None,
                 reason: "planner selected model follow-up after external result".to_string(),
                 confidence: 0.78,
+                control: Some(PlanControlMetadata {
+                    kind: PlanControlKind::ExternalResultFollowUp,
+                    frontloaded: false,
+                    follow_up_goal: None,
+                    delegation_result_kind: None,
+                    confirmation_source: None,
+                    status_answer_count: None,
+                }),
                 payload: serde_json::json!({ "kind": "external-result-follow-up" }),
             });
         }
@@ -575,6 +645,14 @@ impl NullBrainProvider {
                         reason: "planner accepted structured delegation merge directive"
                             .to_string(),
                         confidence: 0.9,
+                        control: Some(PlanControlMetadata {
+                            kind: PlanControlKind::DelegationMergeDirective,
+                            frontloaded: false,
+                            follow_up_goal: None,
+                            delegation_result_kind: Some(observation.result_contract.kind.clone()),
+                            confirmation_source: None,
+                            status_answer_count: None,
+                        }),
                         payload: serde_json::json!({
                             "kind": "delegation-merge-directive",
                             "delegation_kind": format!("{:?}", observation.result_contract.kind),
@@ -596,7 +674,7 @@ impl NullBrainProvider {
                         request,
                         &observation.originating_request,
                         "integrate the delegated result and finish the task",
-                        "delegation-result-merge",
+                        PlanControlKind::DelegationResultMerge,
                         QueueUpdateAction::Append,
                     );
                 }
@@ -618,6 +696,14 @@ impl NullBrainProvider {
                         reason: "planner selected model merge after structured delegation result"
                             .to_string(),
                         confidence: 0.81,
+                        control: Some(PlanControlMetadata {
+                            kind: PlanControlKind::DelegationResultMerge,
+                            frontloaded: false,
+                            follow_up_goal: None,
+                            delegation_result_kind: Some(observation.result_contract.kind.clone()),
+                            confirmation_source: None,
+                            status_answer_count: None,
+                        }),
                         payload: serde_json::json!({
                             "kind": "delegation-result-merge",
                             "delegation_kind": format!("{:?}", observation.result_contract.kind),
@@ -649,7 +735,7 @@ impl NullBrainProvider {
                     request,
                     &original_request,
                     "finish the control-path recovery",
-                    "control-follow-up",
+                    PlanControlKind::ControlFollowUp,
                     QueueUpdateAction::Replace,
                 );
             }
@@ -658,6 +744,14 @@ impl NullBrainProvider {
                 instruction: None,
                 reason: "planner selected model follow-up after control observation".to_string(),
                 confidence: 0.74,
+                control: Some(PlanControlMetadata {
+                    kind: PlanControlKind::ControlFollowUp,
+                    frontloaded: false,
+                    follow_up_goal: None,
+                    delegation_result_kind: None,
+                    confirmation_source: None,
+                    status_answer_count: None,
+                }),
                 payload: serde_json::json!({ "kind": "control-follow-up" }),
             });
         }
@@ -673,7 +767,7 @@ impl NullBrainProvider {
                     request,
                     &original_request,
                     "recover from the timeout and finish the task",
-                    "timeout-follow-up",
+                    PlanControlKind::ControlFollowUp,
                     QueueUpdateAction::Replace,
                 );
             }
@@ -682,6 +776,14 @@ impl NullBrainProvider {
                 instruction: None,
                 reason: "planner selected model follow-up after timeout observation".to_string(),
                 confidence: 0.72,
+                control: Some(PlanControlMetadata {
+                    kind: PlanControlKind::ControlFollowUp,
+                    frontloaded: false,
+                    follow_up_goal: None,
+                    delegation_result_kind: None,
+                    confirmation_source: None,
+                    status_answer_count: None,
+                }),
                 payload: serde_json::json!({ "kind": "timeout-follow-up" }),
             });
         }
@@ -695,7 +797,7 @@ impl NullBrainProvider {
                     request,
                     &observation.originating_request,
                     "integrate the critic review and finish the task",
-                    "critic-review-noop",
+                    PlanControlKind::ControlFollowUp,
                     QueueUpdateAction::Replace,
                 );
             }
@@ -704,6 +806,14 @@ impl NullBrainProvider {
                 instruction: Some(observation.originating_request),
                 reason: "planner recorded critic review without scheduling a new step".to_string(),
                 confidence: 0.55,
+                control: Some(PlanControlMetadata {
+                    kind: PlanControlKind::ControlFollowUp,
+                    frontloaded: false,
+                    follow_up_goal: None,
+                    delegation_result_kind: None,
+                    confirmation_source: None,
+                    status_answer_count: None,
+                }),
                 payload: serde_json::json!({ "kind": "critic-review-noop" }),
             });
         }
@@ -714,6 +824,7 @@ impl NullBrainProvider {
                 instruction: None,
                 reason: "request already uses an explicit execution prefix".to_string(),
                 confidence: 0.95,
+                control: None,
                 payload: serde_json::json!({ "kind": "explicit-prefix" }),
             });
         }
@@ -729,6 +840,7 @@ impl NullBrainProvider {
                     instruction: Some(format!("search:{term}:.")),
                     reason: "planner selected search tool for lookup-style request".to_string(),
                     confidence: 0.92,
+                    control: None,
                     payload: serde_json::json!({
                         "tool_name": "search",
                         "pattern": term,
@@ -757,6 +869,7 @@ impl NullBrainProvider {
                     instruction: Some(format!("fs:read:{path}")),
                     reason: "planner selected filesystem read for file-open request".to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({
                         "tool_name": "filesystem",
                         "action": "read",
@@ -783,6 +896,7 @@ impl NullBrainProvider {
                     reason: "planner selected filesystem list for directory listing request"
                         .to_string(),
                     confidence: 0.9,
+                    control: None,
                     payload: serde_json::json!({
                         "tool_name": "filesystem",
                         "action": "list",
@@ -813,6 +927,7 @@ impl NullBrainProvider {
                     reason: "planner selected knowledge provider for research-style request"
                         .to_string(),
                     confidence: 0.88,
+                    control: None,
                     payload: serde_json::json!({ "query": query }),
                 };
                 if should_frontload_follow_up && has_model {
@@ -839,6 +954,7 @@ impl NullBrainProvider {
                     reason: "planner selected action provider for explicit action request"
                         .to_string(),
                     confidence: 0.87,
+                    control: None,
                     payload: serde_json::json!({ "action": name, "payload": {} }),
                 };
                 if should_frontload_follow_up && has_model {
@@ -870,6 +986,7 @@ impl NullBrainProvider {
                     reason: "planner selected shell replay for repeat-last-output request"
                         .to_string(),
                     confidence: 0.93,
+                    control: None,
                     payload: serde_json::json!({
                         "tool_name": "shell",
                         "command": format!("printf '{escaped}\\n'")
@@ -884,6 +1001,7 @@ impl NullBrainProvider {
                 instruction: None,
                 reason: "planner kept request on model path".to_string(),
                 confidence: 0.6,
+                control: None,
                 payload: serde_json::json!({ "fallback": "model" }),
             })
         } else if has_knowledge {
@@ -893,6 +1011,7 @@ impl NullBrainProvider {
                 reason: "planner fell back to knowledge path because no model binding is available"
                     .to_string(),
                 confidence: 0.45,
+                control: None,
                 payload: serde_json::json!({ "query": normalized }),
             })
         } else if profile.result_schema == "application/json" && has_action {
@@ -901,6 +1020,7 @@ impl NullBrainProvider {
                 instruction: Some("action:default:{}".to_string()),
                 reason: "planner fell back to action path for json-oriented profile".to_string(),
                 confidence: 0.35,
+                control: None,
                 payload: serde_json::json!({ "action": "default", "payload": {} }),
             })
         } else {
@@ -909,6 +1029,7 @@ impl NullBrainProvider {
                 instruction: None,
                 reason: "planner produced no rewrite and left the request unchanged".to_string(),
                 confidence: 0.2,
+                control: None,
                 payload: serde_json::json!({ "fallback": "unchanged" }),
             })
         }
@@ -994,8 +1115,16 @@ impl NullBrainProvider {
             },
             queue_update_action: Some(QueueUpdateAction::Replace),
             decision: PlanDecision {
+                control: Some(PlanControlMetadata {
+                    kind: PlanControlKind::FrontloadedFollowUp,
+                    frontloaded: true,
+                    follow_up_goal: Some(follow_up_goal.to_string()),
+                    delegation_result_kind: None,
+                    confirmation_source: None,
+                    status_answer_count: None,
+                }),
                 payload: serde_json::json!({
-                    "kind": "frontloaded-follow-up",
+                    "kind": Self::plan_control_label(&PlanControlKind::FrontloadedFollowUp),
                     "follow_up_goal": follow_up_goal,
                 }),
                 ..decision
@@ -1010,7 +1139,7 @@ impl NullBrainProvider {
         request: &str,
         logical_request: &str,
         follow_up_goal: &str,
-        kind: &str,
+        kind: PlanControlKind,
         queue_update_action: QueueUpdateAction,
     ) -> String {
         let artifact = PlanningArtifact {
@@ -1040,8 +1169,24 @@ impl NullBrainProvider {
                 reason: "planner front-loaded a control-path follow-up due to low planner budget"
                     .to_string(),
                 confidence: 0.79,
+                control: Some(PlanControlMetadata {
+                    kind: kind.clone(),
+                    frontloaded: true,
+                    follow_up_goal: Some(follow_up_goal.to_string()),
+                    delegation_result_kind: None,
+                    confirmation_source: match kind {
+                        PlanControlKind::ResumedHistoryConfirmationFollowUp => {
+                            Some(ResumeConfirmationSource::HistoryBased)
+                        }
+                        PlanControlKind::ResumedLowBudgetConfirmationFollowUp => {
+                            Some(ResumeConfirmationSource::LowBudget)
+                        }
+                        _ => None,
+                    },
+                    status_answer_count: None,
+                }),
                 payload: serde_json::json!({
-                    "kind": kind,
+                    "kind": Self::plan_control_label(&kind),
                     "frontloaded": true,
                     "follow_up_goal": follow_up_goal,
                 }),
@@ -1182,9 +1327,10 @@ mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
     use xagents_core::{
         AgentProfile, ControlPlaneBudgetSnapshot, CriticReviewObservation, DelegationObservation,
-        ExternalObservationRequest, PermissionDeniedObservation, PlannedExecutionPath,
-        PlannerContextPacket, PlannerObservation, PlanningArtifact, QueueUpdateAction,
-        ReviewObservation, TaskStepId, TaskStepKind, TimeoutObservation, ToolFailureObservation,
+        ExternalObservationRequest, PermissionDeniedObservation, PlanControlKind,
+        PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+        QueueUpdateAction, ResumeConfirmationSource, ReviewObservation, TaskStepId, TaskStepKind,
+        TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -1656,10 +1802,12 @@ mod tests {
                 .contains("summarize the knowledge result and finish the task")
         );
         assert_eq!(
-            artifact.decision.payload.get("kind"),
-            Some(&serde_json::Value::String(
-                "frontloaded-follow-up".to_string()
-            ))
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .map(|control| &control.kind),
+            Some(&PlanControlKind::FrontloadedFollowUp)
         );
     }
 
@@ -1747,9 +1895,12 @@ mod tests {
                 .instruction
                 .contains("finish the control-path recovery")
         );
-        assert_eq!(
-            artifact.decision.payload.get("frontloaded"),
-            Some(&serde_json::Value::Bool(true))
+        assert!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .is_some_and(|control| control.frontloaded)
         );
     }
 
@@ -1794,14 +1945,15 @@ mod tests {
             "planner preserved resumed status follow-up after prior status answers"
         );
         assert_eq!(
-            decision.payload.get("kind"),
-            Some(&serde_json::Value::String(
-                "resumed-status-follow-up".to_string()
-            ))
+            decision.control.as_ref().map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedStatusFollowUp)
         );
         assert_eq!(
-            decision.payload.get("status_answer_count"),
-            Some(&serde_json::Value::from(2))
+            decision
+                .control
+                .as_ref()
+                .and_then(|control| control.status_answer_count),
+            Some(2)
         );
     }
 
@@ -1859,14 +2011,15 @@ mod tests {
         assert_eq!(decision.path, PlannedExecutionPath::Model);
         assert_eq!(decision.instruction, None);
         assert_eq!(
-            decision.payload.get("kind"),
-            Some(&serde_json::Value::String(
-                "resumed-resume-confirmation-follow-up".to_string()
-            ))
+            decision.control.as_ref().map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedResumeConfirmationFollowUp)
         );
         assert_eq!(
-            decision.payload.get("confirmation_source"),
-            Some(&serde_json::Value::String("low-budget-history".to_string()))
+            decision
+                .control
+                .as_ref()
+                .and_then(|control| control.confirmation_source.clone()),
+            Some(ResumeConfirmationSource::LowBudget)
         );
     }
 
@@ -1932,14 +2085,19 @@ mod tests {
                 .contains("finish the resumed confirmation flow and stop cleanly")
         );
         assert_eq!(
-            artifact.decision.payload.get("kind"),
-            Some(&serde_json::Value::String(
-                "resumed-history-confirmation-follow-up".to_string()
-            ))
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedHistoryConfirmationFollowUp)
         );
-        assert_eq!(
-            artifact.decision.payload.get("frontloaded"),
-            Some(&serde_json::Value::Bool(true))
+        assert!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .is_some_and(|control| control.frontloaded)
         );
         assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
     }
@@ -2005,10 +2163,12 @@ mod tests {
                 .contains("finish the resumed confirmation flow")
         );
         assert_eq!(
-            artifact.decision.payload.get("kind"),
-            Some(&serde_json::Value::String(
-                "resumed-low-budget-confirmation-follow-up".to_string()
-            ))
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedLowBudgetConfirmationFollowUp)
         );
         assert_eq!(
             artifact.queue_update_action,
