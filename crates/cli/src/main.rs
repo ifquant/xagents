@@ -77,6 +77,10 @@ enum Commands {
         #[arg(long)]
         status_answer_max: Option<usize>,
         #[arg(long)]
+        resumed_append_min: Option<usize>,
+        #[arg(long)]
+        resumed_append_max: Option<usize>,
+        #[arg(long)]
         updated_after_ns: Option<u128>,
         #[arg(long)]
         updated_before_ns: Option<u128>,
@@ -121,6 +125,10 @@ enum Commands {
         #[arg(long)]
         status_answer_max: Option<usize>,
         #[arg(long)]
+        resumed_append_min: Option<usize>,
+        #[arg(long)]
+        resumed_append_max: Option<usize>,
+        #[arg(long)]
         updated_after_ns: Option<u128>,
         #[arg(long)]
         updated_before_ns: Option<u128>,
@@ -160,6 +168,7 @@ enum CliTraceSort {
     PlannerRoundsConsumed,
     NonConsumingResumed,
     StatusAnswers,
+    ResumedAppendPlans,
     TraceId,
 }
 
@@ -294,6 +303,8 @@ async fn main() -> Result<()> {
             non_consuming_resumed_max,
             status_answer_min,
             status_answer_max,
+            resumed_append_min,
+            resumed_append_max,
             updated_after_ns,
             updated_before_ns,
             group_by,
@@ -329,6 +340,8 @@ async fn main() -> Result<()> {
                     non_consuming_resumed_max,
                     status_answer_min,
                     status_answer_max,
+                    resumed_append_min,
+                    resumed_append_max,
                     updated_after_ns,
                     updated_before_ns,
                     compare_updated_after_ns: None,
@@ -361,6 +374,8 @@ async fn main() -> Result<()> {
             non_consuming_resumed_max,
             status_answer_min,
             status_answer_max,
+            resumed_append_min,
+            resumed_append_max,
             updated_after_ns,
             updated_before_ns,
             compare_updated_after_ns,
@@ -390,6 +405,8 @@ async fn main() -> Result<()> {
                     non_consuming_resumed_max,
                     status_answer_min,
                     status_answer_max,
+                    resumed_append_min,
+                    resumed_append_max,
                     updated_after_ns,
                     updated_before_ns,
                     compare_updated_after_ns,
@@ -500,6 +517,7 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
         trace.non_consuming_resumed_count
     );
     println!("trace_status_answers={}", trace.status_answer_count);
+    println!("trace_resumed_appends={}", trace.resumed_append_count);
     println!("trace_events={}", trace.event_count);
     println!("trace_last_updated_at_ns={}", trace.last_updated_at_ns);
 }
@@ -536,6 +554,14 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     println!(
         "stats_status_answer_traces={}",
         result.stats.status_answer_traces
+    );
+    println!(
+        "stats_resumed_append_total={}",
+        result.stats.resumed_append_total
+    );
+    println!(
+        "stats_resumed_append_traces={}",
+        result.stats.resumed_append_traces
     );
     for (provenance, count) in &result.stats.resume_provenance_counts {
         println!("stats_resume_provenance_{provenance}={count}");
@@ -584,6 +610,14 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         println!(
             "baseline_stats_non_consuming_resumed_traces={}",
             comparison.baseline_stats.non_consuming_resumed_traces
+        );
+        println!(
+            "baseline_stats_resumed_append_total={}",
+            comparison.baseline_stats.resumed_append_total
+        );
+        println!(
+            "baseline_stats_resumed_append_traces={}",
+            comparison.baseline_stats.resumed_append_traces
         );
         for (provenance, count) in &comparison.baseline_stats.resume_provenance_counts {
             println!("baseline_stats_resume_provenance_{provenance}={count}");
@@ -682,6 +716,7 @@ impl From<CliTraceSort> for PlanningTraceSort {
             CliTraceSort::PlannerRoundsConsumed => PlanningTraceSort::PlannerRoundsConsumed,
             CliTraceSort::NonConsumingResumed => PlanningTraceSort::NonConsumingResumed,
             CliTraceSort::StatusAnswers => PlanningTraceSort::StatusAnswers,
+            CliTraceSort::ResumedAppendPlans => PlanningTraceSort::ResumedAppendPlans,
             CliTraceSort::TraceId => PlanningTraceSort::TraceId,
         }
     }

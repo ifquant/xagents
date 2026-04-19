@@ -90,6 +90,8 @@ pub struct PlanningTraceSummary {
     pub non_consuming_resumed_count: usize,
     #[serde(default)]
     pub status_answer_count: usize,
+    #[serde(default)]
+    pub resumed_append_count: usize,
     pub event_count: usize,
     #[serde(default)]
     pub last_updated_at_ns: u128,
@@ -103,6 +105,7 @@ pub enum PlanningTraceSort {
     PlannerRoundsConsumed,
     NonConsumingResumed,
     StatusAnswers,
+    ResumedAppendPlans,
     TraceId,
 }
 
@@ -121,6 +124,8 @@ pub struct PlanningTraceQuery {
     pub non_consuming_resumed_max: Option<usize>,
     pub status_answer_min: Option<usize>,
     pub status_answer_max: Option<usize>,
+    pub resumed_append_min: Option<usize>,
+    pub resumed_append_max: Option<usize>,
     pub updated_after_ns: Option<u128>,
     pub updated_before_ns: Option<u128>,
     pub compare_updated_after_ns: Option<u128>,
@@ -171,6 +176,8 @@ pub struct PlanningTraceAggregateStats {
     pub non_consuming_resumed_traces: usize,
     pub status_answer_total: usize,
     pub status_answer_traces: usize,
+    pub resumed_append_total: usize,
+    pub resumed_append_traces: usize,
     pub resume_provenance_counts: BTreeMap<String, usize>,
     pub resume_confirmation_source_counts: BTreeMap<String, usize>,
     pub dominant_resume_confirmation_pattern_counts: BTreeMap<String, usize>,
@@ -398,6 +405,7 @@ impl PlanningTraceSummary {
             planner_rounds_consumed: 0,
             non_consuming_resumed_count: 0,
             status_answer_count: 0,
+            resumed_append_count: 0,
             event_count: 0,
             last_updated_at_ns: 0,
         };
@@ -511,6 +519,7 @@ impl PlanningTraceSummary {
                         )
                     )
                 {
+                    self.resumed_append_count += 1;
                     if self.plan_control_kind.is_none() {
                         self.plan_control_kind = plan_control_kind.clone();
                     }
@@ -1089,6 +1098,7 @@ impl FileSessionStore {
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
                 status_answer_count: 0,
+                resumed_append_count: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -1416,6 +1426,7 @@ fn rebuild_trace_summaries_from_events(
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
                 status_answer_count: 0,
+                resumed_append_count: 0,
                 event_count: 0,
                 last_updated_at_ns: 0,
             };
@@ -1516,6 +1527,12 @@ fn trace_matches_query(
     let status_answer_max_matches = query
         .status_answer_max
         .is_none_or(|expected| trace.status_answer_count <= expected);
+    let resumed_append_min_matches = query
+        .resumed_append_min
+        .is_none_or(|expected| trace.resumed_append_count >= expected);
+    let resumed_append_max_matches = query
+        .resumed_append_max
+        .is_none_or(|expected| trace.resumed_append_count <= expected);
     let updated_after_matches =
         updated_after_ns.is_none_or(|expected| trace.last_updated_at_ns >= expected);
     let updated_before_matches =
@@ -1533,6 +1550,8 @@ fn trace_matches_query(
         && non_consuming_resumed_max_matches
         && status_answer_min_matches
         && status_answer_max_matches
+        && resumed_append_min_matches
+        && resumed_append_max_matches
         && updated_after_matches
         && updated_before_matches
 }
@@ -1585,6 +1604,13 @@ fn sort_trace_summaries(traces: &mut [PlanningTraceSummary], sort: &PlanningTrac
             right
                 .status_answer_count
                 .cmp(&left.status_answer_count)
+                .then_with(|| right.last_updated_at_ns.cmp(&left.last_updated_at_ns))
+                .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
+        }),
+        PlanningTraceSort::ResumedAppendPlans => traces.sort_by(|left, right| {
+            right
+                .resumed_append_count
+                .cmp(&left.resumed_append_count)
                 .then_with(|| right.last_updated_at_ns.cmp(&left.last_updated_at_ns))
                 .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
         }),
@@ -1678,6 +1704,20 @@ fn sort_global_trace_summaries(traces: &mut [SessionTraceSummary], sort: &Planni
                 .then_with(|| right.session_id.0.cmp(&left.session_id.0))
                 .then_with(|| left.trace.trace_id.0.cmp(&right.trace.trace_id.0))
         }),
+        PlanningTraceSort::ResumedAppendPlans => traces.sort_by(|left, right| {
+            right
+                .trace
+                .resumed_append_count
+                .cmp(&left.trace.resumed_append_count)
+                .then_with(|| {
+                    right
+                        .trace
+                        .last_updated_at_ns
+                        .cmp(&left.trace.last_updated_at_ns)
+                })
+                .then_with(|| right.session_id.0.cmp(&left.session_id.0))
+                .then_with(|| left.trace.trace_id.0.cmp(&right.trace.trace_id.0))
+        }),
         PlanningTraceSort::TraceId => traces.sort_by(|left, right| {
             left.trace
                 .trace_id
@@ -1714,6 +1754,8 @@ fn aggregate_trace_stats(
     let mut non_consuming_resumed_traces = 0;
     let mut status_answer_total = 0;
     let mut status_answer_traces = 0;
+    let mut resumed_append_total = 0;
+    let mut resumed_append_traces = 0;
 
     for trace in traces {
         planner_rounds_consumed_total += trace.trace.planner_rounds_consumed;
@@ -1727,6 +1769,10 @@ fn aggregate_trace_stats(
         status_answer_total += trace.trace.status_answer_count;
         if trace.trace.status_answer_count > 0 {
             status_answer_traces += 1;
+        }
+        resumed_append_total += trace.trace.resumed_append_count;
+        if trace.trace.resumed_append_count > 0 {
+            resumed_append_traces += 1;
         }
         if let Some(resume_provenance) = &trace.trace.resume_provenance {
             let key = format!("{resume_provenance:?}");
@@ -1879,6 +1925,8 @@ fn aggregate_trace_stats(
         non_consuming_resumed_traces,
         status_answer_total,
         status_answer_traces,
+        resumed_append_total,
+        resumed_append_traces,
         resume_provenance_counts,
         resume_confirmation_source_counts,
         dominant_resume_confirmation_pattern_counts,
@@ -2848,6 +2896,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -2866,6 +2915,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 5,
                     last_updated_at_ns: 20,
                 },
@@ -2884,6 +2934,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -2904,6 +2955,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -2945,6 +2998,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -2963,6 +3017,7 @@ mod tests {
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 4,
                     last_updated_at_ns: 20,
                 },
@@ -2981,6 +3036,7 @@ mod tests {
                     planner_rounds_consumed: 3,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 6,
                     last_updated_at_ns: 30,
                 },
@@ -3001,6 +3057,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3043,6 +3101,7 @@ mod tests {
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -3061,6 +3120,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 20,
                 },
@@ -3079,6 +3139,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
                     status_answer_count: 2,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -3099,6 +3160,8 @@ mod tests {
             non_consuming_resumed_max: Some(2),
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3141,6 +3204,7 @@ mod tests {
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -3159,6 +3223,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 20,
                 },
@@ -3177,6 +3242,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
                     status_answer_count: 3,
+                    resumed_append_count: 0,
                     event_count: 4,
                     last_updated_at_ns: 30,
                 },
@@ -3197,6 +3263,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: Some(1),
             status_answer_max: Some(3),
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3213,6 +3281,111 @@ mod tests {
         assert_eq!(result.returned, 2);
         assert_eq!(result.traces[0].trace_id.0, "trace-003");
         assert_eq!(result.traces[1].trace_id.0, "trace-002");
+    }
+
+    #[test]
+    fn session_trace_query_filters_and_sorts_by_resumed_append_count() {
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-001".to_string()),
+                    request: Some("plain".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    resume_provenance: None,
+                    resume_confirmation_source: None,
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 1,
+                    non_consuming_resumed_count: 0,
+                    status_answer_count: 0,
+                    resumed_append_count: 0,
+                    event_count: 2,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-002".to_string()),
+                    request: Some("single append".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 1,
+                    event_count: 3,
+                    last_updated_at_ns: 20,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-003".to_string()),
+                    request: Some("double append".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 2,
+                    event_count: 4,
+                    last_updated_at_ns: 30,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            plan_control_kind: None,
+            outcome: None,
+            resume_provenance: None,
+            resume_confirmation_source: None,
+            dominant_resume_confirmation_source: None,
+            dominant_resume_confirmation_control_kind: None,
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
+            non_consuming_resumed_min: None,
+            non_consuming_resumed_max: None,
+            status_answer_min: None,
+            status_answer_max: None,
+            resumed_append_min: Some(1),
+            resumed_append_max: Some(2),
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            sort: PlanningTraceSort::ResumedAppendPlans,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(result.total, 2);
+        assert_eq!(result.returned, 2);
+        assert_eq!(result.traces[0].trace_id.0, "trace-003");
+        assert_eq!(result.traces[0].resumed_append_count, 2);
+        assert_eq!(result.traces[1].trace_id.0, "trace-002");
+        assert_eq!(result.traces[1].resumed_append_count, 1);
     }
 
     #[test]
@@ -3239,6 +3412,7 @@ mod tests {
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 2,
                     last_updated_at_ns: 10,
                 },
@@ -3257,6 +3431,7 @@ mod tests {
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 4,
                     last_updated_at_ns: 20,
                 },
@@ -3275,6 +3450,7 @@ mod tests {
                     planner_rounds_consumed: 2,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -3295,6 +3471,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3341,6 +3519,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 10,
                 },
@@ -3359,6 +3538,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 20,
                 },
@@ -3379,6 +3559,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -3399,6 +3580,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3433,6 +3616,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3478,6 +3663,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 10,
                 },
@@ -3496,6 +3682,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 20,
                 },
@@ -3516,6 +3703,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -3536,6 +3724,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3581,6 +3771,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 10,
                 },
@@ -3602,6 +3793,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 20,
                 },
@@ -3625,6 +3817,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 3,
                     last_updated_at_ns: 30,
                 },
@@ -3647,6 +3840,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: None,
             updated_before_ns: None,
             compare_updated_after_ns: None,
@@ -3765,6 +3960,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -3888,6 +4085,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -3933,6 +4132,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
+                    resumed_append_count: 0,
                     event_count: 1,
                     last_updated_at_ns: 100,
                 },
@@ -3951,6 +4151,7 @@ mod tests {
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
+                    resumed_append_count: 0,
                     event_count: 1,
                     last_updated_at_ns: 300,
                 },
@@ -3971,6 +4172,8 @@ mod tests {
             non_consuming_resumed_max: None,
             status_answer_min: None,
             status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
             updated_after_ns: Some(200),
             updated_before_ns: Some(400),
             compare_updated_after_ns: None,
@@ -4093,6 +4296,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -4274,6 +4479,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: Some(current_ns.saturating_sub(1)),
                 updated_before_ns: Some(current_ns + 1),
                 compare_updated_after_ns: Some(baseline_ns.saturating_sub(1)),
@@ -4433,6 +4640,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -4594,6 +4803,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -4764,6 +4975,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -4890,6 +5103,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -5020,6 +5235,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -5150,6 +5367,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -5303,6 +5522,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -5456,6 +5677,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -5586,6 +5809,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -5738,6 +5963,8 @@ mod tests {
                 non_consuming_resumed_max: None,
                 status_answer_min: None,
                 status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
                 updated_after_ns: None,
                 updated_before_ns: None,
                 compare_updated_after_ns: None,
@@ -5773,8 +6000,112 @@ mod tests {
                 .grouped_counts
                 .get(
                     "outcome:message_merged|resume_confirmation_source:LowBudget|plan_control_kind:ResumedLowBudgetConfirmationFollowUp"
-                ),
+            ),
             Some(&1)
         );
+    }
+
+    #[tokio::test]
+    async fn search_reports_resumed_append_aggregate_stats() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let low = SessionId("session-low-append".to_string());
+        let high = SessionId("session-high-append".to_string());
+
+        fs::create_dir_all(dir.path().join("trace-summaries"))
+            .await
+            .expect("trace summaries dir");
+
+        fs::write(
+            store.trace_summaries_path(&low),
+            serde_json::to_vec_pretty(&vec![PlanningTraceSummary {
+                trace_id: PlanningTraceId("trace-low".to_string()),
+                request: Some("low".to_string()),
+                path: Some(PlannedExecutionPath::Model),
+                plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                instruction: None,
+                outcome: Some("message_merged".to_string()),
+                observation_count: 1,
+                resume_count: 1,
+                resume_provenance: None,
+                resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                dominant_resume_confirmation_pattern: None,
+                planner_rounds_consumed: 0,
+                non_consuming_resumed_count: 1,
+                status_answer_count: 1,
+                resumed_append_count: 1,
+                event_count: 3,
+                last_updated_at_ns: 10,
+            }])
+            .expect("serialize low summary"),
+        )
+        .await
+        .expect("write low summary");
+
+        fs::write(
+            store.trace_summaries_path(&high),
+            serde_json::to_vec_pretty(&vec![PlanningTraceSummary {
+                trace_id: PlanningTraceId("trace-high".to_string()),
+                request: Some("high".to_string()),
+                path: Some(PlannedExecutionPath::Model),
+                plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                instruction: None,
+                outcome: Some("message_merged".to_string()),
+                observation_count: 1,
+                resume_count: 1,
+                resume_provenance: None,
+                resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                dominant_resume_confirmation_pattern: None,
+                planner_rounds_consumed: 0,
+                non_consuming_resumed_count: 1,
+                status_answer_count: 1,
+                resumed_append_count: 2,
+                event_count: 4,
+                last_updated_at_ns: 20,
+            }])
+            .expect("serialize high summary"),
+        )
+        .await
+        .expect("write high summary");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                resumed_append_min: Some(1),
+                resumed_append_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: Vec::new(),
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::ResumedAppendPlans,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(result.total, 2);
+        assert_eq!(result.stats.resumed_append_total, 3);
+        assert_eq!(result.stats.resumed_append_traces, 2);
+        assert_eq!(result.traces[0].trace.trace_id.0, "trace-high");
+        assert_eq!(result.traces[0].trace.resumed_append_count, 2);
+        assert_eq!(result.traces[1].trace.trace_id.0, "trace-low");
+        assert_eq!(result.traces[1].trace.resumed_append_count, 1);
     }
 }
