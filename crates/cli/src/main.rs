@@ -157,6 +157,7 @@ enum CliResumeProvenance {
     ExplicitContinue,
     LowBudgetPreplannedWrapUp,
     LowBudgetStatusFollowUpConfirmation,
+    HistoryBasedStatusFollowUpConfirmation,
 }
 
 #[tokio::main]
@@ -586,6 +587,9 @@ impl From<CliResumeProvenance> for ResumeProvenance {
             }
             CliResumeProvenance::LowBudgetStatusFollowUpConfirmation => {
                 ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+            }
+            CliResumeProvenance::HistoryBasedStatusFollowUpConfirmation => {
+                ResumeProvenance::HistoryBasedStatusFollowUpConfirmation
             }
         }
     }

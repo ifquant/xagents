@@ -379,13 +379,12 @@ impl NullBrainProvider {
                 resume_provenance_history,
                 ..
             }) => resume_provenance_history.clone(),
-            _ => packet.as_ref().map_or_else(Vec::new, |packet| {
-                packet.resume_provenance_history.clone()
-            }),
+            _ => packet
+                .as_ref()
+                .map_or_else(Vec::new, |packet| packet.resume_provenance_history.clone()),
         };
         let prior_status_resume_confirmations = resume_provenance_history.iter().any(|entry| {
-            entry.provenance
-                == xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+            entry.provenance == xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation
                 && entry.count > 0
         });
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");

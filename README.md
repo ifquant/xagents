@@ -230,7 +230,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 这条恢复历史现在还可以跨出“最后一轮 budget”本身：只要 session 已经证明过一次 `status-check -> confirmation -> direct resume` 链成立，后续弱确认词也可以在非低预算场景下直接续跑 unfinished queue，并用新的 `HistoryBasedStatusFollowUpConfirmation` provenance 显式落盘
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
 - `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，并在 summary 里直接显示 `ResumeProvenance`；trace summary 也会记录 `resume_count`
-- `xagents trace` / `xagents trace-search` 现在还可以直接按 `resume_provenance` 过滤，快速找出“显式 continue”、“low-budget preplanned wrap-up”或“status-follow-up confirmation”触发的 direct resume traces
+- `xagents trace` / `xagents trace-search` 现在还可以直接按 `resume_provenance` 过滤，快速找出“显式 continue”、“low-budget preplanned wrap-up”、“status-follow-up confirmation”，以及新的 `HistoryBasedStatusFollowUpConfirmation` 触发的 direct resume traces
 - `trace-search` 的 aggregate/comparison 输出现在也会带 `resume_provenance` 分布和 delta，所以跨 session 看 resumed continuation heuristic 命中情况时，不必再自己扫 summary 列表
 - 对于不带 queue update 的 resumed status-check，trace 现在也会直接显示成 `resume-observe` / `prepared-resume-observe`，而不是继续混在普通 `observe` 里
 - `PlannerDecisionRecorded` 现在还会显式区分这次 decision 是否真的消耗了一轮 planner budget；direct resume 和 model follow-up 这类“有 artifact 但没走 planner router”的决策不会再污染后续 control-plane 预算

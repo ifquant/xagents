@@ -2742,6 +2742,23 @@ mod tests {
                     event_count: 3,
                     last_updated_at_ns: 20,
                 },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-003".to_string()),
+                    request: Some("ok".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(
+                        ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    ),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    event_count: 3,
+                    last_updated_at_ns: 30,
+                },
             ],
         };
 
@@ -2773,6 +2790,36 @@ mod tests {
         assert_eq!(
             result.traces[0].resume_provenance,
             Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
+        );
+
+        let history_based = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            outcome: None,
+            resume_provenance: Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation),
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
+            non_consuming_resumed_min: None,
+            non_consuming_resumed_max: None,
+            status_answer_min: None,
+            status_answer_max: None,
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            sort: PlanningTraceSort::Recent,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(history_based.total, 1);
+        assert_eq!(history_based.returned, 1);
+        assert_eq!(history_based.traces[0].trace_id.0, "trace-003");
+        assert_eq!(
+            history_based.traces[0].resume_provenance,
+            Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation)
         );
     }
 

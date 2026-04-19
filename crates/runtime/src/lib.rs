@@ -988,8 +988,7 @@ impl AgentRuntime {
                         *status_answer_count,
                         resume_provenance_history,
                     ) && resume_provenance_history.iter().any(|entry| {
-                        entry.provenance
-                            == ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+                        entry.provenance == ResumeProvenance::LowBudgetStatusFollowUpConfirmation
                             && entry.count > 0
                     });
                 let low_budget_status_resume_confirmation =
@@ -6454,19 +6453,17 @@ mod tests {
 
     #[test]
     fn weak_status_confirmation_requires_resume_provenance_history() {
-        assert!(AgentRuntime::request_prefers_status_answer_resume_confirmation(
-            "ok",
-            1,
-            &[ResumeProvenanceHistoryEntry {
-                provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
-                count: 1,
-            }],
-        ));
-        assert!(!AgentRuntime::request_prefers_status_answer_resume_confirmation(
-            "ok",
-            1,
-            &[],
-        ));
+        assert!(
+            AgentRuntime::request_prefers_status_answer_resume_confirmation(
+                "ok",
+                1,
+                &[ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+            )
+        );
+        assert!(!AgentRuntime::request_prefers_status_answer_resume_confirmation("ok", 1, &[],));
     }
 
     #[tokio::test]
@@ -6536,14 +6533,19 @@ mod tests {
 
         assert!(!decision.consumed_planner_round);
         assert!(decision.non_consuming_resumed);
-        assert_eq!(decision.queue_update_action, Some(QueueUpdateAction::Resume));
+        assert_eq!(
+            decision.queue_update_action,
+            Some(QueueUpdateAction::Resume)
+        );
         assert_eq!(
             decision.resume_provenance,
             Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation)
         );
-        assert!(decision
-            .reason
-            .contains("history_based_status_resume_confirmation=true"));
+        assert!(
+            decision
+                .reason
+                .contains("history_based_status_resume_confirmation=true")
+        );
     }
 
     #[tokio::test]
