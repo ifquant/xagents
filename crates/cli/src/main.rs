@@ -3,7 +3,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::sync::Arc;
 use xagents_core::{
-    AgentProfile, PlannedExecutionPath, PlanningTraceId, ResumeProvenance, SessionId,
+    AgentProfile, PlanControlKind, PlannedExecutionPath, PlanningTraceId, ResumeProvenance,
+    SessionId,
 };
 use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
@@ -51,6 +52,8 @@ enum Commands {
         trace_id: Option<String>,
         #[arg(long)]
         path: Option<TracePathFilter>,
+        #[arg(long, value_enum)]
+        plan_control_kind: Option<CliPlanControlKind>,
         #[arg(long)]
         outcome: Option<String>,
         #[arg(long, value_enum)]
@@ -89,6 +92,8 @@ enum Commands {
     TraceSearch {
         #[arg(long)]
         path: Option<TracePathFilter>,
+        #[arg(long, value_enum)]
+        plan_control_kind: Option<CliPlanControlKind>,
         #[arg(long)]
         outcome: Option<String>,
         #[arg(long, value_enum)]
@@ -143,6 +148,7 @@ enum TracePathFilter {
 enum CliTraceSort {
     Recent,
     Events,
+    PlanControlKind,
     PlannerRoundsConsumed,
     NonConsumingResumed,
     StatusAnswers,
@@ -168,6 +174,21 @@ enum CliResumeProvenance {
 enum CliResumeConfirmationSource {
     LowBudget,
     HistoryBased,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliPlanControlKind {
+    DelegationStep,
+    DelegationMergeDirective,
+    DelegationResultMerge,
+    FrontloadedFollowUp,
+    ControlFollowUp,
+    ExternalResultFollowUp,
+    ExplicitFollowUp,
+    ResumedStatusFollowUp,
+    ResumedResumeConfirmationFollowUp,
+    ResumedHistoryConfirmationFollowUp,
+    ResumedLowBudgetConfirmationFollowUp,
 }
 
 #[tokio::main]
@@ -242,6 +263,7 @@ async fn main() -> Result<()> {
             session_id,
             trace_id,
             path,
+            plan_control_kind,
             outcome,
             resume_provenance,
             resume_confirmation_source,
@@ -272,6 +294,7 @@ async fn main() -> Result<()> {
             } else {
                 let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
+                    plan_control_kind: plan_control_kind.map(Into::into),
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
@@ -301,6 +324,7 @@ async fn main() -> Result<()> {
         }
         Commands::TraceSearch {
             path,
+            plan_control_kind,
             outcome,
             resume_provenance,
             resume_confirmation_source,
@@ -325,6 +349,7 @@ async fn main() -> Result<()> {
             let result = store
                 .search_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
+                    plan_control_kind: plan_control_kind.map(Into::into),
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
@@ -407,6 +432,9 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     if let Some(path) = &trace.path {
         println!("trace_path={path:?}");
     }
+    if let Some(plan_control_kind) = &trace.plan_control_kind {
+        println!("trace_plan_control_kind={plan_control_kind:?}");
+    }
     if let Some(instruction) = &trace.instruction {
         println!("trace_instruction={instruction}");
     }
@@ -470,6 +498,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for (provenance, count) in &result.stats.resume_provenance_counts {
         println!("stats_resume_provenance_{provenance}={count}");
     }
+    for (kind, count) in &result.stats.plan_control_kind_counts {
+        println!("stats_plan_control_kind_{kind}={count}");
+    }
     for (source, count) in &result.stats.resume_confirmation_source_counts {
         println!("stats_resume_confirmation_source_{source}={count}");
     }
@@ -512,6 +543,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for (provenance, count) in &comparison.baseline_stats.resume_provenance_counts {
             println!("baseline_stats_resume_provenance_{provenance}={count}");
         }
+        for (kind, count) in &comparison.baseline_stats.plan_control_kind_counts {
+            println!("baseline_stats_plan_control_kind_{kind}={count}");
+        }
         for (source, count) in &comparison.baseline_stats.resume_confirmation_source_counts {
             println!("baseline_stats_resume_confirmation_source_{source}={count}");
         }
@@ -529,6 +563,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (provenance, delta) in &comparison.resume_provenance_deltas {
             println!("delta_resume_provenance_{provenance}={delta}");
+        }
+        for (kind, delta) in &comparison.plan_control_kind_deltas {
+            println!("delta_plan_control_kind_{kind}={delta}");
         }
         for (source, delta) in &comparison.resume_confirmation_source_deltas {
             println!("delta_resume_confirmation_source_{source}={delta}");
@@ -586,6 +623,7 @@ impl From<CliTraceSort> for PlanningTraceSort {
         match value {
             CliTraceSort::Recent => PlanningTraceSort::Recent,
             CliTraceSort::Events => PlanningTraceSort::Events,
+            CliTraceSort::PlanControlKind => PlanningTraceSort::PlanControlKind,
             CliTraceSort::PlannerRoundsConsumed => PlanningTraceSort::PlannerRoundsConsumed,
             CliTraceSort::NonConsumingResumed => PlanningTraceSort::NonConsumingResumed,
             CliTraceSort::StatusAnswers => PlanningTraceSort::StatusAnswers,
@@ -626,6 +664,32 @@ impl From<CliResumeConfirmationSource> for ResumeConfirmationSource {
         match value {
             CliResumeConfirmationSource::LowBudget => ResumeConfirmationSource::LowBudget,
             CliResumeConfirmationSource::HistoryBased => ResumeConfirmationSource::HistoryBased,
+        }
+    }
+}
+
+impl From<CliPlanControlKind> for PlanControlKind {
+    fn from(value: CliPlanControlKind) -> Self {
+        match value {
+            CliPlanControlKind::DelegationStep => PlanControlKind::DelegationStep,
+            CliPlanControlKind::DelegationMergeDirective => {
+                PlanControlKind::DelegationMergeDirective
+            }
+            CliPlanControlKind::DelegationResultMerge => PlanControlKind::DelegationResultMerge,
+            CliPlanControlKind::FrontloadedFollowUp => PlanControlKind::FrontloadedFollowUp,
+            CliPlanControlKind::ControlFollowUp => PlanControlKind::ControlFollowUp,
+            CliPlanControlKind::ExternalResultFollowUp => PlanControlKind::ExternalResultFollowUp,
+            CliPlanControlKind::ExplicitFollowUp => PlanControlKind::ExplicitFollowUp,
+            CliPlanControlKind::ResumedStatusFollowUp => PlanControlKind::ResumedStatusFollowUp,
+            CliPlanControlKind::ResumedResumeConfirmationFollowUp => {
+                PlanControlKind::ResumedResumeConfirmationFollowUp
+            }
+            CliPlanControlKind::ResumedHistoryConfirmationFollowUp => {
+                PlanControlKind::ResumedHistoryConfirmationFollowUp
+            }
+            CliPlanControlKind::ResumedLowBudgetConfirmationFollowUp => {
+                PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+            }
         }
     }
 }

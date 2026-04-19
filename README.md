@@ -469,6 +469,7 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 
 - `--offset`
 - `--limit`
+- `--plan-control-kind`
 - `--resume-provenance`
 - `--resume-confirmation-source`
 - `--planner-rounds-consumed-min`
@@ -493,12 +494,13 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 `trace-search` 结果现在还会直接附带最小聚合统计：
 
 - `matched_sessions`
+- `stats.plan_control_kind_counts`
 - `stats.resume_provenance_counts`
 - `stats.resume_confirmation_source_counts`
 - `stats.path_counts`
 - `stats.outcome_counts`
 
-CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定是否展开具体 trace。
+CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定是否展开具体 trace。`plan_control_kind` 现在也已经进入 summary/query/aggregate 主路径，所以像 `FrontloadedFollowUp`、`DelegationStep`、`ResumedStatusFollowUp` 这类控制语义，不必再打开 trace detail 才能看见。
 
 如果你只想看某个时间窗口内的 trace，可以直接用纳秒时间戳过滤：
 
@@ -636,7 +638,7 @@ planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue
 
 其中 `PlanningArtifact` 本身现在已经把 `queue_update_action` 提升成顶层字段，`TaskQueueRecorded` 也会同步记录这个动作，明确这次 queue 更新是 `Append`、`Replace`、`Resume` 还是 `Stop`。这样 trace / replay 看到的不只是“队列长什么样”，还能直接看出 coordinator 是在替换当前工作队列，还是在现有队列后面追加步骤。
 
-同一轮里，`PlanDecision` 也开始携带 typed `control` 元数据。像 `frontloaded follow-up`、`delegation merge`、`resumed status follow-up`、`history-based resumed confirmation` 这些原来主要靠 `payload.kind` 区分的路径，现在已经有独立的 `PlanControlKind` 和对应字段。session trace detail 也会把这些 typed control hints 直接展示出来，而不是继续只显示一段 reason 文本。
+同一轮里，`PlanDecision` 也开始携带 typed `control` 元数据。像 `frontloaded follow-up`、`delegation merge`、`resumed status follow-up`、`history-based resumed confirmation` 这些原来主要靠 `payload.kind` 区分的路径，现在已经有独立的 `PlanControlKind` 和对应字段。session trace detail 会直接展示这些 typed control hints，而 `PlanningTraceSummary` / `trace-search` 现在也能直接按 `plan_control_kind` 过滤、排序和聚合，不需要再从 payload 或 detail 节点里反推控制语义。
 
 如果同一个 `PlanningArtifact` 里本来就有多个 `Planned` steps，runtime 现在会把它们收进显式 active queue state：当前 step 成功后，后续 queue step 会直接继续消费，哪怕中间经过的是 `model` step，也不需要先回 planner 重新生成下一步。只有 queue 用完，或者遇到 failure / deny / timeout / review 这类控制分支时，才重新进入 replan。
 

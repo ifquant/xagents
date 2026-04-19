@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
-    ControlPlaneBudgetSnapshot, ExecutionEvent, PlannedExecutionPath, PlannerObservation,
-    PlanningTraceId, QueueUpdateAction, ResumeProvenance, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot,
+    ControlPlaneBudgetSnapshot, ExecutionEvent, PlanControlKind, PlannedExecutionPath,
+    PlannerObservation, PlanningTraceId, QueueUpdateAction, ResumeProvenance, SessionCompaction,
+    SessionId, SessionMemoryPacket, SessionSnapshot,
 };
 
 pub use xagents_core::ResumeConfirmationSource;
@@ -69,6 +69,8 @@ pub struct PlanningTraceSummary {
     pub trace_id: PlanningTraceId,
     pub request: Option<String>,
     pub path: Option<PlannedExecutionPath>,
+    #[serde(default)]
+    pub plan_control_kind: Option<PlanControlKind>,
     pub instruction: Option<String>,
     pub outcome: Option<String>,
     #[serde(default)]
@@ -94,6 +96,7 @@ pub struct PlanningTraceSummary {
 pub enum PlanningTraceSort {
     Recent,
     Events,
+    PlanControlKind,
     PlannerRoundsConsumed,
     NonConsumingResumed,
     StatusAnswers,
@@ -103,6 +106,7 @@ pub enum PlanningTraceSort {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanningTraceQuery {
     pub path: Option<PlannedExecutionPath>,
+    pub plan_control_kind: Option<PlanControlKind>,
     pub outcome: Option<String>,
     pub resume_provenance: Option<ResumeProvenance>,
     pub resume_confirmation_source: Option<ResumeConfirmationSource>,
@@ -152,6 +156,7 @@ pub struct GlobalPlanningTraceQueryResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanningTraceAggregateStats {
+    pub plan_control_kind_counts: BTreeMap<String, usize>,
     pub grouped_by: Vec<PlanningTraceGroupBy>,
     pub bucket_size_ns: Option<u128>,
     pub top_groups_limit: Option<usize>,
@@ -171,6 +176,7 @@ pub struct PlanningTraceAggregateStats {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanningTraceAggregateComparison {
+    pub plan_control_kind_deltas: BTreeMap<String, isize>,
     pub baseline_stats: PlanningTraceAggregateStats,
     pub resume_provenance_deltas: BTreeMap<String, isize>,
     pub resume_confirmation_source_deltas: BTreeMap<String, isize>,
@@ -363,6 +369,7 @@ impl PlanningTraceSummary {
             trace_id: trace.trace_id.clone(),
             request: None,
             path: None,
+            plan_control_kind: None,
             instruction: None,
             outcome: None,
             observation_count: 0,
@@ -400,6 +407,12 @@ impl PlanningTraceSummary {
                 }
                 if self.path.is_none() {
                     self.path = Some(decision.path.clone());
+                }
+                if self.plan_control_kind.is_none() {
+                    self.plan_control_kind = decision
+                        .control
+                        .as_ref()
+                        .map(|control| control.kind.clone());
                 }
                 if self.instruction.is_none() {
                     self.instruction = decision.instruction.clone();
@@ -983,6 +996,7 @@ impl FileSessionStore {
                 trace_id,
                 request: None,
                 path: None,
+                plan_control_kind: None,
                 instruction: None,
                 outcome: None,
                 observation_count: 0,
@@ -1103,6 +1117,10 @@ impl FileSessionStore {
         {
             let baseline_stats = aggregate_trace_stats(&baseline_traces, query);
             Some(PlanningTraceAggregateComparison {
+                plan_control_kind_deltas: diff_count_maps(
+                    &stats.plan_control_kind_counts,
+                    &baseline_stats.plan_control_kind_counts,
+                ),
                 resume_provenance_deltas: diff_count_maps(
                     &stats.resume_provenance_counts,
                     &baseline_stats.resume_provenance_counts,
@@ -1300,6 +1318,7 @@ fn rebuild_trace_summaries_from_events(
                 trace_id,
                 request: None,
                 path: None,
+                plan_control_kind: None,
                 instruction: None,
                 outcome: None,
                 observation_count: 0,
@@ -1357,6 +1376,10 @@ fn trace_matches_query(
         .path
         .as_ref()
         .is_none_or(|expected| trace.path.as_ref() == Some(expected));
+    let plan_control_kind_matches = query
+        .plan_control_kind
+        .as_ref()
+        .is_none_or(|expected| trace.plan_control_kind.as_ref() == Some(expected));
     let outcome_matches = query
         .outcome
         .as_deref()
@@ -1392,6 +1415,7 @@ fn trace_matches_query(
     let updated_before_matches =
         updated_before_ns.is_none_or(|expected| trace.last_updated_at_ns <= expected);
     path_matches
+        && plan_control_kind_matches
         && outcome_matches
         && resume_provenance_matches
         && resume_confirmation_source_matches
@@ -1417,6 +1441,22 @@ fn sort_trace_summaries(traces: &mut [PlanningTraceSummary], sort: &PlanningTrac
             right
                 .event_count
                 .cmp(&left.event_count)
+                .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
+        }),
+        PlanningTraceSort::PlanControlKind => traces.sort_by(|left, right| {
+            let left_kind = left
+                .plan_control_kind
+                .as_ref()
+                .map(|kind| format!("{kind:?}"))
+                .unwrap_or_default();
+            let right_kind = right
+                .plan_control_kind
+                .as_ref()
+                .map(|kind| format!("{kind:?}"))
+                .unwrap_or_default();
+            right_kind
+                .cmp(&left_kind)
+                .then_with(|| right.last_updated_at_ns.cmp(&left.last_updated_at_ns))
                 .then_with(|| left.trace_id.0.cmp(&right.trace_id.0))
         }),
         PlanningTraceSort::PlannerRoundsConsumed => traces.sort_by(|left, right| {
@@ -1461,6 +1501,30 @@ fn sort_global_trace_summaries(traces: &mut [SessionTraceSummary], sort: &Planni
                 .trace
                 .event_count
                 .cmp(&left.trace.event_count)
+                .then_with(|| right.session_id.0.cmp(&left.session_id.0))
+                .then_with(|| left.trace.trace_id.0.cmp(&right.trace.trace_id.0))
+        }),
+        PlanningTraceSort::PlanControlKind => traces.sort_by(|left, right| {
+            let left_kind = left
+                .trace
+                .plan_control_kind
+                .as_ref()
+                .map(|kind| format!("{kind:?}"))
+                .unwrap_or_default();
+            let right_kind = right
+                .trace
+                .plan_control_kind
+                .as_ref()
+                .map(|kind| format!("{kind:?}"))
+                .unwrap_or_default();
+            right_kind
+                .cmp(&left_kind)
+                .then_with(|| {
+                    right
+                        .trace
+                        .last_updated_at_ns
+                        .cmp(&left.trace.last_updated_at_ns)
+                })
                 .then_with(|| right.session_id.0.cmp(&left.session_id.0))
                 .then_with(|| left.trace.trace_id.0.cmp(&right.trace.trace_id.0))
         }),
@@ -1528,6 +1592,7 @@ fn aggregate_trace_stats(
     traces: &[SessionTraceSummary],
     query: &PlanningTraceQuery,
 ) -> PlanningTraceAggregateStats {
+    let mut plan_control_kind_counts = BTreeMap::new();
     let mut resume_provenance_counts = BTreeMap::new();
     let mut resume_confirmation_source_counts = BTreeMap::new();
     let mut path_counts = BTreeMap::new();
@@ -1557,6 +1622,10 @@ fn aggregate_trace_stats(
         if let Some(resume_provenance) = &trace.trace.resume_provenance {
             let key = format!("{resume_provenance:?}");
             *resume_provenance_counts.entry(key).or_insert(0) += 1;
+        }
+        if let Some(plan_control_kind) = &trace.trace.plan_control_kind {
+            let key = format!("{plan_control_kind:?}");
+            *plan_control_kind_counts.entry(key).or_insert(0) += 1;
         }
         if let Some(resume_confirmation_source) = &trace.trace.resume_confirmation_source {
             let key = format!("{resume_confirmation_source:?}");
@@ -1594,6 +1663,8 @@ fn aggregate_trace_stats(
         }
     }
 
+    let plan_control_kind_counts =
+        maybe_limit_count_map(plan_control_kind_counts, query.top_groups_limit);
     let resume_provenance_counts =
         maybe_limit_count_map(resume_provenance_counts, query.top_groups_limit);
     let resume_confirmation_source_counts =
@@ -1604,6 +1675,7 @@ fn aggregate_trace_stats(
     let time_buckets = maybe_limit_count_map(time_buckets, query.top_groups_limit);
 
     PlanningTraceAggregateStats {
+        plan_control_kind_counts,
         grouped_by: query.group_by.clone(),
         bucket_size_ns: query.bucket_size_ns,
         top_groups_limit: query.top_groups_limit,
@@ -2453,6 +2525,7 @@ mod tests {
                     trace_id: first_trace,
                     request: Some("first".to_string()),
                     path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: Some(PlanControlKind::FrontloadedFollowUp),
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
@@ -2469,6 +2542,7 @@ mod tests {
                     trace_id: second_trace,
                     request: Some("second".to_string()),
                     path: Some(PlannedExecutionPath::Action),
+                    plan_control_kind: Some(PlanControlKind::ControlFollowUp),
                     instruction: None,
                     outcome: Some("tool_failed".to_string()),
                     observation_count: 0,
@@ -2485,6 +2559,7 @@ mod tests {
                     trace_id: third_trace,
                     request: Some("third".to_string()),
                     path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: Some(PlanControlKind::FrontloadedFollowUp),
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
@@ -2502,6 +2577,7 @@ mod tests {
 
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: Some(PlannedExecutionPath::Knowledge),
+            plan_control_kind: Some(PlanControlKind::FrontloadedFollowUp),
             outcome: Some("message_merged".to_string()),
             resume_provenance: None,
             resume_confirmation_source: None,
@@ -2541,6 +2617,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-001".to_string()),
                     request: Some("light".to_string()),
                     path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
@@ -2557,6 +2634,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-002".to_string()),
                     request: Some("medium".to_string()),
                     path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
@@ -2573,6 +2651,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-003".to_string()),
                     request: Some("heavy".to_string()),
                     path: Some(PlannedExecutionPath::Action),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("tool_failed".to_string()),
                     observation_count: 0,
@@ -2590,6 +2669,7 @@ mod tests {
 
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
+            plan_control_kind: None,
             outcome: None,
             resume_provenance: None,
             resume_confirmation_source: None,
@@ -2630,6 +2710,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-001".to_string()),
                     request: Some("normal".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2646,6 +2727,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-002".to_string()),
                     request: Some("status".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2662,6 +2744,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-003".to_string()),
                     request: Some("resume".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 2,
@@ -2679,6 +2762,7 @@ mod tests {
 
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
+            plan_control_kind: None,
             outcome: None,
             resume_provenance: None,
             resume_confirmation_source: None,
@@ -2719,6 +2803,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-001".to_string()),
                     request: Some("normal".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
@@ -2735,6 +2820,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-002".to_string()),
                     request: Some("status".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("status_answered".to_string()),
                     observation_count: 1,
@@ -2751,6 +2837,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-003".to_string()),
                     request: Some("status-heavy".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("status_answered".to_string()),
                     observation_count: 1,
@@ -2768,6 +2855,7 @@ mod tests {
 
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
+            plan_control_kind: None,
             outcome: None,
             resume_provenance: None,
             resume_confirmation_source: None,
@@ -2796,6 +2884,103 @@ mod tests {
     }
 
     #[test]
+    fn session_trace_query_filters_and_sorts_by_plan_control_kind() {
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-001".to_string()),
+                    request: Some("delegation".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::DelegationStep),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    resume_provenance: None,
+                    resume_confirmation_source: None,
+                    planner_rounds_consumed: 1,
+                    non_consuming_resumed_count: 0,
+                    status_answer_count: 0,
+                    event_count: 2,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-002".to_string()),
+                    request: Some("frontloaded".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: Some(PlanControlKind::FrontloadedFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 0,
+                    resume_provenance: None,
+                    resume_confirmation_source: None,
+                    planner_rounds_consumed: 1,
+                    non_consuming_resumed_count: 0,
+                    status_answer_count: 0,
+                    event_count: 4,
+                    last_updated_at_ns: 20,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-003".to_string()),
+                    request: Some("frontloaded newer".to_string()),
+                    path: Some(PlannedExecutionPath::Action),
+                    plan_control_kind: Some(PlanControlKind::FrontloadedFollowUp),
+                    instruction: None,
+                    outcome: Some("tool_failed".to_string()),
+                    observation_count: 1,
+                    resume_count: 0,
+                    resume_provenance: None,
+                    resume_confirmation_source: None,
+                    planner_rounds_consumed: 2,
+                    non_consuming_resumed_count: 0,
+                    status_answer_count: 0,
+                    event_count: 3,
+                    last_updated_at_ns: 30,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            plan_control_kind: Some(PlanControlKind::FrontloadedFollowUp),
+            outcome: None,
+            resume_provenance: None,
+            resume_confirmation_source: None,
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
+            non_consuming_resumed_min: None,
+            non_consuming_resumed_max: None,
+            status_answer_min: None,
+            status_answer_max: None,
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            sort: PlanningTraceSort::PlanControlKind,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(result.total, 2);
+        assert_eq!(result.returned, 2);
+        assert_eq!(result.traces[0].trace_id.0, "trace-003");
+        assert_eq!(result.traces[1].trace_id.0, "trace-002");
+        assert_eq!(
+            result.traces[0].plan_control_kind,
+            Some(PlanControlKind::FrontloadedFollowUp)
+        );
+    }
+
+    #[test]
     fn session_trace_query_filters_by_resume_provenance() {
         let record = SessionRecord {
             session_id: SessionId::new(),
@@ -2808,6 +2993,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-001".to_string()),
                     request: Some("continue".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2824,6 +3010,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-002".to_string()),
                     request: Some("go ahead".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2840,6 +3027,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-003".to_string()),
                     request: Some("ok".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2859,6 +3047,7 @@ mod tests {
 
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
+            plan_control_kind: None,
             outcome: None,
             resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
             resume_confirmation_source: None,
@@ -2890,6 +3079,7 @@ mod tests {
 
         let history_based = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
+            plan_control_kind: None,
             outcome: None,
             resume_provenance: Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation),
             resume_confirmation_source: None,
@@ -2933,6 +3123,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-001".to_string()),
                     request: Some("continue".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2949,6 +3140,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-002".to_string()),
                     request: Some("go ahead".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2965,6 +3157,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-003".to_string()),
                     request: Some("ok".to_string()),
                     path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
@@ -2984,6 +3177,7 @@ mod tests {
 
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
+            plan_control_kind: None,
             outcome: None,
             resume_provenance: None,
             resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
@@ -3096,6 +3290,7 @@ mod tests {
         let result = store
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
+                plan_control_kind: None,
                 outcome: Some("message_merged".to_string()),
                 resume_provenance: None,
                 resume_confirmation_source: None,
@@ -3216,6 +3411,7 @@ mod tests {
         let result = store
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
+                plan_control_kind: None,
                 outcome: None,
                 resume_provenance: None,
                 resume_confirmation_source: None,
@@ -3259,6 +3455,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-early".to_string()),
                     request: Some("early".to_string()),
                     path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
@@ -3275,6 +3472,7 @@ mod tests {
                     trace_id: PlanningTraceId("trace-late".to_string()),
                     request: Some("late".to_string()),
                     path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: None,
                     instruction: None,
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
@@ -3292,6 +3490,7 @@ mod tests {
 
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
+            plan_control_kind: None,
             outcome: None,
             resume_provenance: None,
             resume_confirmation_source: None,
@@ -3411,6 +3610,7 @@ mod tests {
         let result = store
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: None,
+                plan_control_kind: None,
                 outcome: None,
                 resume_provenance: None,
                 resume_confirmation_source: None,
@@ -3585,6 +3785,7 @@ mod tests {
         let result = store
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: None,
+                plan_control_kind: None,
                 outcome: None,
                 resume_provenance: None,
                 resume_confirmation_source: None,
