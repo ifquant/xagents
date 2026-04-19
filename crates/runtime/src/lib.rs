@@ -7526,6 +7526,11 @@ mod tests {
                 .map(|control| control.kind.clone()),
             Some(PlanControlKind::ResumedResumeConfirmationFollowUp)
         );
+        assert!(decision.planner_artifact.as_ref().is_some_and(|artifact| {
+            artifact.queue.steps[1].instruction.contains(
+                "finish the resumed confirmation flow while preserving continuation context",
+            )
+        }));
         assert_eq!(
             decision.queue_update_action,
             Some(QueueUpdateAction::Replace)

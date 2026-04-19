@@ -553,16 +553,21 @@ impl NullBrainProvider {
             }
             if should_frontload_follow_up && effective_prior_low_budget_status_resume_confirmations
             {
-                let low_budget_control_kind = match dominant_resume_confirmation_control_kind {
-                    Some(PlanControlKind::ResumedResumeConfirmationFollowUp) => {
-                        PlanControlKind::ResumedResumeConfirmationFollowUp
-                    }
-                    _ => PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
-                };
+                let (low_budget_control_kind, low_budget_follow_up_goal) =
+                    match dominant_resume_confirmation_control_kind {
+                        Some(PlanControlKind::ResumedResumeConfirmationFollowUp) => (
+                            PlanControlKind::ResumedResumeConfirmationFollowUp,
+                            "finish the resumed confirmation flow while preserving continuation context",
+                        ),
+                        _ => (
+                            PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                            "finish the resumed confirmation flow",
+                        ),
+                    };
                 return Self::serialize_frontloaded_control_follow_up_artifact(
                     request,
                     normalized,
-                    "finish the resumed confirmation flow",
+                    low_budget_follow_up_goal,
                     low_budget_control_kind,
                     QueueUpdateAction::Replace,
                     Some(ResumeConfirmationSource::LowBudget),
@@ -2570,6 +2575,9 @@ mod tests {
                 .map(|control| &control.kind),
             Some(&PlanControlKind::ResumedResumeConfirmationFollowUp)
         );
+        assert!(artifact.queue.steps[1].instruction.contains(
+            "finish the resumed confirmation flow while preserving continuation context"
+        ));
         assert_eq!(
             artifact.queue_update_action,
             Some(QueueUpdateAction::Replace)
