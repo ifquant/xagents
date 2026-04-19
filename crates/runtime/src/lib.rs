@@ -7472,6 +7472,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn planner_frontloaded_resume_confirmation_preserves_dominant_control_kind() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ModelBackedPlannerRouter));
+
+        let mut profile = AgentProfile::coding_default();
+        profile.control_plane_policy.max_planner_rounds = 1;
+        let turn = CoordinatorTurn {
+            prompt: "ok".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: None,
+                active_event_count: 2,
+                prior_turns_completed: 4,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::LowBudget,
+                    count: 2,
+                }],
+                plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::LowBudget,
+                    control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                }),
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(decision.consumed_planner_round);
+        assert_eq!(
+            decision
+                .planner_artifact
+                .as_ref()
+                .and_then(|artifact| artifact.decision.control.as_ref())
+                .map(|control| control.kind.clone()),
+            Some(PlanControlKind::ResumedResumeConfirmationFollowUp)
+        );
+        assert_eq!(
+            decision.queue_update_action,
+            Some(QueueUpdateAction::Replace)
+        );
+    }
+
+    #[tokio::test]
     async fn low_budget_status_follow_up_confirmation_without_history_uses_planner() {
         let dir = tempdir().expect("tempdir");
         let runtime = AgentRuntime::new(
