@@ -912,8 +912,10 @@ impl AgentRuntime {
                     "dispatch initial worker turn".to_string()
                 };
                 let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
-                let queue_update_action =
-                    routed.as_ref().map(Self::queue_update_action_for_artifact);
+                let queue_update_action = routed.as_ref().map(|artifact| {
+                    Self::queue_update_action_for_artifact(artifact)
+                        .unwrap_or(QueueUpdateAction::Replace)
+                });
                 Some(CoordinatorDecision {
                     next_turn: routed.as_ref().map_or_else(
                         || PlannedTurn::Worker {
@@ -1098,8 +1100,10 @@ impl AgentRuntime {
                     )
                 };
                 let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
-                let queue_update_action =
-                    routed.as_ref().map(Self::queue_update_action_for_artifact);
+                let queue_update_action = routed.as_ref().map(|artifact| {
+                    Self::queue_update_action_for_artifact(artifact)
+                        .unwrap_or(QueueUpdateAction::Replace)
+                });
                 Some(CoordinatorDecision {
                     next_turn: routed.as_ref().map_or_else(
                         || PlannedTurn::Worker {
@@ -1197,7 +1201,8 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
-                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(QueueUpdateAction::Replace);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &replan_request,
@@ -1279,7 +1284,8 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
-                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(QueueUpdateAction::Replace);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &review_request,
@@ -1333,7 +1339,8 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
-                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(QueueUpdateAction::Replace);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &review_request,
@@ -1397,9 +1404,8 @@ impl AgentRuntime {
                             QueueUpdateAction::Replace
                         }
                     };
-                    let queue_update_action =
-                        Self::queue_update_action_from_decision_payload(&artifact.decision.payload)
-                            .unwrap_or(default_queue_update_action);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(default_queue_update_action);
                     let planning_trace_id = PlanningTraceId::new();
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
@@ -1455,7 +1461,8 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
-                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(QueueUpdateAction::Replace);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &deny_request,
@@ -1546,7 +1553,8 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
-                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(QueueUpdateAction::Replace);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &failure_request,
@@ -1639,7 +1647,8 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
-                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(QueueUpdateAction::Replace);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &timeout_request,
@@ -1703,7 +1712,8 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
-                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact)
+                        .unwrap_or(QueueUpdateAction::Replace);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &replan_request,
@@ -1756,6 +1766,7 @@ impl AgentRuntime {
                     queue: TaskQueue {
                         steps: directive.steps.clone(),
                     },
+                    queue_update_action: Some(directive.action.clone()),
                     decision,
                     done_condition: "queue exhausted or directive stops".to_string(),
                     replan_reason: "model follow-up directive".to_string(),
@@ -1954,6 +1965,7 @@ impl AgentRuntime {
         PlanningArtifact {
             goal: goal.into(),
             queue: TaskQueue { steps },
+            queue_update_action: Some(QueueUpdateAction::Replace),
             decision,
             done_condition: "queue exhausted or planner stops".to_string(),
             replan_reason: replan_reason.into(),
@@ -2112,6 +2124,7 @@ impl AgentRuntime {
                 queue: TaskQueue {
                     steps: resumed_steps,
                 },
+                queue_update_action: Some(QueueUpdateAction::Resume),
                 decision: Self::plan_decision(
                     Self::planning_path_for_step(&first_step),
                     Some(first_step.instruction.clone()),
@@ -2671,9 +2684,11 @@ impl AgentRuntime {
         }
     }
 
-    fn queue_update_action_for_artifact(artifact: &PlanningArtifact) -> QueueUpdateAction {
-        Self::queue_update_action_from_decision_payload(&artifact.decision.payload)
-            .unwrap_or(QueueUpdateAction::Replace)
+    fn queue_update_action_for_artifact(artifact: &PlanningArtifact) -> Option<QueueUpdateAction> {
+        artifact
+            .queue_update_action
+            .clone()
+            .or_else(|| Self::queue_update_action_from_decision_payload(&artifact.decision.payload))
     }
 
     fn summarize_result_output(result: &ToolResult) -> String {
@@ -5383,6 +5398,7 @@ mod tests {
                 queue: TaskQueue {
                     steps: vec![first.clone(), second.clone()],
                 },
+                queue_update_action: Some(QueueUpdateAction::Replace),
                 decision: AgentRuntime::plan_decision(
                     PlannedExecutionPath::Tool,
                     Some(first.instruction.clone()),
@@ -5434,6 +5450,7 @@ mod tests {
                 queue: TaskQueue {
                     steps: vec![first.clone(), second.clone(), third.clone()],
                 },
+                queue_update_action: Some(QueueUpdateAction::Replace),
                 decision: AgentRuntime::plan_decision(
                     PlannedExecutionPath::Tool,
                     Some(first.instruction.clone()),
@@ -5488,6 +5505,7 @@ mod tests {
                     queue: TaskQueue {
                         steps: vec![step.clone()],
                     },
+                    queue_update_action: Some(QueueUpdateAction::Replace),
                     decision: AgentRuntime::plan_decision(
                         PlannedExecutionPath::Model,
                         Some(step.instruction.clone()),
@@ -5648,6 +5666,7 @@ mod tests {
                         },
                     ],
                 },
+                queue_update_action: Some(QueueUpdateAction::Replace),
                 decision: AgentRuntime::plan_decision(
                     PlannedExecutionPath::Tool,
                     Some("shell:printf 'first queue step\\n'".to_string()),
@@ -5685,6 +5704,7 @@ mod tests {
                 queue: TaskQueue {
                     steps: vec![step.clone()],
                 },
+                queue_update_action: Some(QueueUpdateAction::Replace),
                 decision: AgentRuntime::plan_decision(
                     PlannedExecutionPath::Model,
                     Some(step.instruction.clone()),
@@ -6795,10 +6815,11 @@ mod tests {
 
         assert!(decision.consumed_planner_round);
         assert_eq!(decision.queue_update_action, Some(QueueUpdateAction::Stop));
-        assert!(decision.planner_artifact.as_ref().is_some_and(|artifact| {
-            artifact.decision.payload.get("queue_update_action")
-                == Some(&Value::String("Stop".to_string()))
-        }));
+        assert!(
+            decision.planner_artifact.as_ref().is_some_and(
+                |artifact| artifact.queue_update_action == Some(QueueUpdateAction::Stop)
+            )
+        );
     }
 
     #[tokio::test]
@@ -6845,8 +6866,7 @@ mod tests {
             Some(QueueUpdateAction::Replace)
         );
         assert!(decision.planner_artifact.as_ref().is_some_and(|artifact| {
-            artifact.decision.payload.get("queue_update_action")
-                == Some(&Value::String("Replace".to_string()))
+            artifact.queue_update_action == Some(QueueUpdateAction::Replace)
         }));
     }
 
@@ -8797,6 +8817,7 @@ mod tests {
                 planning_artifact: PlanningArtifact {
                     goal: "initial".to_string(),
                     queue: TaskQueue { steps: Vec::new() },
+                    queue_update_action: Some(QueueUpdateAction::Replace),
                     decision: planner_decision.clone(),
                     done_condition: "done".to_string(),
                     replan_reason: "initial route".to_string(),
@@ -8814,6 +8835,7 @@ mod tests {
                 planning_artifact: PlanningArtifact {
                     goal: "resume".to_string(),
                     queue: TaskQueue { steps: Vec::new() },
+                    queue_update_action: Some(QueueUpdateAction::Resume),
                     decision: resume_decision.clone(),
                     done_condition: "done".to_string(),
                     replan_reason: "resume".to_string(),

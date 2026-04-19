@@ -1700,6 +1700,7 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| "test goal".to_string()),
             queue: TaskQueue { steps },
+            queue_update_action: Some(xagents_core::QueueUpdateAction::Replace),
             decision: decision.clone(),
             done_condition: "queue exhausted".to_string(),
             replan_reason: "test".to_string(),

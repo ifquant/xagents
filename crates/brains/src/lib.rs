@@ -514,6 +514,7 @@ impl NullBrainProvider {
                             delegatable: false,
                         }],
                     },
+                    queue_update_action: None,
                     decision: PlanDecision {
                         path: Self::path_for_instruction(&delegated_instruction),
                         instruction: Some(delegated_instruction),
@@ -567,6 +568,7 @@ impl NullBrainProvider {
                     queue: TaskQueue {
                         steps: merge_directive.steps.clone(),
                     },
+                    queue_update_action: Some(merge_directive.action.clone()),
                     decision: PlanDecision {
                         path: Self::path_for_instruction(&first_step.instruction),
                         instruction: Some(first_step.instruction.clone()),
@@ -576,12 +578,6 @@ impl NullBrainProvider {
                         payload: serde_json::json!({
                             "kind": "delegation-merge-directive",
                             "delegation_kind": format!("{:?}", observation.result_contract.kind),
-                            "queue_update_action": match merge_directive.action {
-                                QueueUpdateAction::Append => "Append",
-                                QueueUpdateAction::Resume => "Resume",
-                                QueueUpdateAction::Replace => "Replace",
-                                QueueUpdateAction::Stop => "Stop",
-                            },
                         }),
                     },
                     done_condition: merge_directive.summary.clone().unwrap_or_else(|| {
@@ -615,6 +611,7 @@ impl NullBrainProvider {
                             delegatable: false,
                         }],
                     },
+                    queue_update_action: None,
                     decision: PlanDecision {
                         path: PlannedExecutionPath::Model,
                         instruction: Some(request.to_string()),
@@ -945,6 +942,7 @@ impl NullBrainProvider {
                 .clone()
                 .unwrap_or_else(|| "model follow-up".to_string()),
             queue,
+            queue_update_action: Some(QueueUpdateAction::Replace),
             decision,
             done_condition: "queue exhausted or planner stops".to_string(),
             replan_reason: "placeholder planner output".to_string(),
@@ -994,11 +992,11 @@ impl NullBrainProvider {
                     },
                 ],
             },
+            queue_update_action: Some(QueueUpdateAction::Replace),
             decision: PlanDecision {
                 payload: serde_json::json!({
                     "kind": "frontloaded-follow-up",
                     "follow_up_goal": follow_up_goal,
-                    "queue_update_action": "Replace",
                 }),
                 ..decision
             },
@@ -1035,6 +1033,7 @@ impl NullBrainProvider {
                     },
                 ],
             },
+            queue_update_action: Some(queue_update_action.clone()),
             decision: PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: Some(request.to_string()),
@@ -1044,12 +1043,6 @@ impl NullBrainProvider {
                 payload: serde_json::json!({
                     "kind": kind,
                     "frontloaded": true,
-                    "queue_update_action": match queue_update_action {
-                        QueueUpdateAction::Append => "Append",
-                        QueueUpdateAction::Resume => "Resume",
-                        QueueUpdateAction::Replace => "Replace",
-                        QueueUpdateAction::Stop => "Stop",
-                    },
                     "follow_up_goal": follow_up_goal,
                 }),
             },
@@ -1190,8 +1183,8 @@ mod tests {
     use xagents_core::{
         AgentProfile, ControlPlaneBudgetSnapshot, CriticReviewObservation, DelegationObservation,
         ExternalObservationRequest, PermissionDeniedObservation, PlannedExecutionPath,
-        PlannerContextPacket, PlannerObservation, PlanningArtifact, ReviewObservation, TaskStepId,
-        TaskStepKind, TimeoutObservation, ToolFailureObservation,
+        PlannerContextPacket, PlannerObservation, PlanningArtifact, QueueUpdateAction,
+        ReviewObservation, TaskStepId, TaskStepKind, TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -1448,8 +1441,8 @@ mod tests {
         );
         assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Tool);
         assert_eq!(
-            artifact.decision.payload.get("queue_update_action"),
-            Some(&serde_json::Value::String("Replace".to_string()))
+            artifact.queue_update_action,
+            Some(QueueUpdateAction::Replace)
         );
     }
 
@@ -1501,8 +1494,8 @@ mod tests {
         );
         assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Tool);
         assert_eq!(
-            artifact.decision.payload.get("queue_update_action"),
-            Some(&serde_json::Value::String("Append".to_string()))
+            artifact.queue_update_action,
+            Some(QueueUpdateAction::Append)
         );
     }
 
@@ -1948,10 +1941,7 @@ mod tests {
             artifact.decision.payload.get("frontloaded"),
             Some(&serde_json::Value::Bool(true))
         );
-        assert_eq!(
-            artifact.decision.payload.get("queue_update_action"),
-            Some(&serde_json::Value::String("Stop".to_string()))
-        );
+        assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
     }
 
     #[test]
@@ -2021,8 +2011,8 @@ mod tests {
             ))
         );
         assert_eq!(
-            artifact.decision.payload.get("queue_update_action"),
-            Some(&serde_json::Value::String("Replace".to_string()))
+            artifact.queue_update_action,
+            Some(QueueUpdateAction::Replace)
         );
     }
 

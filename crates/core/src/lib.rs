@@ -244,6 +244,8 @@ pub struct PlanDecision {
 pub struct PlanningArtifact {
     pub goal: String,
     pub queue: TaskQueue,
+    #[serde(default)]
+    pub queue_update_action: Option<QueueUpdateAction>,
     pub decision: PlanDecision,
     pub done_condition: String,
     pub replan_reason: String,

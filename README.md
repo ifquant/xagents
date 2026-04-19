@@ -231,7 +231,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 这条恢复历史现在还可以跨出“最后一轮 budget”本身：只要 session 已经证明过一次 `status-check -> confirmation -> direct resume` 链成立，后续弱确认词也可以在非低预算场景下直接续跑 unfinished queue，并用新的 `HistoryBasedStatusFollowUpConfirmation` provenance 显式落盘
 - 一旦恢复确认已经进入 `HistoryBasedStatusFollowUpConfirmation` 阶段，runtime 和 built-in planner 现在都会优先读取显式 `resume_confirmation_source_history`，沿用这条“历史链已成立”的 source，而不再继续把后续弱确认词记成新的 `LowBudgetStatusFollowUpConfirmation`
 - 更进一步，planner 现在会把两类 resumed confirmation frontload 成不同的 queue control 语义：`LowBudget` source 会前置成 `Replace` 型收尾 queue，继续保留后续 active-queue 上下文；`HistoryBased` source 会前置成 `Stop` 型收尾 queue，要求这一轮确认式收尾在执行后直接停止，而不是再把旧 queue 带回后续 continuation
-- runtime 现在也会真正消费 planner artifact 里的 `queue_update_action`，不再把所有 planner 路由结果统一压成 `Replace`；因此 history-based confirmation 的 `Stop` 语义已经从 planner payload 变成了真实执行行为，而不是只留在 trace 描述里
+- runtime 现在也会真正消费 planner artifact 顶层的 `queue_update_action`，不再把所有 planner 路由结果统一压成 `Replace`；因此 history-based confirmation 的 `Stop` 语义已经从 planner 协议变成了真实执行行为，而不是只留在 trace 描述里。旧事件或旧 provider 如果还把这个动作塞在 `decision.payload` 里，runtime 仍会只在兼容路径上回退解析。
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
 - `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，并在 summary 里直接显示 `ResumeProvenance`；trace summary 也会记录 `resume_count`
 - `xagents trace` / `xagents trace-search` 现在还可以直接按 `resume_provenance` 过滤，快速找出“显式 continue”、“low-budget preplanned wrap-up”、“status-follow-up confirmation”，以及新的 `HistoryBasedStatusFollowUpConfirmation` 触发的 direct resume traces
@@ -633,7 +633,7 @@ planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue
 - `TaskStepCompleted`
 - `TaskStepFailed`
 
-其中 `TaskQueueRecorded` 现在也会带 `queue_update_action`，明确这次 queue 更新是 `Append`、`Replace` 还是 `Stop`。这样 trace / replay 看到的不只是“队列长什么样”，还能直接看出 coordinator 是在替换当前工作队列，还是在现有队列后面追加步骤。
+其中 `PlanningArtifact` 本身现在已经把 `queue_update_action` 提升成顶层字段，`TaskQueueRecorded` 也会同步记录这个动作，明确这次 queue 更新是 `Append`、`Replace`、`Resume` 还是 `Stop`。这样 trace / replay 看到的不只是“队列长什么样”，还能直接看出 coordinator 是在替换当前工作队列，还是在现有队列后面追加步骤。
 
 如果同一个 `PlanningArtifact` 里本来就有多个 `Planned` steps，runtime 现在会把它们收进显式 active queue state：当前 step 成功后，后续 queue step 会直接继续消费，哪怕中间经过的是 `model` step，也不需要先回 planner 重新生成下一步。只有 queue 用完，或者遇到 failure / deny / timeout / review 这类控制分支时，才重新进入 replan。
 
