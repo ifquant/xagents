@@ -8,8 +8,8 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
     ControlPlaneBudgetSnapshot, ExecutionEvent, PlannedExecutionPath, PlannerObservation,
-    PlanningTraceId, QueueUpdateAction, SessionCompaction, SessionId, SessionMemoryPacket,
-    SessionSnapshot,
+    PlanningTraceId, QueueUpdateAction, ResumeProvenance, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot,
 };
 
 #[derive(Clone, Debug)]
@@ -74,6 +74,8 @@ pub struct PlanningTraceSummary {
     #[serde(default)]
     pub resume_count: usize,
     #[serde(default)]
+    pub resume_provenance: Option<ResumeProvenance>,
+    #[serde(default)]
     pub planner_rounds_consumed: usize,
     #[serde(default)]
     pub non_consuming_resumed_count: usize,
@@ -98,6 +100,7 @@ pub enum PlanningTraceSort {
 pub struct PlanningTraceQuery {
     pub path: Option<PlannedExecutionPath>,
     pub outcome: Option<String>,
+    pub resume_provenance: Option<ResumeProvenance>,
     pub planner_rounds_consumed_min: Option<usize>,
     pub planner_rounds_consumed_max: Option<usize>,
     pub non_consuming_resumed_min: Option<usize>,
@@ -340,6 +343,7 @@ impl PlanningTraceSummary {
             outcome: None,
             observation_count: 0,
             resume_count: 0,
+            resume_provenance: None,
             planner_rounds_consumed: 0,
             non_consuming_resumed_count: 0,
             status_answer_count: 0,
@@ -404,10 +408,12 @@ impl PlanningTraceSummary {
             }
             ExecutionEvent::TaskQueueRecorded {
                 queue_update_action,
+                resume_provenance,
                 ..
             } => {
                 if *queue_update_action == QueueUpdateAction::Resume {
                     self.resume_count += 1;
+                    self.resume_provenance = resume_provenance.clone();
                 }
             }
             ExecutionEvent::ToolCallCompleted { .. } => {
@@ -934,6 +940,7 @@ impl FileSessionStore {
                 outcome: None,
                 observation_count: 0,
                 resume_count: 0,
+                resume_provenance: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
                 status_answer_count: 0,
@@ -1241,6 +1248,7 @@ fn rebuild_trace_summaries_from_events(
                 outcome: None,
                 observation_count: 0,
                 resume_count: 0,
+                resume_provenance: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
                 status_answer_count: 0,
@@ -1296,6 +1304,10 @@ fn trace_matches_query(
         .outcome
         .as_deref()
         .is_none_or(|expected| trace.outcome.as_deref() == Some(expected));
+    let resume_provenance_matches = query
+        .resume_provenance
+        .as_ref()
+        .is_none_or(|expected| trace.resume_provenance.as_ref() == Some(expected));
     let planner_rounds_min_matches = query
         .planner_rounds_consumed_min
         .is_none_or(|expected| trace.planner_rounds_consumed >= expected);
@@ -1320,6 +1332,7 @@ fn trace_matches_query(
         updated_before_ns.is_none_or(|expected| trace.last_updated_at_ns <= expected);
     path_matches
         && outcome_matches
+        && resume_provenance_matches
         && planner_rounds_min_matches
         && planner_rounds_max_matches
         && non_consuming_resumed_min_matches
@@ -2347,6 +2360,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2361,6 +2375,7 @@ mod tests {
                     outcome: Some("tool_failed".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2375,6 +2390,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2387,6 +2403,7 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: Some(PlannedExecutionPath::Knowledge),
             outcome: Some("message_merged".to_string()),
+            resume_provenance: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -2427,6 +2444,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2441,6 +2459,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 0,
@@ -2455,6 +2474,7 @@ mod tests {
                     outcome: Some("tool_failed".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 3,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2467,6 +2487,7 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
             outcome: None,
+            resume_provenance: None,
             planner_rounds_consumed_min: Some(1),
             planner_rounds_consumed_max: Some(3),
             non_consuming_resumed_min: None,
@@ -2508,6 +2529,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2522,6 +2544,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 1,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -2536,6 +2559,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 2,
                     resume_count: 1,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
                     status_answer_count: 2,
@@ -2548,6 +2572,7 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
             outcome: None,
+            resume_provenance: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: Some(1),
@@ -2589,6 +2614,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2603,6 +2629,7 @@ mod tests {
                     outcome: Some("status_answered".to_string()),
                     observation_count: 1,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -2617,6 +2644,7 @@ mod tests {
                     outcome: Some("status_answered".to_string()),
                     observation_count: 1,
                     resume_count: 1,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
                     status_answer_count: 3,
@@ -2629,6 +2657,7 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
             outcome: None,
+            resume_provenance: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -2651,6 +2680,79 @@ mod tests {
         assert_eq!(result.returned, 2);
         assert_eq!(result.traces[0].trace_id.0, "trace-003");
         assert_eq!(result.traces[1].trace_id.0, "trace-002");
+    }
+
+    #[test]
+    fn session_trace_query_filters_by_resume_provenance() {
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-001".to_string()),
+                    request: Some("continue".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(ResumeProvenance::ExplicitContinue),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 0,
+                    event_count: 3,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-002".to_string()),
+                    request: Some("go ahead".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    event_count: 3,
+                    last_updated_at_ns: 20,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            outcome: None,
+            resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
+            non_consuming_resumed_min: None,
+            non_consuming_resumed_max: None,
+            status_answer_min: None,
+            status_answer_max: None,
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            sort: PlanningTraceSort::Recent,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(result.total, 1);
+        assert_eq!(result.returned, 1);
+        assert_eq!(result.traces[0].trace_id.0, "trace-002");
+        assert_eq!(
+            result.traces[0].resume_provenance,
+            Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
+        );
     }
 
     #[tokio::test]
@@ -2732,6 +2834,7 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: Some("message_merged".to_string()),
+                resume_provenance: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,
@@ -2846,6 +2949,7 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: None,
+                resume_provenance: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,
@@ -2890,6 +2994,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2904,6 +3009,7 @@ mod tests {
                     outcome: Some("message_merged".to_string()),
                     observation_count: 0,
                     resume_count: 0,
+                    resume_provenance: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -2916,6 +3022,7 @@ mod tests {
         let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
             path: None,
             outcome: None,
+            resume_provenance: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -3031,6 +3138,7 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: None,
                 outcome: None,
+                resume_provenance: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,
@@ -3165,6 +3273,7 @@ mod tests {
             .search_planning_trace_summaries(&PlanningTraceQuery {
                 path: None,
                 outcome: None,
+                resume_provenance: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,

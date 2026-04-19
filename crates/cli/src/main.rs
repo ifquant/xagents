@@ -2,7 +2,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::sync::Arc;
-use xagents_core::{AgentProfile, PlannedExecutionPath, PlanningTraceId, SessionId};
+use xagents_core::{
+    AgentProfile, PlannedExecutionPath, PlanningTraceId, ResumeProvenance, SessionId,
+};
 use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -51,6 +53,8 @@ enum Commands {
         path: Option<TracePathFilter>,
         #[arg(long)]
         outcome: Option<String>,
+        #[arg(long, value_enum)]
+        resume_provenance: Option<CliResumeProvenance>,
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
         #[arg(long)]
@@ -85,6 +89,8 @@ enum Commands {
         path: Option<TracePathFilter>,
         #[arg(long)]
         outcome: Option<String>,
+        #[arg(long, value_enum)]
+        resume_provenance: Option<CliResumeProvenance>,
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
         #[arg(long)]
@@ -144,6 +150,13 @@ enum CliTraceGroupBy {
     Path,
     Outcome,
     PathOutcome,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliResumeProvenance {
+    ExplicitContinue,
+    LowBudgetPreplannedWrapUp,
+    LowBudgetStatusFollowUpConfirmation,
 }
 
 #[tokio::main]
@@ -219,6 +232,7 @@ async fn main() -> Result<()> {
             trace_id,
             path,
             outcome,
+            resume_provenance,
             planner_rounds_consumed_min,
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
@@ -247,6 +261,7 @@ async fn main() -> Result<()> {
                 let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
                     outcome,
+                    resume_provenance: resume_provenance.map(Into::into),
                     planner_rounds_consumed_min,
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
@@ -274,6 +289,7 @@ async fn main() -> Result<()> {
         Commands::TraceSearch {
             path,
             outcome,
+            resume_provenance,
             planner_rounds_consumed_min,
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
@@ -296,6 +312,7 @@ async fn main() -> Result<()> {
                 .search_planning_trace_summaries(&PlanningTraceQuery {
                     path: path.map(Into::into),
                     outcome,
+                    resume_provenance: resume_provenance.map(Into::into),
                     planner_rounds_consumed_min,
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
@@ -383,6 +400,9 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     }
     println!("trace_observations={}", trace.observation_count);
     println!("trace_resumes={}", trace.resume_count);
+    if let Some(resume_provenance) = &trace.resume_provenance {
+        println!("trace_resume_provenance={resume_provenance:?}");
+    }
     println!(
         "trace_planner_rounds_consumed={}",
         trace.planner_rounds_consumed
@@ -544,6 +564,20 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             CliTraceGroupBy::Path => PlanningTraceGroupBy::Path,
             CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
             CliTraceGroupBy::PathOutcome => PlanningTraceGroupBy::PathOutcome,
+        }
+    }
+}
+
+impl From<CliResumeProvenance> for ResumeProvenance {
+    fn from(value: CliResumeProvenance) -> Self {
+        match value {
+            CliResumeProvenance::ExplicitContinue => ResumeProvenance::ExplicitContinue,
+            CliResumeProvenance::LowBudgetPreplannedWrapUp => {
+                ResumeProvenance::LowBudgetPreplannedWrapUp
+            }
+            CliResumeProvenance::LowBudgetStatusFollowUpConfirmation => {
+                ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+            }
         }
     }
 }

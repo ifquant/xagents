@@ -6086,7 +6086,6 @@ mod tests {
                 if instruction == "shell:printf 'wrong resumed planner route\\n'"
                     && reason.contains("route resumed request via planner")
         )));
-
     }
 
     #[tokio::test]
@@ -6289,7 +6288,6 @@ mod tests {
                 if instruction == "shell:printf 'wrong resumed planner route\\n'"
                     && reason.contains("route resumed request via planner")
         )));
-
     }
 
     #[tokio::test]
