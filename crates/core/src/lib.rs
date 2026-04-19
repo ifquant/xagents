@@ -256,6 +256,8 @@ pub enum PlannerObservation {
         memory_present: bool,
         active_event_count: usize,
         prior_turns_completed: u32,
+        #[serde(default)]
+        status_answer_count: usize,
     },
     ExternalResult(ExternalObservationRequest),
     ToolFailure(ToolFailureObservation),
@@ -1109,5 +1111,40 @@ mod tests {
         let json = serde_json::to_string(&packet).expect("serialize");
         let decoded: PlannerContextPacket = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, packet);
+
+        let legacy_json = serde_json::json!({
+            "request": "resume work",
+            "originating_request": "resume work",
+            "observation": {
+                "ResumedInput": {
+                    "memory_present": true,
+                    "active_event_count": 2,
+                    "prior_turns_completed": 1
+                }
+            },
+            "memory_packet": null,
+            "status_answer_count": 3,
+            "remaining_steps": 8,
+            "remaining_tool_calls": 3,
+            "timeout_secs": 5,
+            "critic_review_mode": "OnFailure",
+            "control_plane_budget": {
+                "remaining_planner_rounds": 7,
+                "remaining_critic_reviews": 1,
+                "planner_timeout_secs": 5,
+                "critic_timeout_secs": 3
+            }
+        });
+        let resumed_decoded: PlannerContextPacket =
+            serde_json::from_value(legacy_json).expect("deserialize legacy resumed packet");
+        assert_eq!(
+            resumed_decoded.observation,
+            PlannerObservation::ResumedInput {
+                memory_present: true,
+                active_event_count: 2,
+                prior_turns_completed: 1,
+                status_answer_count: 0,
+            }
+        );
     }
 }

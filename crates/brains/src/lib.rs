@@ -365,9 +365,15 @@ impl NullBrainProvider {
         let should_frontload_follow_up = packet
             .as_ref()
             .is_some_and(|packet| packet.control_plane_budget.remaining_planner_rounds <= 1);
-        let prior_status_answers = packet
-            .as_ref()
-            .map_or(0, |packet| packet.status_answer_count);
+        let prior_status_answers = match observation {
+            Some(PlannerObservation::ResumedInput {
+                status_answer_count,
+                ..
+            }) => *status_answer_count,
+            _ => packet
+                .as_ref()
+                .map_or(0, |packet| packet.status_answer_count),
+        };
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -1677,6 +1683,7 @@ mod tests {
                     memory_present: true,
                     active_event_count: 2,
                     prior_turns_completed: 3,
+                    status_answer_count: 2,
                 },
                 memory_packet: None,
                 status_answer_count: 2,

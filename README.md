@@ -214,6 +214,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `resume_context` 现在还会返回 typed `SessionMemoryPacket`
 - `SessionMemoryPacket` 现在不只带 `open_steps` 文本，还会携带 queue-aware memory：`active_queue`、`active_queue_goal`、`active_queue_done_condition`、`last_queue_update_action`、`active_queue_trace_id`、`active_queue_preplanned`
 - `SessionMemoryPacket` 现在也会累计 `status_answer_count`，让恢复策略能区分“第一次问状态”和“已经连续追问过状态”
+- `PlannerObservation::ResumedInput` 现在也会显式带 `status_answer_count`，所以 observe-stage trace / replay 不必再反查整个 `memory_packet`，就能知道这次恢复输入已经累计过多少次状态答复
 - `SessionMemoryPacket` 现在也会保留 `delegation_history`，让 compaction / resume 不再丢掉哪些 step 触发过委托、委托结果是什么
 - 当 resumed session 的 memory 里仍然有 unfinished queue，且新输入是明确的 continuation 请求（如 `continue` / `resume` / `继续`），runtime 现在会直接恢复这条 queue，而不是先把它重新交给 planner 改写一遍
 - 如果这条 unfinished queue 来自 `preplanned` control-path continuation，而且 planner budget 已经很低，像 `finish it` / `wrap up` / `收尾` 这类低信息量收尾请求也会直接续跑 active queue，避免恢复时再白白消耗一轮 planner
@@ -604,7 +605,7 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget、worker timeout、critic mode 和显式 `control_plane_budget`。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
 
-这个 packet 现在还会显式带上 `status_answer_count`，不再要求 planner 自己去解析 `memory_packet` 才知道“这个 resumed session 已经连续答过几次状态问题”。built-in `model-backed` planner 也会直接消费这个字段：当 observation 是 `ResumedInput`，且已经出现过 status answer 时，像 `then what` / `what now` 这类模糊追问会被保守地识别成“继续状态 follow-up”，而不是再被当成新的执行请求。
+这个 packet 现在还会显式带上 `status_answer_count`，而且 `PlannerObservation::ResumedInput` 自身也会携带同名字段，不再要求 planner 或 replay 逻辑自己去解析 `memory_packet` 才知道“这个 resumed session 已经连续答过几次状态问题”。built-in `model-backed` planner 也会直接消费这条恢复观察信号：当 observation 是 `ResumedInput`，且已经出现过 status answer 时，像 `then what` / `what now` 这类模糊追问会被保守地识别成“继续状态 follow-up”，而不是再被当成新的执行请求。
 
 planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue-aware `PlanningArtifact`：里面会带主决策、`TaskQueue`、goal、done_condition 和 replan_reason。当前 runtime 仍保持线性执行，每轮只消费 queue 里的一个 step，但事件流已经会显式落盘：
 

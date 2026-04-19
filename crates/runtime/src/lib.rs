@@ -92,6 +92,7 @@ enum CoordinatorObservation {
         memory_packet: Option<SessionMemoryPacket>,
         active_event_count: usize,
         prior_turns_completed: u32,
+        status_answer_count: usize,
         planner_prompt: String,
     },
     ToolSuccess {
@@ -795,11 +796,13 @@ impl AgentRuntime {
                 memory_present,
                 active_event_count,
                 prior_turns_completed,
+                status_answer_count,
                 ..
             } => PlannerObservation::ResumedInput {
                 memory_present: *memory_present,
                 active_event_count: *active_event_count,
                 prior_turns_completed: *prior_turns_completed,
+                status_answer_count: *status_answer_count,
             },
             CoordinatorObservation::ToolSuccess {
                 originating_prompt,
@@ -939,14 +942,10 @@ impl AgentRuntime {
                 memory_packet,
                 active_event_count,
                 prior_turns_completed,
+                status_answer_count,
                 planner_prompt,
             } => {
-                if Self::request_prefers_resumed_status_check(
-                    &turn.prompt,
-                    memory_packet
-                        .as_ref()
-                        .map_or(0, |packet| packet.status_answer_count),
-                ) {
+                if Self::request_prefers_resumed_status_check(&turn.prompt, *status_answer_count) {
                     return Some(CoordinatorDecision {
                         next_turn: PlannedTurn::Worker {
                             prompt: turn.prompt.clone(),
@@ -1017,6 +1016,7 @@ impl AgentRuntime {
                         memory_present: *memory_present,
                         active_event_count: *active_event_count,
                         prior_turns_completed: *prior_turns_completed,
+                        status_answer_count: *status_answer_count,
                     },
                     memory_packet.clone(),
                     profile,
@@ -3389,6 +3389,10 @@ impl AgentRuntime {
                 memory_packet: context.memory_packet.clone(),
                 active_event_count: context.active_events.len(),
                 prior_turns_completed: context.turns_completed,
+                status_answer_count: context
+                    .memory_packet
+                    .as_ref()
+                    .map_or(0, |packet| packet.status_answer_count),
                 planner_prompt: context.planner_prompt_for(&input),
             }
         } else {
@@ -6325,6 +6329,19 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, ExecutionEvent::StatusAnswerRecorded { .. }))
         );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { request, .. }
+                if serde_json::from_str::<PlannerContextPacket>(request)
+                    .ok()
+                    .is_some_and(|packet| matches!(
+                        packet.observation,
+                        PlannerObservation::ResumedInput {
+                            status_answer_count: 0,
+                            ..
+                        }
+                    ))
+        )));
 
         let context = runtime
             .resume_context(&first.session_id)
