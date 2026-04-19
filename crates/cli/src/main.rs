@@ -12,7 +12,7 @@ use xagents_runtime::{
 use xagents_session::{
     FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceGroupBy, PlanningTraceNodeKind,
     PlanningTraceQuery, PlanningTraceQueryResult, PlanningTraceRecord, PlanningTraceSort,
-    PlanningTraceSummary, SessionTraceSummary,
+    PlanningTraceSummary, ResumeConfirmationSource, SessionTraceSummary,
 };
 use xagents_tools::BasicToolExecutor;
 
@@ -55,6 +55,8 @@ enum Commands {
         outcome: Option<String>,
         #[arg(long, value_enum)]
         resume_provenance: Option<CliResumeProvenance>,
+        #[arg(long, value_enum)]
+        resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
         #[arg(long)]
@@ -91,6 +93,8 @@ enum Commands {
         outcome: Option<String>,
         #[arg(long, value_enum)]
         resume_provenance: Option<CliResumeProvenance>,
+        #[arg(long, value_enum)]
+        resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
         #[arg(long)]
@@ -158,6 +162,12 @@ enum CliResumeProvenance {
     LowBudgetPreplannedWrapUp,
     LowBudgetStatusFollowUpConfirmation,
     HistoryBasedStatusFollowUpConfirmation,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliResumeConfirmationSource {
+    LowBudget,
+    HistoryBased,
 }
 
 #[tokio::main]
@@ -234,6 +244,7 @@ async fn main() -> Result<()> {
             path,
             outcome,
             resume_provenance,
+            resume_confirmation_source,
             planner_rounds_consumed_min,
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
@@ -263,6 +274,7 @@ async fn main() -> Result<()> {
                     path: path.map(Into::into),
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
+                    resume_confirmation_source: resume_confirmation_source.map(Into::into),
                     planner_rounds_consumed_min,
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
@@ -291,6 +303,7 @@ async fn main() -> Result<()> {
             path,
             outcome,
             resume_provenance,
+            resume_confirmation_source,
             planner_rounds_consumed_min,
             planner_rounds_consumed_max,
             non_consuming_resumed_min,
@@ -314,6 +327,7 @@ async fn main() -> Result<()> {
                     path: path.map(Into::into),
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
+                    resume_confirmation_source: resume_confirmation_source.map(Into::into),
                     planner_rounds_consumed_min,
                     planner_rounds_consumed_max,
                     non_consuming_resumed_min,
@@ -404,6 +418,9 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     if let Some(resume_provenance) = &trace.resume_provenance {
         println!("trace_resume_provenance={resume_provenance:?}");
     }
+    if let Some(resume_confirmation_source) = &trace.resume_confirmation_source {
+        println!("trace_resume_confirmation_source={resume_confirmation_source:?}");
+    }
     println!(
         "trace_planner_rounds_consumed={}",
         trace.planner_rounds_consumed
@@ -453,6 +470,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for (provenance, count) in &result.stats.resume_provenance_counts {
         println!("stats_resume_provenance_{provenance}={count}");
     }
+    for (source, count) in &result.stats.resume_confirmation_source_counts {
+        println!("stats_resume_confirmation_source_{source}={count}");
+    }
     if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
         println!("stats_bucket_size_ns={bucket_size_ns}");
     }
@@ -492,6 +512,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for (provenance, count) in &comparison.baseline_stats.resume_provenance_counts {
             println!("baseline_stats_resume_provenance_{provenance}={count}");
         }
+        for (source, count) in &comparison.baseline_stats.resume_confirmation_source_counts {
+            println!("baseline_stats_resume_confirmation_source_{source}={count}");
+        }
         for (path, count) in &comparison.baseline_stats.path_counts {
             println!("baseline_stats_path_{path}={count}");
         }
@@ -506,6 +529,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (provenance, delta) in &comparison.resume_provenance_deltas {
             println!("delta_resume_provenance_{provenance}={delta}");
+        }
+        for (source, delta) in &comparison.resume_confirmation_source_deltas {
+            println!("delta_resume_confirmation_source_{source}={delta}");
         }
         for (path, delta) in &comparison.path_deltas {
             println!("delta_path_{path}={delta}");
@@ -591,6 +617,15 @@ impl From<CliResumeProvenance> for ResumeProvenance {
             CliResumeProvenance::HistoryBasedStatusFollowUpConfirmation => {
                 ResumeProvenance::HistoryBasedStatusFollowUpConfirmation
             }
+        }
+    }
+}
+
+impl From<CliResumeConfirmationSource> for ResumeConfirmationSource {
+    fn from(value: CliResumeConfirmationSource) -> Self {
+        match value {
+            CliResumeConfirmationSource::LowBudget => ResumeConfirmationSource::LowBudget,
+            CliResumeConfirmationSource::HistoryBased => ResumeConfirmationSource::HistoryBased,
         }
     }
 }

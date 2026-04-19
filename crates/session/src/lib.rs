@@ -76,6 +76,8 @@ pub struct PlanningTraceSummary {
     #[serde(default)]
     pub resume_provenance: Option<ResumeProvenance>,
     #[serde(default)]
+    pub resume_confirmation_source: Option<ResumeConfirmationSource>,
+    #[serde(default)]
     pub planner_rounds_consumed: usize,
     #[serde(default)]
     pub non_consuming_resumed_count: usize,
@@ -101,6 +103,7 @@ pub struct PlanningTraceQuery {
     pub path: Option<PlannedExecutionPath>,
     pub outcome: Option<String>,
     pub resume_provenance: Option<ResumeProvenance>,
+    pub resume_confirmation_source: Option<ResumeConfirmationSource>,
     pub planner_rounds_consumed_min: Option<usize>,
     pub planner_rounds_consumed_max: Option<usize>,
     pub non_consuming_resumed_min: Option<usize>,
@@ -157,6 +160,7 @@ pub struct PlanningTraceAggregateStats {
     pub status_answer_total: usize,
     pub status_answer_traces: usize,
     pub resume_provenance_counts: BTreeMap<String, usize>,
+    pub resume_confirmation_source_counts: BTreeMap<String, usize>,
     pub path_counts: BTreeMap<String, usize>,
     pub outcome_counts: BTreeMap<String, usize>,
     pub grouped_counts: BTreeMap<String, usize>,
@@ -167,6 +171,7 @@ pub struct PlanningTraceAggregateStats {
 pub struct PlanningTraceAggregateComparison {
     pub baseline_stats: PlanningTraceAggregateStats,
     pub resume_provenance_deltas: BTreeMap<String, isize>,
+    pub resume_confirmation_source_deltas: BTreeMap<String, isize>,
     pub path_deltas: BTreeMap<String, isize>,
     pub outcome_deltas: BTreeMap<String, isize>,
     pub grouped_deltas: BTreeMap<String, isize>,
@@ -178,6 +183,12 @@ pub enum PlanningTraceGroupBy {
     Path,
     Outcome,
     PathOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResumeConfirmationSource {
+    LowBudget,
+    HistoryBased,
 }
 
 impl ResumedContext {
@@ -335,6 +346,20 @@ impl PlanningTraceRecord {
 }
 
 impl PlanningTraceSummary {
+    fn confirmation_source_from_resume_provenance(
+        resume_provenance: Option<&ResumeProvenance>,
+    ) -> Option<ResumeConfirmationSource> {
+        match resume_provenance {
+            Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation) => {
+                Some(ResumeConfirmationSource::LowBudget)
+            }
+            Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation) => {
+                Some(ResumeConfirmationSource::HistoryBased)
+            }
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn from_trace(trace: &PlanningTraceRecord) -> Self {
         let mut summary = Self {
@@ -346,6 +371,7 @@ impl PlanningTraceSummary {
             observation_count: 0,
             resume_count: 0,
             resume_provenance: None,
+            resume_confirmation_source: None,
             planner_rounds_consumed: 0,
             non_consuming_resumed_count: 0,
             status_answer_count: 0,
@@ -416,6 +442,10 @@ impl PlanningTraceSummary {
                 if *queue_update_action == QueueUpdateAction::Resume {
                     self.resume_count += 1;
                     self.resume_provenance = resume_provenance.clone();
+                    self.resume_confirmation_source =
+                        Self::confirmation_source_from_resume_provenance(
+                            resume_provenance.as_ref(),
+                        );
                 }
             }
             ExecutionEvent::ToolCallCompleted { .. } => {
@@ -948,6 +978,7 @@ impl FileSessionStore {
                 observation_count: 0,
                 resume_count: 0,
                 resume_provenance: None,
+                resume_confirmation_source: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
                 status_answer_count: 0,
@@ -1065,6 +1096,10 @@ impl FileSessionStore {
                 resume_provenance_deltas: diff_count_maps(
                     &stats.resume_provenance_counts,
                     &baseline_stats.resume_provenance_counts,
+                ),
+                resume_confirmation_source_deltas: diff_count_maps(
+                    &stats.resume_confirmation_source_counts,
+                    &baseline_stats.resume_confirmation_source_counts,
                 ),
                 path_deltas: diff_count_maps(&stats.path_counts, &baseline_stats.path_counts),
                 outcome_deltas: diff_count_maps(
@@ -1260,6 +1295,7 @@ fn rebuild_trace_summaries_from_events(
                 observation_count: 0,
                 resume_count: 0,
                 resume_provenance: None,
+                resume_confirmation_source: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
                 status_answer_count: 0,
@@ -1319,6 +1355,10 @@ fn trace_matches_query(
         .resume_provenance
         .as_ref()
         .is_none_or(|expected| trace.resume_provenance.as_ref() == Some(expected));
+    let resume_confirmation_source_matches = query
+        .resume_confirmation_source
+        .as_ref()
+        .is_none_or(|expected| trace.resume_confirmation_source.as_ref() == Some(expected));
     let planner_rounds_min_matches = query
         .planner_rounds_consumed_min
         .is_none_or(|expected| trace.planner_rounds_consumed >= expected);
@@ -1344,6 +1384,7 @@ fn trace_matches_query(
     path_matches
         && outcome_matches
         && resume_provenance_matches
+        && resume_confirmation_source_matches
         && planner_rounds_min_matches
         && planner_rounds_max_matches
         && non_consuming_resumed_min_matches
@@ -1478,6 +1519,7 @@ fn aggregate_trace_stats(
     query: &PlanningTraceQuery,
 ) -> PlanningTraceAggregateStats {
     let mut resume_provenance_counts = BTreeMap::new();
+    let mut resume_confirmation_source_counts = BTreeMap::new();
     let mut path_counts = BTreeMap::new();
     let mut outcome_counts = BTreeMap::new();
     let mut grouped_counts = BTreeMap::new();
@@ -1505,6 +1547,10 @@ fn aggregate_trace_stats(
         if let Some(resume_provenance) = &trace.trace.resume_provenance {
             let key = format!("{resume_provenance:?}");
             *resume_provenance_counts.entry(key).or_insert(0) += 1;
+        }
+        if let Some(resume_confirmation_source) = &trace.trace.resume_confirmation_source {
+            let key = format!("{resume_confirmation_source:?}");
+            *resume_confirmation_source_counts.entry(key).or_insert(0) += 1;
         }
         let path_key = trace.trace.path.as_ref().map_or_else(
             || "unknown".to_string(),
@@ -1540,6 +1586,8 @@ fn aggregate_trace_stats(
 
     let resume_provenance_counts =
         maybe_limit_count_map(resume_provenance_counts, query.top_groups_limit);
+    let resume_confirmation_source_counts =
+        maybe_limit_count_map(resume_confirmation_source_counts, query.top_groups_limit);
     let path_counts = maybe_limit_count_map(path_counts, query.top_groups_limit);
     let outcome_counts = maybe_limit_count_map(outcome_counts, query.top_groups_limit);
     let grouped_counts = maybe_limit_count_map(grouped_counts, query.top_groups_limit);
@@ -1556,6 +1604,7 @@ fn aggregate_trace_stats(
         status_answer_total,
         status_answer_traces,
         resume_provenance_counts,
+        resume_confirmation_source_counts,
         path_counts,
         outcome_counts,
         grouped_counts,
@@ -2382,6 +2431,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2397,6 +2447,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2412,6 +2463,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2425,6 +2477,7 @@ mod tests {
             path: Some(PlannedExecutionPath::Knowledge),
             outcome: Some("message_merged".to_string()),
             resume_provenance: None,
+            resume_confirmation_source: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -2466,6 +2519,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2481,6 +2535,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 0,
@@ -2496,6 +2551,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 3,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2509,6 +2565,7 @@ mod tests {
             path: None,
             outcome: None,
             resume_provenance: None,
+            resume_confirmation_source: None,
             planner_rounds_consumed_min: Some(1),
             planner_rounds_consumed_max: Some(3),
             non_consuming_resumed_min: None,
@@ -2551,6 +2608,7 @@ mod tests {
                     observation_count: 1,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2566,6 +2624,7 @@ mod tests {
                     observation_count: 1,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -2581,6 +2640,7 @@ mod tests {
                     observation_count: 2,
                     resume_count: 1,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
                     status_answer_count: 2,
@@ -2594,6 +2654,7 @@ mod tests {
             path: None,
             outcome: None,
             resume_provenance: None,
+            resume_confirmation_source: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: Some(1),
@@ -2636,6 +2697,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -2651,6 +2713,7 @@ mod tests {
                     observation_count: 1,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -2666,6 +2729,7 @@ mod tests {
                     observation_count: 1,
                     resume_count: 1,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
                     status_answer_count: 3,
@@ -2679,6 +2743,7 @@ mod tests {
             path: None,
             outcome: None,
             resume_provenance: None,
+            resume_confirmation_source: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -2721,6 +2786,7 @@ mod tests {
                     observation_count: 1,
                     resume_count: 1,
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 0,
@@ -2736,6 +2802,7 @@ mod tests {
                     observation_count: 1,
                     resume_count: 1,
                     resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -2753,6 +2820,7 @@ mod tests {
                     resume_provenance: Some(
                         ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
                     ),
+                    resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -2766,6 +2834,7 @@ mod tests {
             path: None,
             outcome: None,
             resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+            resume_confirmation_source: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -2796,6 +2865,7 @@ mod tests {
             path: None,
             outcome: None,
             resume_provenance: Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation),
+            resume_confirmation_source: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -2820,6 +2890,100 @@ mod tests {
         assert_eq!(
             history_based.traces[0].resume_provenance,
             Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation)
+        );
+    }
+
+    #[test]
+    fn session_trace_query_filters_by_resume_confirmation_source() {
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-001".to_string()),
+                    request: Some("continue".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(ResumeProvenance::ExplicitContinue),
+                    resume_confirmation_source: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 0,
+                    event_count: 3,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-002".to_string()),
+                    request: Some("go ahead".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    event_count: 3,
+                    last_updated_at_ns: 20,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-003".to_string()),
+                    request: Some("ok".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(
+                        ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    ),
+                    resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    event_count: 3,
+                    last_updated_at_ns: 30,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            outcome: None,
+            resume_provenance: None,
+            resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
+            non_consuming_resumed_min: None,
+            non_consuming_resumed_max: None,
+            status_answer_min: None,
+            status_answer_max: None,
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            sort: PlanningTraceSort::Recent,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(result.total, 1);
+        assert_eq!(result.returned, 1);
+        assert_eq!(result.traces[0].trace_id.0, "trace-003");
+        assert_eq!(
+            result.traces[0].resume_confirmation_source,
+            Some(ResumeConfirmationSource::HistoryBased)
         );
     }
 
@@ -2903,6 +3067,7 @@ mod tests {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: Some("message_merged".to_string()),
                 resume_provenance: None,
+                resume_confirmation_source: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,
@@ -3018,6 +3183,7 @@ mod tests {
                 path: Some(PlannedExecutionPath::Knowledge),
                 outcome: None,
                 resume_provenance: None,
+                resume_confirmation_source: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,
@@ -3063,6 +3229,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
                     status_answer_count: 0,
@@ -3078,6 +3245,7 @@ mod tests {
                     observation_count: 0,
                     resume_count: 0,
                     resume_provenance: None,
+                    resume_confirmation_source: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
                     status_answer_count: 1,
@@ -3091,6 +3259,7 @@ mod tests {
             path: None,
             outcome: None,
             resume_provenance: None,
+            resume_confirmation_source: None,
             planner_rounds_consumed_min: None,
             planner_rounds_consumed_max: None,
             non_consuming_resumed_min: None,
@@ -3207,6 +3376,7 @@ mod tests {
                 path: None,
                 outcome: None,
                 resume_provenance: None,
+                resume_confirmation_source: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,
@@ -3376,6 +3546,7 @@ mod tests {
                 path: None,
                 outcome: None,
                 resume_provenance: None,
+                resume_confirmation_source: None,
                 planner_rounds_consumed_min: None,
                 planner_rounds_consumed_max: None,
                 non_consuming_resumed_min: None,
@@ -3409,10 +3580,24 @@ mod tests {
             Some(&1)
         );
         assert_eq!(
+            comparison
+                .baseline_stats
+                .resume_confirmation_source_counts
+                .get("LowBudget"),
+            None
+        );
+        assert_eq!(
             result
                 .stats
                 .resume_provenance_counts
                 .get("LowBudgetStatusFollowUpConfirmation"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .resume_confirmation_source_counts
+                .get("LowBudget"),
             Some(&1)
         );
         assert_eq!(
@@ -3423,6 +3608,12 @@ mod tests {
             comparison
                 .resume_provenance_deltas
                 .get("LowBudgetStatusFollowUpConfirmation"),
+            Some(&1)
+        );
+        assert_eq!(
+            comparison
+                .resume_confirmation_source_deltas
+                .get("LowBudget"),
             Some(&1)
         );
         assert_eq!(comparison.path_deltas.get("action"), Some(&1));
