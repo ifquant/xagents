@@ -272,6 +272,8 @@ pub struct PlannerContextPacket {
     pub originating_request: Option<String>,
     pub observation: PlannerObservation,
     pub memory_packet: Option<SessionMemoryPacket>,
+    #[serde(default)]
+    pub status_answer_count: usize,
     pub remaining_steps: u32,
     pub remaining_tool_calls: u32,
     pub timeout_secs: u64,
@@ -1091,6 +1093,7 @@ mod tests {
                     summary: Some("delegated step completed".to_string()),
                 }],
             }),
+            status_answer_count: 1,
             remaining_steps: 8,
             remaining_tool_calls: 3,
             timeout_secs: 5,

@@ -365,6 +365,9 @@ impl NullBrainProvider {
         let should_frontload_follow_up = packet
             .as_ref()
             .is_some_and(|packet| packet.control_plane_budget.remaining_planner_rounds <= 1);
+        let prior_status_answers = packet
+            .as_ref()
+            .map_or(0, |packet| packet.status_answer_count);
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -383,6 +386,27 @@ impl NullBrainProvider {
             .brain_bindings
             .iter()
             .any(|binding| binding.starts_with("action."));
+
+        if matches!(observation, Some(PlannerObservation::ResumedInput { .. }))
+            && prior_status_answers > 0
+            && has_model
+            && matches!(
+                lower.as_str(),
+                "then what" | "what now" | "now what" | "next?" | "and then" | "anything else"
+            )
+        {
+            return Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason: "planner preserved resumed status follow-up after prior status answers"
+                    .to_string(),
+                confidence: 0.76,
+                payload: serde_json::json!({
+                    "kind": "resumed-status-follow-up",
+                    "status_answer_count": prior_status_answers,
+                }),
+            });
+        }
 
         if matches!(
             observation,
@@ -1483,6 +1507,7 @@ mod tests {
                     detail: "brain execution timed out".to_string(),
                 }),
                 memory_packet: None,
+                status_answer_count: 0,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1511,6 +1536,7 @@ mod tests {
                 originating_request: None,
                 observation: PlannerObservation::InitialInput,
                 memory_packet: None,
+                status_answer_count: 0,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1563,6 +1589,7 @@ mod tests {
                 originating_request: None,
                 observation: PlannerObservation::InitialInput,
                 memory_packet: None,
+                status_answer_count: 0,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1602,6 +1629,7 @@ mod tests {
                     denial_reason: "tool shell is not auto-approved".to_string(),
                 }),
                 memory_packet: None,
+                status_answer_count: 0,
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1635,6 +1663,53 @@ mod tests {
         assert_eq!(
             artifact.decision.payload.get("frontloaded"),
             Some(&serde_json::Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn planner_route_uses_explicit_status_answer_history_for_resumed_follow_up() {
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "then what".to_string(),
+                originating_request: Some("then what".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 3,
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 2,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ));
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+        assert_eq!(
+            decision.reason,
+            "planner preserved resumed status follow-up after prior status answers"
+        );
+        assert_eq!(
+            decision.payload.get("kind"),
+            Some(&serde_json::Value::String(
+                "resumed-status-follow-up".to_string()
+            ))
+        );
+        assert_eq!(
+            decision.payload.get("status_answer_count"),
+            Some(&serde_json::Value::from(2))
         );
     }
 

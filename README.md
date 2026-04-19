@@ -604,6 +604,8 @@ heuristic / model-backed planner 都会把它当成“外部结果后的继续�
 
 planner 现在看到的也不再只是零散 observation JSON，而是统一的 `PlannerContextPacket`：里面会带上逻辑 request、originating request、强类型 `PlannerObservation`，以及当前剩余 step/tool budget、worker timeout、critic mode 和显式 `control_plane_budget`。`PlannerDecisionRecorded.request` 也会原样落这个 packet，保证回放和审计看到的是 planner 的真实输入，而不是某层临时拼出来的字符串。
 
+这个 packet 现在还会显式带上 `status_answer_count`，不再要求 planner 自己去解析 `memory_packet` 才知道“这个 resumed session 已经连续答过几次状态问题”。built-in `model-backed` planner 也会直接消费这个字段：当 observation 是 `ResumedInput`，且已经出现过 status answer 时，像 `then what` / `what now` 这类模糊追问会被保守地识别成“继续状态 follow-up”，而不是再被当成新的执行请求。
+
 planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue-aware `PlanningArtifact`：里面会带主决策、`TaskQueue`、goal、done_condition 和 replan_reason。当前 runtime 仍保持线性执行，每轮只消费 queue 里的一个 step，但事件流已经会显式落盘：
 
 - `TaskQueueRecorded`

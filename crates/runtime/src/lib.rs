@@ -2539,11 +2539,15 @@ impl AgentRuntime {
         planner_rounds_used: u32,
         critic_reviews_used: u32,
     ) -> String {
+        let status_answer_count = memory_packet
+            .as_ref()
+            .map_or(0, |packet| packet.status_answer_count);
         serde_json::to_string(&PlannerContextPacket {
             request: request.to_string(),
             originating_request: originating_request.map(ToString::to_string),
             observation,
             memory_packet,
+            status_answer_count,
             remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
             remaining_tool_calls: profile
                 .budget
