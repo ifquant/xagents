@@ -198,6 +198,8 @@ pub enum PlanningTraceGroupBy {
     Outcome,
     PlanControlKind,
     DominantResumeConfirmationPattern,
+    PathDominantResumeConfirmationPattern,
+    OutcomeDominantResumeConfirmationPattern,
     ResumeConfirmationSourcePlanControlKind,
     OutcomeResumeConfirmationSourcePlanControlKind,
     PathOutcome,
@@ -1755,6 +1757,16 @@ fn aggregate_trace_stats(
                 PlanningTraceGroupBy::DominantResumeConfirmationPattern => {
                     format!(
                         "dominant_resume_confirmation_pattern:{dominant_resume_confirmation_pattern_key}"
+                    )
+                }
+                PlanningTraceGroupBy::PathDominantResumeConfirmationPattern => {
+                    format!(
+                        "path:{path_key}|dominant_resume_confirmation_pattern:{dominant_resume_confirmation_pattern_key}"
+                    )
+                }
+                PlanningTraceGroupBy::OutcomeDominantResumeConfirmationPattern => {
+                    format!(
+                        "outcome:{outcome_key}|dominant_resume_confirmation_pattern:{dominant_resume_confirmation_pattern_key}"
                     )
                 }
                 PlanningTraceGroupBy::ResumeConfirmationSourcePlanControlKind => {
@@ -4943,6 +4955,289 @@ mod tests {
                 .grouped_counts
                 .get(
                     "dominant_resume_confirmation_pattern:source:LowBudget|control_kind:ResumedLowBudgetConfirmationFollowUp"
+                ),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_supports_path_dominant_resume_confirmation_pattern_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_one = SessionId("session-one".to_string());
+        let session_two = SessionId("session-two".to_string());
+
+        let history_frontloaded = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some(
+                    "finish the resumed confirmation flow and stop cleanly".to_string(),
+                ),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({}),
+        };
+        let low_budget_frontloaded = PlanDecision {
+            path: PlannedExecutionPath::Knowledge,
+            instruction: Some("ok".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some("finish the resumed confirmation flow".to_string()),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({}),
+        };
+
+        store
+            .append(
+                &session_one,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-one".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "history".to_string(),
+                    decision: history_frontloaded.clone(),
+                    planning_artifact: test_planning_artifact(&history_frontloaded),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append one");
+
+        store
+            .append(
+                &session_two,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-two".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "low-budget".to_string(),
+                    decision: low_budget_frontloaded.clone(),
+                    planning_artifact: test_planning_artifact(&low_budget_frontloaded),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append two");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::PathDominantResumeConfirmationPattern],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::PathDominantResumeConfirmationPattern]
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get(
+                    "path:model|dominant_resume_confirmation_pattern:source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp"
+                ),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get(
+                    "path:knowledge|dominant_resume_confirmation_pattern:source:LowBudget|control_kind:ResumedLowBudgetConfirmationFollowUp"
+                ),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_supports_outcome_dominant_resume_confirmation_pattern_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_one = SessionId("session-one".to_string());
+        let session_two = SessionId("session-two".to_string());
+
+        let history_frontloaded = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some(
+                    "finish the resumed confirmation flow and stop cleanly".to_string(),
+                ),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({}),
+        };
+        let low_budget_frontloaded = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some("finish the resumed confirmation flow".to_string()),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({}),
+        };
+
+        store
+            .append(
+                &session_one,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-one".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "history".to_string(),
+                    decision: history_frontloaded.clone(),
+                    planning_artifact: test_planning_artifact(&history_frontloaded),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append one");
+        store
+            .append(
+                &session_one,
+                &ExecutionEvent::MessageMerged {
+                    trace_id: Some(PlanningTraceId("trace-one".to_string())),
+                    task_step_id: None,
+                    content: "history merged".to_string(),
+                },
+            )
+            .await
+            .expect("append one merge");
+
+        store
+            .append(
+                &session_two,
+                &ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: PlanningTraceId("trace-two".to_string()),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "low-budget".to_string(),
+                    decision: low_budget_frontloaded.clone(),
+                    planning_artifact: test_planning_artifact(&low_budget_frontloaded),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append two");
+        store
+            .append(
+                &session_two,
+                &ExecutionEvent::StatusAnswerRecorded {
+                    trace_id: Some(PlanningTraceId("trace-two".to_string())),
+                    task_step_id: None,
+                    content: "still active".to_string(),
+                    source: xagents_core::StatusAnswerSource::Memory,
+                },
+            )
+            .await
+            .expect("append two status");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::OutcomeDominantResumeConfirmationPattern],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::OutcomeDominantResumeConfirmationPattern]
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get(
+                    "outcome:message_merged|dominant_resume_confirmation_pattern:source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp"
+                ),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get(
+                    "outcome:status_answered|dominant_resume_confirmation_pattern:source:LowBudget|control_kind:ResumedLowBudgetConfirmationFollowUp"
                 ),
             Some(&1)
         );
