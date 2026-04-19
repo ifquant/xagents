@@ -941,7 +941,12 @@ impl AgentRuntime {
                 prior_turns_completed,
                 planner_prompt,
             } => {
-                if Self::request_prefers_resumed_status_check(&turn.prompt) {
+                if Self::request_prefers_resumed_status_check(
+                    &turn.prompt,
+                    memory_packet
+                        .as_ref()
+                        .map_or(0, |packet| packet.status_answer_count),
+                ) {
                     return Some(CoordinatorDecision {
                         next_turn: PlannedTurn::Worker {
                             prompt: turn.prompt.clone(),
@@ -1733,13 +1738,12 @@ impl AgentRuntime {
     fn resumed_status_reply_from_memory(
         active_queue: Option<&ActiveQueueState>,
         planner_prompt: &str,
+        parsed_memory_packet: Option<&SessionMemoryPacket>,
     ) -> Option<String> {
-        let parsed_memory_packet = Self::planner_prompt_line(planner_prompt, "memory_packet: ")
-            .and_then(|payload| serde_json::from_str::<SessionMemoryPacket>(payload).ok());
         let next_step = active_queue
             .map(|queue| queue.unfinished_steps())
             .or_else(|| {
-                parsed_memory_packet.as_ref().and_then(|packet| {
+                parsed_memory_packet.and_then(|packet| {
                     packet.active_queue.as_ref().map(|queue| {
                         queue
                             .steps
@@ -1762,19 +1766,14 @@ impl AgentRuntime {
             .map(|queue| queue.source_request.clone())
             .or_else(|| {
                 parsed_memory_packet
-                    .as_ref()
                     .and_then(|packet| packet.active_queue_goal.clone())
-                    .or_else(|| {
-                        parsed_memory_packet
-                            .as_ref()
-                            .and_then(|packet| packet.session_goal.clone())
-                    })
+                    .or_else(|| parsed_memory_packet.and_then(|packet| packet.session_goal.clone()))
             })
             .unwrap_or_else(|| "none".to_string());
         let remaining_queue_steps = active_queue
             .map(|queue| queue.unfinished_step_count())
             .or_else(|| {
-                parsed_memory_packet.as_ref().and_then(|packet| {
+                parsed_memory_packet.and_then(|packet| {
                     packet.active_queue.as_ref().map(|queue| {
                         queue
                             .steps
@@ -1801,7 +1800,6 @@ impl AgentRuntime {
             .map(|trace_id| trace_id.0.clone())
             .or_else(|| {
                 parsed_memory_packet
-                    .as_ref()
                     .and_then(|packet| packet.active_queue_trace_id.as_ref())
                     .map(|trace_id| trace_id.0.clone())
             })
@@ -1910,9 +1908,9 @@ impl AgentRuntime {
         )
     }
 
-    fn request_prefers_resumed_status_check(request: &str) -> bool {
+    fn request_prefers_resumed_status_check(request: &str, prior_status_answers: usize) -> bool {
         let normalized = request.trim().to_ascii_lowercase();
-        matches!(
+        let direct_status_request = matches!(
             normalized.as_str(),
             "what next"
                 | "what's next"
@@ -1927,7 +1925,27 @@ impl AgentRuntime {
         ) || matches!(
             request.trim(),
             "现在到哪了" | "当前状态" | "还剩什么" | "接下来做什么" | "现在什么情况"
+        );
+        if direct_status_request {
+            return true;
+        }
+        if prior_status_answers == 0 {
+            return false;
+        }
+        matches!(
+            normalized.as_str(),
+            "then what" | "what now" | "now what" | "next?" | "and then" | "anything else"
+        ) || matches!(
+            request.trim(),
+            "然后呢" | "接着呢" | "还有呢" | "下一步呢" | "然后"
         )
+    }
+
+    fn parsed_memory_packet_from_planner_prompt(
+        planner_prompt: &str,
+    ) -> Option<SessionMemoryPacket> {
+        Self::planner_prompt_line(planner_prompt, "memory_packet: ")
+            .and_then(|payload| serde_json::from_str::<SessionMemoryPacket>(payload).ok())
     }
 
     fn request_prefers_preplanned_queue_wrap_up(request: &str) -> bool {
@@ -2143,6 +2161,7 @@ impl AgentRuntime {
         let mut last_queue_update_action = None;
         let mut current_queue_trace_id = None;
         let mut current_queue_preplanned = None;
+        let mut status_answer_count = 0usize;
         let mut delegation_history: HashMap<TaskStepId, DelegationMemoryEntry> = HashMap::new();
 
         for event in events {
@@ -2241,6 +2260,9 @@ impl AgentRuntime {
                 {
                     critic_findings.push(content.clone());
                 }
+                ExecutionEvent::StatusAnswerRecorded { .. } => {
+                    status_answer_count += 1;
+                }
                 ExecutionEvent::DelegationRequested {
                     task_step_id,
                     request,
@@ -2319,6 +2341,7 @@ impl AgentRuntime {
             last_queue_update_action,
             active_queue_trace_id: current_queue_trace_id,
             active_queue_preplanned: current_queue_preplanned,
+            status_answer_count,
             delegation_history: delegation_history.into_values().collect(),
         }
     }
@@ -3858,10 +3881,20 @@ impl AgentRuntime {
                 .await?;
             }
             if suppress_active_queue_follow_up
-                && Self::request_prefers_resumed_status_check(&worker_prompt)
                 && let Some(planner_prompt) = resumed_planner_prompt
-                && let Some(status_reply) =
-                    Self::resumed_status_reply_from_memory(active_queue.as_ref(), planner_prompt)
+                && let parsed_memory_packet =
+                    Self::parsed_memory_packet_from_planner_prompt(&planner_prompt)
+                && Self::request_prefers_resumed_status_check(
+                    &worker_prompt,
+                    parsed_memory_packet
+                        .as_ref()
+                        .map_or(0, |packet| packet.status_answer_count),
+                )
+                && let Some(status_reply) = Self::resumed_status_reply_from_memory(
+                    active_queue.as_ref(),
+                    &planner_prompt,
+                    parsed_memory_packet.as_ref(),
+                )
             {
                 last_state = self
                     .persist_event(
@@ -6185,6 +6218,116 @@ mod tests {
                 if instruction == "shell:printf 'wrong resumed planner route\\n'"
                     && reason.contains("route resumed request via planner")
         )));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_status_follow_up_uses_memory_after_prior_status_answer() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.budget.max_steps = 2;
+        let first = runtime
+            .start_task("run a guarded queue".to_string(), initial_profile)
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "what next".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("first status check");
+        assert!(
+            second
+                .final_output
+                .contains("status-check answer from session memory")
+        );
+
+        let third = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "then what".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("follow-up status check");
+        assert!(
+            third
+                .final_output
+                .contains("status-check answer from session memory")
+        );
+
+        let context = runtime
+            .resume_context(&first.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.expect("memory packet");
+        assert_eq!(packet.status_answer_count, 2);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_status_follow_up_without_history_still_uses_planner() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let mut initial_profile = AgentProfile::coding_default();
+        initial_profile.budget.max_steps = 2;
+        let first = runtime
+            .start_task("run a guarded queue".to_string(), initial_profile)
+            .await
+            .expect("start first task");
+        assert!(first.final_output.contains("step budget exhausted"));
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "then what".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("ambiguous follow-up");
+
+        assert!(
+            !second
+                .final_output
+                .contains("status-check answer from session memory")
+        );
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume");
+        assert!(
+            !resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::StatusAnswerRecorded { .. }))
+        );
+
+        let context = runtime
+            .resume_context(&first.session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.expect("memory packet");
+        assert_eq!(packet.status_answer_count, 0);
     }
 
     #[tokio::test]

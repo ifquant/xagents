@@ -387,6 +387,8 @@ pub struct SessionMemoryPacket {
     #[serde(default)]
     pub active_queue_preplanned: Option<bool>,
     #[serde(default)]
+    pub status_answer_count: usize,
+    #[serde(default)]
     pub delegation_history: Vec<DelegationMemoryEntry>,
 }
 
@@ -1076,6 +1078,7 @@ mod tests {
                 last_queue_update_action: Some(QueueUpdateAction::Replace),
                 active_queue_trace_id: Some(PlanningTraceId("trace-1".to_string())),
                 active_queue_preplanned: Some(false),
+                status_answer_count: 1,
                 delegation_history: vec![DelegationMemoryEntry {
                     task_step_id: TaskStepId("step-1".to_string()),
                     goal: "delegate summary".to_string(),
