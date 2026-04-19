@@ -383,10 +383,20 @@ impl NullBrainProvider {
                 .as_ref()
                 .map_or_else(Vec::new, |packet| packet.resume_provenance_history.clone()),
         };
-        let prior_status_resume_confirmations = resume_provenance_history.iter().any(|entry| {
-            entry.provenance == xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation
-                && entry.count > 0
-        });
+        let prior_low_budget_status_resume_confirmations =
+            resume_provenance_history.iter().any(|entry| {
+                entry.provenance
+                    == xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+                    && entry.count > 0
+            });
+        let prior_history_based_status_resume_confirmations =
+            resume_provenance_history.iter().any(|entry| {
+                entry.provenance
+                    == xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation
+                    && entry.count > 0
+            });
+        let prior_status_resume_confirmations = prior_low_budget_status_resume_confirmations
+            || prior_history_based_status_resume_confirmations;
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -436,6 +446,15 @@ impl NullBrainProvider {
                 "ok" | "okay" | "sounds good" | "alright" | "fine" | "sure"
             )
         {
+            if should_frontload_follow_up && prior_history_based_status_resume_confirmations {
+                return Self::serialize_frontloaded_control_follow_up_artifact(
+                    request,
+                    normalized,
+                    "finish the resumed confirmation flow",
+                    "resumed-history-confirmation-follow-up",
+                    QueueUpdateAction::Replace,
+                );
+            }
             return Self::serialize_plan_decision(PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: None,
@@ -444,8 +463,17 @@ impl NullBrainProvider {
                         .to_string(),
                 confidence: 0.74,
                 payload: serde_json::json!({
-                    "kind": "resumed-resume-confirmation-follow-up",
+                    "kind": if prior_history_based_status_resume_confirmations {
+                        "resumed-history-confirmation-follow-up"
+                    } else {
+                        "resumed-resume-confirmation-follow-up"
+                    },
                     "status_answer_count": prior_status_answers,
+                    "confirmation_source": if prior_history_based_status_resume_confirmations {
+                        "history-based"
+                    } else {
+                        "low-budget-history"
+                    },
                     "resume_provenance_history": resume_provenance_history,
                 }),
             });
@@ -1809,6 +1837,66 @@ mod tests {
             Some(&serde_json::Value::String(
                 "resumed-resume-confirmation-follow-up".to_string()
             ))
+        );
+        assert_eq!(
+            decision.payload.get("confirmation_source"),
+            Some(&serde_json::Value::String("low-budget-history".to_string()))
+        );
+    }
+
+    #[test]
+    fn planner_route_frontloads_history_based_weak_resumed_confirmation_when_budget_is_low() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "ok".to_string(),
+                originating_request: Some("ok".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                        provenance:
+                            xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                        count: 1,
+                    }],
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                    provenance:
+                        xagents_core::ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 1,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Model);
+        assert_eq!(artifact.queue.steps.len(), 2);
+        assert_eq!(artifact.queue.steps[0].kind, TaskStepKind::Model);
+        assert_eq!(
+            artifact.decision.payload.get("kind"),
+            Some(&serde_json::Value::String(
+                "resumed-history-confirmation-follow-up".to_string()
+            ))
+        );
+        assert_eq!(
+            artifact.decision.payload.get("frontloaded"),
+            Some(&serde_json::Value::Bool(true))
         );
     }
 
