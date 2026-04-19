@@ -86,6 +86,22 @@ enum ResumedAppendState {
 
 这就是这次 policy 收紧的理由。
 
+### 4. runtime 的 direct-resume 启发式也同步收紧
+
+如果只改 planner，而不改 runtime 的 resumed confirmation shortcut，会留下一个很实际的问题：
+
+- planner 知道 `multiple append` 之后该收口
+- 但 runtime 仍可能把 `ok` / `好的` / `行` 这类弱确认直接解释成 `Resume`
+- 这样就会在真正进入 planner 之前把这条 stop 策略绕过去
+
+所以这次还同步改了 `request_prefers_status_answer_resume_confirmation(...)`：
+
+- 强确认词如 `go ahead`、`continue then` 仍然允许 direct resume
+- 弱确认词只有在 `resumed_append_state != Multiple` 时，才允许 direct resume
+- 一旦已经进入 `Multiple`，弱确认词会主动退回 planner route
+
+这一步的作用不是让 runtime 自己决定 stop，而是把 stop/finish 的决定权交还给 planner，从而让上一节的 planner policy 真正有机会执行。
+
 ## 测试
 
 这次补了三类验证：
@@ -96,6 +112,7 @@ enum ResumedAppendState {
 2. `runtime`
    - `session_memory_packet_reconstructs_resumed_append_state`
    - `planner_frontloaded_repeated_resume_confirmation_stops_after_multiple_appends`
+   - `repeated_resumed_append_weak_confirmation_uses_planner_instead_of_direct_resume`
 
 3. `brains`
    - `planner_route_stops_repeated_resumed_append_confirmations`
