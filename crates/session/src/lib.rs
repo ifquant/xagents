@@ -418,6 +418,19 @@ impl PlanningTraceSummary {
                         .as_ref()
                         .map(|control| control.kind.clone());
                 }
+                if self.resume_confirmation_source.is_none() {
+                    self.resume_confirmation_source = decision
+                        .control
+                        .as_ref()
+                        .and_then(|control| control.confirmation_source.clone());
+                }
+                self.status_answer_count = decision
+                    .control
+                    .as_ref()
+                    .and_then(|control| control.status_answer_count)
+                    .map_or(self.status_answer_count, |count| {
+                        self.status_answer_count.max(count)
+                    });
                 if self.instruction.is_none() {
                     self.instruction = decision.instruction.clone();
                 }
@@ -2306,6 +2319,68 @@ mod tests {
 
         let summary = PlanningTraceSummary::from_trace(&trace);
         assert_eq!(summary.outcome.as_deref(), Some("status_answered"));
+    }
+
+    #[test]
+    fn planning_trace_summary_uses_frontloaded_confirmation_control_metadata() {
+        let trace_id = PlanningTraceId::new();
+        let decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "planner front-loaded a control-path follow-up due to low planner budget"
+                .to_string(),
+            confidence: 0.79,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some(
+                    "finish the resumed confirmation flow and stop cleanly".to_string(),
+                ),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                status_answer_count: Some(2),
+            }),
+            payload: serde_json::json!({
+                "kind": "resumed-history-confirmation-follow-up",
+                "frontloaded": true,
+                "confirmation_source": "history-based",
+                "status_answer_count": 2
+            }),
+        };
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![ExecutionEvent::PlannerDecisionRecorded {
+                trace_id: trace_id.clone(),
+                turn_index: 4,
+                preplanned: false,
+                consumed_planner_round: true,
+                non_consuming_resumed: false,
+                request: "ok".to_string(),
+                planning_artifact: test_planning_artifact(&decision),
+                decision,
+                control_plane_budget: test_control_plane_budget(),
+            }],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let summary = PlanningTraceSummary::from_trace(&trace);
+
+        assert_eq!(
+            summary.plan_control_kind,
+            Some(PlanControlKind::ResumedHistoryConfirmationFollowUp)
+        );
+        assert_eq!(
+            summary.resume_confirmation_source,
+            Some(ResumeConfirmationSource::HistoryBased)
+        );
+        assert_eq!(summary.status_answer_count, 2);
+        assert_eq!(summary.planner_rounds_consumed, 1);
     }
 
     #[tokio::test]
