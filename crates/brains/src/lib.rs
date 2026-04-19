@@ -553,15 +553,17 @@ impl NullBrainProvider {
             }
             if should_frontload_follow_up && effective_prior_low_budget_status_resume_confirmations
             {
-                let (low_budget_control_kind, low_budget_follow_up_goal) =
+                let (low_budget_control_kind, low_budget_follow_up_goal, low_budget_queue_action) =
                     match dominant_resume_confirmation_control_kind {
                         Some(PlanControlKind::ResumedResumeConfirmationFollowUp) => (
                             PlanControlKind::ResumedResumeConfirmationFollowUp,
                             "finish the resumed confirmation flow while preserving continuation context",
+                            QueueUpdateAction::Append,
                         ),
                         _ => (
                             PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                             "finish the resumed confirmation flow",
+                            QueueUpdateAction::Replace,
                         ),
                     };
                 return Self::serialize_frontloaded_control_follow_up_artifact(
@@ -569,7 +571,7 @@ impl NullBrainProvider {
                     normalized,
                     low_budget_follow_up_goal,
                     low_budget_control_kind,
-                    QueueUpdateAction::Replace,
+                    low_budget_queue_action,
                     Some(ResumeConfirmationSource::LowBudget),
                     Some(prior_status_answers),
                 );
@@ -2580,7 +2582,7 @@ mod tests {
         ));
         assert_eq!(
             artifact.queue_update_action,
-            Some(QueueUpdateAction::Replace)
+            Some(QueueUpdateAction::Append)
         );
     }
 

@@ -7533,7 +7533,7 @@ mod tests {
         }));
         assert_eq!(
             decision.queue_update_action,
-            Some(QueueUpdateAction::Replace)
+            Some(QueueUpdateAction::Append)
         );
     }
 
