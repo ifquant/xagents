@@ -18,8 +18,8 @@ use xagents_core::{
     DelegationResultContract, DelegationResultKind, DelegationResultPayload, DelegationStatus,
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
     ModelFollowUpDirective, PermissionDeniedObservation, PlanControlKind,
-    PlanControlKindHistoryEntry, PlanDecision, PlannedExecutionPath, PlannerContextPacket,
-    PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
+    PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
+    PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
     ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
     ResumeProvenanceHistoryEntry, ReviewObservation, SessionCompaction, SessionId,
     SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
@@ -2323,6 +2323,7 @@ impl AgentRuntime {
         let mut last_queue_update_action = None;
         let mut current_queue_resume_provenance = None;
         let mut current_queue_resume_confirmation_source = None;
+        let mut last_planner_resume_confirmation_source = None;
         let mut current_queue_trace_id = None;
         let mut current_queue_preplanned = None;
         let mut status_answer_count = 0usize;
@@ -2350,6 +2351,13 @@ impl AgentRuntime {
                         *plan_control_kind_counts
                             .entry(control.kind.clone())
                             .or_insert(0) += 1;
+                        last_planner_resume_confirmation_source =
+                            Self::resume_confirmation_source_from_plan_control(control);
+                        if let Some(source) = &last_planner_resume_confirmation_source {
+                            *resume_confirmation_source_counts
+                                .entry(source.clone())
+                                .or_insert(0) += 1;
+                        }
                     }
                 }
                 ExecutionEvent::TaskQueueRecorded {
@@ -2368,7 +2376,14 @@ impl AgentRuntime {
                     current_queue_resume_provenance = resume_provenance.clone();
                     current_queue_resume_confirmation_source = resume_provenance
                         .as_ref()
-                        .and_then(Self::resume_confirmation_source_from_provenance);
+                        .and_then(Self::resume_confirmation_source_from_provenance)
+                        .or_else(|| {
+                            if *queue_update_action == QueueUpdateAction::Resume {
+                                last_planner_resume_confirmation_source.clone()
+                            } else {
+                                None
+                            }
+                        });
                     if *queue_update_action == QueueUpdateAction::Resume
                         && let Some(provenance) = resume_provenance.clone()
                     {
@@ -2576,6 +2591,24 @@ impl AgentRuntime {
             }
             _ => None,
         }
+    }
+
+    fn resume_confirmation_source_from_plan_control(
+        control: &PlanControlMetadata,
+    ) -> Option<ResumeConfirmationSource> {
+        control
+            .confirmation_source
+            .clone()
+            .or_else(|| match control.kind {
+                PlanControlKind::ResumedHistoryConfirmationFollowUp => {
+                    Some(ResumeConfirmationSource::HistoryBased)
+                }
+                PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+                | PlanControlKind::ResumedResumeConfirmationFollowUp => {
+                    Some(ResumeConfirmationSource::LowBudget)
+                }
+                _ => None,
+            })
     }
 
     fn resume_confirmation_source_history_entries(
@@ -5195,7 +5228,7 @@ mod tests {
     use xagents_brains::{
         ActionProvider, BrainRegistry, KnowledgeProvider, ModelProvider, NullBrainProvider,
     };
-    use xagents_core::{ExecutionState, PlanControlKindHistoryEntry};
+    use xagents_core::{ExecutionState, PlanControlKindHistoryEntry, PlanControlMetadata};
     use xagents_session::FileSessionStore;
     use xagents_tools::BasicToolExecutor;
 
@@ -9119,6 +9152,146 @@ mod tests {
         ];
 
         assert_eq!(AgentRuntime::count_prior_planner_rounds(&events), 1);
+    }
+
+    #[test]
+    fn session_memory_packet_reconstructs_resume_confirmation_source_history_from_plan_control() {
+        let trace_id = PlanningTraceId::new();
+        let task_step_id = TaskStepId::new();
+        let decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "resumed confirmation".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: false,
+                follow_up_goal: Some("wrap up resumed work".to_string()),
+                delegation_result_kind: None,
+                confirmation_source: None,
+                status_answer_count: Some(1),
+            }),
+            payload: json!({}),
+        };
+        let artifact = PlanningArtifact {
+            goal: "resume queue".to_string(),
+            queue: TaskQueue {
+                steps: vec![TaskStep {
+                    id: task_step_id.clone(),
+                    kind: TaskStepKind::Tool,
+                    instruction: "shell:printf 'step two\\n'".to_string(),
+                    status: TaskStepStatus::Planned,
+                    delegatable: false,
+                }],
+            },
+            queue_update_action: Some(QueueUpdateAction::Resume),
+            decision: decision.clone(),
+            done_condition: "queue exhausted".to_string(),
+            replan_reason: "resume".to_string(),
+        };
+        let events = vec![
+            ExecutionEvent::PlannerDecisionRecorded {
+                trace_id: trace_id.clone(),
+                turn_index: 1,
+                preplanned: false,
+                consumed_planner_round: false,
+                non_consuming_resumed: true,
+                request: "ok".to_string(),
+                planning_artifact: artifact.clone(),
+                decision,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 1,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 5,
+                },
+            },
+            ExecutionEvent::TaskQueueRecorded {
+                trace_id: Some(trace_id),
+                turn_index: 1,
+                preplanned: false,
+                queue_update_action: QueueUpdateAction::Resume,
+                resume_provenance: None,
+                queue: artifact.queue.clone(),
+                goal: artifact.goal.clone(),
+                done_condition: artifact.done_condition.clone(),
+                replan_reason: artifact.replan_reason.clone(),
+            },
+        ];
+
+        let packet = AgentRuntime::session_memory_packet(&events, "");
+
+        assert_eq!(
+            packet.active_queue_resume_confirmation_source,
+            Some(ResumeConfirmationSource::HistoryBased)
+        );
+        assert!(
+            packet
+                .resume_confirmation_source_history
+                .iter()
+                .any(|entry| {
+                    entry.source == ResumeConfirmationSource::HistoryBased && entry.count == 1
+                })
+        );
+    }
+
+    #[test]
+    fn session_memory_packet_prefers_explicit_plan_control_confirmation_source() {
+        let decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("ok".to_string()),
+            reason: "resumed confirmation".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: false,
+                follow_up_goal: Some("wrap up resumed work".to_string()),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                status_answer_count: Some(1),
+            }),
+            payload: json!({}),
+        };
+        let events = vec![ExecutionEvent::PlannerDecisionRecorded {
+            trace_id: PlanningTraceId::new(),
+            turn_index: 1,
+            preplanned: false,
+            consumed_planner_round: false,
+            non_consuming_resumed: true,
+            request: "ok".to_string(),
+            planning_artifact: PlanningArtifact {
+                goal: "resume queue".to_string(),
+                queue: TaskQueue { steps: Vec::new() },
+                queue_update_action: Some(QueueUpdateAction::Resume),
+                decision: decision.clone(),
+                done_condition: "queue exhausted".to_string(),
+                replan_reason: "resume".to_string(),
+            },
+            decision,
+            control_plane_budget: ControlPlaneBudgetSnapshot {
+                remaining_planner_rounds: 1,
+                remaining_critic_reviews: 1,
+                planner_timeout_secs: 5,
+                critic_timeout_secs: 5,
+            },
+        }];
+
+        let packet = AgentRuntime::session_memory_packet(&events, "");
+
+        assert!(
+            packet
+                .resume_confirmation_source_history
+                .iter()
+                .any(|entry| {
+                    entry.source == ResumeConfirmationSource::LowBudget && entry.count == 1
+                })
+        );
+        assert!(
+            !packet
+                .resume_confirmation_source_history
+                .iter()
+                .any(|entry| { entry.source == ResumeConfirmationSource::HistoryBased })
+        );
     }
 
     #[tokio::test]
