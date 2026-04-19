@@ -258,6 +258,8 @@ pub enum PlannerObservation {
         prior_turns_completed: u32,
         #[serde(default)]
         status_answer_count: usize,
+        #[serde(default)]
+        resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
     },
     ExternalResult(ExternalObservationRequest),
     ToolFailure(ToolFailureObservation),
@@ -276,6 +278,8 @@ pub struct PlannerContextPacket {
     pub memory_packet: Option<SessionMemoryPacket>,
     #[serde(default)]
     pub status_answer_count: usize,
+    #[serde(default)]
+    pub resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
     pub remaining_steps: u32,
     pub remaining_tool_calls: u32,
     pub timeout_secs: u64,
@@ -291,11 +295,17 @@ pub enum QueueUpdateAction {
     Stop,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum ResumeProvenance {
     ExplicitContinue,
     LowBudgetPreplannedWrapUp,
     LowBudgetStatusFollowUpConfirmation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResumeProvenanceHistoryEntry {
+    pub provenance: ResumeProvenance,
+    pub count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -401,6 +411,8 @@ pub struct SessionMemoryPacket {
     pub active_queue_preplanned: Option<bool>,
     #[serde(default)]
     pub status_answer_count: usize,
+    #[serde(default)]
+    pub resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
     #[serde(default)]
     pub delegation_history: Vec<DelegationMemoryEntry>,
 }
@@ -1095,6 +1107,7 @@ mod tests {
                 active_queue_trace_id: Some(PlanningTraceId("trace-1".to_string())),
                 active_queue_preplanned: Some(false),
                 status_answer_count: 1,
+                resume_provenance_history: vec![],
                 delegation_history: vec![DelegationMemoryEntry {
                     task_step_id: TaskStepId("step-1".to_string()),
                     goal: "delegate summary".to_string(),
@@ -1108,6 +1121,7 @@ mod tests {
                 }],
             }),
             status_answer_count: 1,
+            resume_provenance_history: vec![],
             remaining_steps: 8,
             remaining_tool_calls: 3,
             timeout_secs: 5,
@@ -1156,6 +1170,7 @@ mod tests {
                 active_event_count: 2,
                 prior_turns_completed: 1,
                 status_answer_count: 0,
+                resume_provenance_history: vec![],
             }
         );
     }

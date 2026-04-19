@@ -374,6 +374,20 @@ impl NullBrainProvider {
                 .as_ref()
                 .map_or(0, |packet| packet.status_answer_count),
         };
+        let resume_provenance_history = match observation {
+            Some(PlannerObservation::ResumedInput {
+                resume_provenance_history,
+                ..
+            }) => resume_provenance_history.clone(),
+            _ => packet.as_ref().map_or_else(Vec::new, |packet| {
+                packet.resume_provenance_history.clone()
+            }),
+        };
+        let prior_status_resume_confirmations = resume_provenance_history.iter().any(|entry| {
+            entry.provenance
+                == xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+                && entry.count > 0
+        });
         let has_search = profile.tool_allowlist.iter().any(|tool| tool == "search");
         let has_filesystem = profile
             .tool_allowlist
@@ -410,6 +424,30 @@ impl NullBrainProvider {
                 payload: serde_json::json!({
                     "kind": "resumed-status-follow-up",
                     "status_answer_count": prior_status_answers,
+                }),
+            });
+        }
+
+        if matches!(observation, Some(PlannerObservation::ResumedInput { .. }))
+            && prior_status_answers > 0
+            && prior_status_resume_confirmations
+            && has_model
+            && matches!(
+                lower.as_str(),
+                "ok" | "okay" | "sounds good" | "alright" | "fine" | "sure"
+            )
+        {
+            return Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Model,
+                instruction: None,
+                reason:
+                    "planner preserved resumed resume-confirmation follow-up after prior continuation history"
+                        .to_string(),
+                confidence: 0.74,
+                payload: serde_json::json!({
+                    "kind": "resumed-resume-confirmation-follow-up",
+                    "status_answer_count": prior_status_answers,
+                    "resume_provenance_history": resume_provenance_history,
                 }),
             });
         }
@@ -1514,6 +1552,7 @@ mod tests {
                 }),
                 memory_packet: None,
                 status_answer_count: 0,
+                resume_provenance_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1543,6 +1582,7 @@ mod tests {
                 observation: PlannerObservation::InitialInput,
                 memory_packet: None,
                 status_answer_count: 0,
+                resume_provenance_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1596,6 +1636,7 @@ mod tests {
                 observation: PlannerObservation::InitialInput,
                 memory_packet: None,
                 status_answer_count: 0,
+                resume_provenance_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1636,6 +1677,7 @@ mod tests {
                 }),
                 memory_packet: None,
                 status_answer_count: 0,
+                resume_provenance_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1684,9 +1726,11 @@ mod tests {
                     active_event_count: 2,
                     prior_turns_completed: 3,
                     status_answer_count: 2,
+                    resume_provenance_history: vec![],
                 },
                 memory_packet: None,
                 status_answer_count: 2,
+                resume_provenance_history: vec![],
                 remaining_steps: 7,
                 remaining_tool_calls: 3,
                 timeout_secs: 5,
@@ -1717,6 +1761,55 @@ mod tests {
         assert_eq!(
             decision.payload.get("status_answer_count"),
             Some(&serde_json::Value::from(2))
+        );
+    }
+
+    #[test]
+    fn planner_route_uses_resume_provenance_history_for_weak_resumed_confirmation() {
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "ok".to_string(),
+                originating_request: Some("ok".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                        provenance:
+                            xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 1,
+                    }],
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                    provenance: xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 2,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ));
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+        assert_eq!(
+            decision.payload.get("kind"),
+            Some(&serde_json::Value::String(
+                "resumed-resume-confirmation-follow-up".to_string()
+            ))
         );
     }
 

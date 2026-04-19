@@ -19,10 +19,10 @@ use xagents_core::{
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
     ModelFollowUpDirective, PermissionDeniedObservation, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    ResumeProvenance, ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket,
-    SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
-    TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind,
-    ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ResumeProvenance, ResumeProvenanceHistoryEntry, ReviewObservation, SessionCompaction,
+    SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -93,6 +93,7 @@ enum CoordinatorObservation {
         active_event_count: usize,
         prior_turns_completed: u32,
         status_answer_count: usize,
+        resume_provenance_history: Vec<ResumeProvenanceHistoryEntry>,
         planner_prompt: String,
     },
     ToolSuccess {
@@ -798,12 +799,14 @@ impl AgentRuntime {
                 active_event_count,
                 prior_turns_completed,
                 status_answer_count,
+                resume_provenance_history,
                 ..
             } => PlannerObservation::ResumedInput {
                 memory_present: *memory_present,
                 active_event_count: *active_event_count,
                 prior_turns_completed: *prior_turns_completed,
                 status_answer_count: *status_answer_count,
+                resume_provenance_history: resume_provenance_history.clone(),
             },
             CoordinatorObservation::ToolSuccess {
                 originating_prompt,
@@ -945,6 +948,7 @@ impl AgentRuntime {
                 active_event_count,
                 prior_turns_completed,
                 status_answer_count,
+                resume_provenance_history,
                 planner_prompt,
             } => {
                 if Self::request_prefers_resumed_status_check(&turn.prompt, *status_answer_count) {
@@ -983,6 +987,7 @@ impl AgentRuntime {
                         && Self::request_prefers_status_answer_resume_confirmation(
                             &turn.prompt,
                             *status_answer_count,
+                            resume_provenance_history,
                         );
                 if let Some(memory_packet) = memory_packet
                     && (Self::request_prefers_resume_queue(&turn.prompt)
@@ -1035,6 +1040,7 @@ impl AgentRuntime {
                         active_event_count: *active_event_count,
                         prior_turns_completed: *prior_turns_completed,
                         status_answer_count: *status_answer_count,
+                        resume_provenance_history: resume_provenance_history.clone(),
                     },
                     memory_packet.clone(),
                     profile,
@@ -2001,12 +2007,13 @@ impl AgentRuntime {
     fn request_prefers_status_answer_resume_confirmation(
         request: &str,
         prior_status_answers: usize,
+        resume_provenance_history: &[ResumeProvenanceHistoryEntry],
     ) -> bool {
         if prior_status_answers == 0 {
             return false;
         }
         let normalized = request.trim().to_ascii_lowercase();
-        matches!(
+        if matches!(
             normalized.as_str(),
             "go ahead"
                 | "do it"
@@ -2019,7 +2026,20 @@ impl AgentRuntime {
         ) || matches!(
             request.trim(),
             "那就继续" | "继续吧" | "那就做吧" | "那就接着做" | "那继续"
-        )
+        ) {
+            return true;
+        }
+        let prior_status_resume_confirmations = resume_provenance_history.iter().any(|entry| {
+            entry.provenance == ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+                && entry.count > 0
+        });
+        if !prior_status_resume_confirmations {
+            return false;
+        }
+        matches!(
+            normalized.as_str(),
+            "ok" | "okay" | "sounds good" | "alright" | "fine" | "sure"
+        ) || matches!(request.trim(), "好" | "好的" | "行" | "可以" | "那好")
     }
 
     fn planning_artifact_from_memory(
@@ -2220,6 +2240,7 @@ impl AgentRuntime {
         let mut current_queue_trace_id = None;
         let mut current_queue_preplanned = None;
         let mut status_answer_count = 0usize;
+        let mut resume_provenance_counts: HashMap<ResumeProvenance, usize> = HashMap::new();
         let mut delegation_history: HashMap<TaskStepId, DelegationMemoryEntry> = HashMap::new();
 
         for event in events {
@@ -2249,6 +2270,11 @@ impl AgentRuntime {
                     current_queue_preplanned = Some(*preplanned);
                     last_queue_update_action = Some(queue_update_action.clone());
                     current_queue_resume_provenance = resume_provenance.clone();
+                    if *queue_update_action == QueueUpdateAction::Resume
+                        && let Some(provenance) = resume_provenance.clone()
+                    {
+                        *resume_provenance_counts.entry(provenance).or_insert(0) += 1;
+                    }
                     current_queue_goal = Some(goal.clone());
                     current_queue_done_condition = Some(done_condition.clone());
                     match queue_update_action {
@@ -2403,8 +2429,27 @@ impl AgentRuntime {
             active_queue_trace_id: current_queue_trace_id,
             active_queue_preplanned: current_queue_preplanned,
             status_answer_count,
+            resume_provenance_history: Self::resume_provenance_history_entries(
+                &resume_provenance_counts,
+            ),
             delegation_history: delegation_history.into_values().collect(),
         }
+    }
+
+    fn resume_provenance_history_entries(
+        counts: &HashMap<ResumeProvenance, usize>,
+    ) -> Vec<ResumeProvenanceHistoryEntry> {
+        let mut entries: Vec<_> = counts
+            .iter()
+            .map(|(provenance, count)| ResumeProvenanceHistoryEntry {
+                provenance: provenance.clone(),
+                count: *count,
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            format!("{:?}", left.provenance).cmp(&format!("{:?}", right.provenance))
+        });
+        entries
     }
 
     fn critic_delegation_request(
@@ -2603,12 +2648,16 @@ impl AgentRuntime {
         let status_answer_count = memory_packet
             .as_ref()
             .map_or(0, |packet| packet.status_answer_count);
+        let resume_provenance_history = memory_packet
+            .as_ref()
+            .map_or_else(Vec::new, |packet| packet.resume_provenance_history.clone());
         serde_json::to_string(&PlannerContextPacket {
             request: request.to_string(),
             originating_request: originating_request.map(ToString::to_string),
             observation,
             memory_packet,
             status_answer_count,
+            resume_provenance_history,
             remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
             remaining_tool_calls: profile
                 .budget
@@ -3455,6 +3504,10 @@ impl AgentRuntime {
                     .memory_packet
                     .as_ref()
                     .map_or(0, |packet| packet.status_answer_count),
+                resume_provenance_history: context
+                    .memory_packet
+                    .as_ref()
+                    .map_or_else(Vec::new, |packet| packet.resume_provenance_history.clone()),
                 planner_prompt: context.planner_prompt_for(&input),
             }
         } else {
@@ -6376,8 +6429,29 @@ mod tests {
             packet.active_queue_resume_provenance,
             Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation)
         );
+        assert!(packet.resume_provenance_history.iter().any(|entry| {
+            entry.provenance == ResumeProvenance::LowBudgetStatusFollowUpConfirmation
+                && entry.count == 1
+        }));
         let planner_prompt = context.planner_prompt_for("continue");
         assert!(planner_prompt.contains("provenance=Some(LowBudgetStatusFollowUpConfirmation)"));
+    }
+
+    #[test]
+    fn weak_status_confirmation_requires_resume_provenance_history() {
+        assert!(AgentRuntime::request_prefers_status_answer_resume_confirmation(
+            "ok",
+            1,
+            &[ResumeProvenanceHistoryEntry {
+                provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                count: 1,
+            }],
+        ));
+        assert!(!AgentRuntime::request_prefers_status_answer_resume_confirmation(
+            "ok",
+            1,
+            &[],
+        ));
     }
 
     #[tokio::test]
