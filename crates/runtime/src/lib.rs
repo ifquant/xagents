@@ -7816,6 +7816,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_resumed_append_confirmation_stops_even_without_low_budget() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
+
+        let profile = AgentProfile::coding_default();
+        let turn = CoordinatorTurn {
+            prompt: "ok".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: None,
+                active_event_count: 2,
+                prior_turns_completed: 4,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::LowBudget,
+                    count: 2,
+                }],
+                plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::LowBudget,
+                    control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                }),
+                resumed_append_state: ResumedAppendState::Multiple,
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(decision.consumed_planner_round);
+        assert_eq!(decision.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert!(decision.planner_artifact.as_ref().is_some_and(|artifact| {
+            artifact.queue.steps.get(1).is_some_and(|step| {
+                step.instruction
+                    .contains("stop after repeated continuation-preserving confirms")
+            })
+        }));
+    }
+
+    #[tokio::test]
     async fn low_budget_status_follow_up_confirmation_without_history_uses_planner() {
         let dir = tempdir().expect("tempdir");
         let runtime = AgentRuntime::new(

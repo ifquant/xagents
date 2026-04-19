@@ -547,6 +547,23 @@ impl NullBrainProvider {
                 "ok" | "okay" | "sounds good" | "alright" | "fine" | "sure"
             )
         {
+            if effective_prior_low_budget_status_resume_confirmations
+                && matches!(
+                    dominant_resume_confirmation_control_kind,
+                    Some(PlanControlKind::ResumedResumeConfirmationFollowUp)
+                )
+                && resumed_append_state == ResumedAppendState::Multiple
+            {
+                return Self::serialize_frontloaded_control_follow_up_artifact(
+                    request,
+                    normalized,
+                    "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms",
+                    PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    QueueUpdateAction::Stop,
+                    Some(ResumeConfirmationSource::LowBudget),
+                    Some(prior_status_answers),
+                );
+            }
             if should_frontload_follow_up
                 && effective_prior_history_based_status_resume_confirmations
             {
@@ -566,18 +583,8 @@ impl NullBrainProvider {
                     match dominant_resume_confirmation_control_kind {
                         Some(PlanControlKind::ResumedResumeConfirmationFollowUp) => (
                             PlanControlKind::ResumedResumeConfirmationFollowUp,
-                            match resumed_append_state {
-                                ResumedAppendState::Multiple => {
-                                    "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms"
-                                }
-                                _ => {
-                                    "finish the resumed confirmation flow while preserving continuation context"
-                                }
-                            },
-                            match resumed_append_state {
-                                ResumedAppendState::Multiple => QueueUpdateAction::Stop,
-                                _ => QueueUpdateAction::Append,
-                            },
+                            "finish the resumed confirmation flow while preserving continuation context",
+                            QueueUpdateAction::Append,
                         ),
                         _ => (
                             PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
@@ -2687,6 +2694,96 @@ mod tests {
                 critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
                 control_plane_budget: ControlPlaneBudgetSnapshot {
                     remaining_planner_rounds: 1,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        assert_eq!(
+            artifact
+                .decision
+                .control
+                .as_ref()
+                .map(|control| &control.kind),
+            Some(&PlanControlKind::ResumedResumeConfirmationFollowUp)
+        );
+        assert!(
+            artifact.queue.steps[1]
+                .instruction
+                .contains("stop after repeated continuation-preserving confirms")
+        );
+        assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
+    }
+
+    #[test]
+    fn planner_route_stops_repeated_resumed_append_confirmations_even_without_low_budget() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "ok".to_string(),
+                originating_request: Some("ok".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                        provenance:
+                            xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 2,
+                    }],
+                    resume_confirmation_source_history: vec![
+                        xagents_core::ResumeConfirmationSourceHistoryEntry {
+                            source: xagents_core::ResumeConfirmationSource::LowBudget,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                        count: 2,
+                    }],
+                    dominant_resume_confirmation_pattern: Some(
+                        xagents_core::ResumeConfirmationPattern {
+                            source: ResumeConfirmationSource::LowBudget,
+                            control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                        },
+                    ),
+                    resumed_append_state: ResumedAppendState::Multiple,
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                    provenance: xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![
+                    xagents_core::ResumeConfirmationSourceHistoryEntry {
+                        source: xagents_core::ResumeConfirmationSource::LowBudget,
+                        count: 2,
+                    },
+                ],
+                plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(
+                    xagents_core::ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    },
+                ),
+                resumed_append_state: ResumedAppendState::Multiple,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 3,
                     remaining_critic_reviews: 1,
                     planner_timeout_secs: 5,
                     critic_timeout_secs: 3,
