@@ -912,6 +912,8 @@ impl AgentRuntime {
                     "dispatch initial worker turn".to_string()
                 };
                 let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
+                let queue_update_action =
+                    routed.as_ref().map(Self::queue_update_action_for_artifact);
                 Some(CoordinatorDecision {
                     next_turn: routed.as_ref().map_or_else(
                         || PlannedTurn::Worker {
@@ -938,7 +940,7 @@ impl AgentRuntime {
                     planner_request: Some(planner_request),
                     planner_artifact: routed,
                     planning_trace_id,
-                    queue_update_action: Some(QueueUpdateAction::Replace),
+                    queue_update_action,
                     resume_provenance: None,
                     control_plane_budget,
                     preplanned: false,
@@ -1096,6 +1098,8 @@ impl AgentRuntime {
                     )
                 };
                 let planning_trace_id = routed.as_ref().map(|_| PlanningTraceId::new());
+                let queue_update_action =
+                    routed.as_ref().map(Self::queue_update_action_for_artifact);
                 Some(CoordinatorDecision {
                     next_turn: routed.as_ref().map_or_else(
                         || PlannedTurn::Worker {
@@ -1122,7 +1126,7 @@ impl AgentRuntime {
                     planner_request: Some(planner_request),
                     planner_artifact: routed,
                     planning_trace_id,
-                    queue_update_action: Some(QueueUpdateAction::Replace),
+                    queue_update_action,
                     resume_provenance: None,
                     control_plane_budget,
                     preplanned: false,
@@ -1193,6 +1197,7 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &replan_request,
@@ -1209,7 +1214,7 @@ impl AgentRuntime {
                         planner_request: Some(replan_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                         resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
@@ -1274,6 +1279,7 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &review_request,
@@ -1290,7 +1296,7 @@ impl AgentRuntime {
                         planner_request: Some(review_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                         resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
@@ -1327,6 +1333,7 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &review_request,
@@ -1343,7 +1350,7 @@ impl AgentRuntime {
                         planner_request: Some(review_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                         resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
@@ -1448,6 +1455,7 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &deny_request,
@@ -1464,7 +1472,7 @@ impl AgentRuntime {
                         planner_request: Some(deny_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                         resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
@@ -1538,6 +1546,7 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &failure_request,
@@ -1556,7 +1565,7 @@ impl AgentRuntime {
                         planner_request: Some(failure_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                         resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
@@ -1630,6 +1639,7 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &timeout_request,
@@ -1648,7 +1658,7 @@ impl AgentRuntime {
                         planner_request: Some(timeout_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                         resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
@@ -1693,6 +1703,7 @@ impl AgentRuntime {
                         return None;
                     }
                     let planning_trace_id = PlanningTraceId::new();
+                    let queue_update_action = Self::queue_update_action_for_artifact(&artifact);
                     Some(CoordinatorDecision {
                         next_turn: Self::worker_turn_from_artifact(
                             &replan_request,
@@ -1709,7 +1720,7 @@ impl AgentRuntime {
                         planner_request: Some(replan_request),
                         planner_artifact: Some(artifact),
                         planning_trace_id: Some(planning_trace_id),
-                        queue_update_action: Some(QueueUpdateAction::Replace),
+                        queue_update_action: Some(queue_update_action),
                         resume_provenance: None,
                         control_plane_budget: control_plane_budget.clone(),
                         preplanned: false,
@@ -2658,6 +2669,11 @@ impl AgentRuntime {
             Some("Stop") => Some(QueueUpdateAction::Stop),
             _ => None,
         }
+    }
+
+    fn queue_update_action_for_artifact(artifact: &PlanningArtifact) -> QueueUpdateAction {
+        Self::queue_update_action_from_decision_payload(&artifact.decision.payload)
+            .unwrap_or(QueueUpdateAction::Replace)
     }
 
     fn summarize_result_output(result: &ToolResult) -> String {
@@ -6737,6 +6753,101 @@ mod tests {
                 .reason
                 .contains("low_budget_status_resume_confirmation=true")
         );
+    }
+
+    #[tokio::test]
+    async fn planner_frontloaded_history_based_confirmation_uses_stop_queue_action() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ModelBackedPlannerRouter));
+
+        let mut profile = AgentProfile::coding_default();
+        profile.control_plane_policy.max_planner_rounds = 1;
+        let turn = CoordinatorTurn {
+            prompt: "ok".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: None,
+                active_event_count: 2,
+                prior_turns_completed: 4,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    count: 1,
+                }],
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(decision.consumed_planner_round);
+        assert_eq!(decision.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert!(decision.planner_artifact.as_ref().is_some_and(|artifact| {
+            artifact.decision.payload.get("queue_update_action")
+                == Some(&Value::String("Stop".to_string()))
+        }));
+    }
+
+    #[tokio::test]
+    async fn planner_frontloaded_low_budget_confirmation_keeps_replace_queue_action() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ModelBackedPlannerRouter));
+
+        let mut profile = AgentProfile::coding_default();
+        profile.control_plane_policy.max_planner_rounds = 1;
+        let turn = CoordinatorTurn {
+            prompt: "ok".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: None,
+                active_event_count: 2,
+                prior_turns_completed: 4,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 1,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::LowBudget,
+                    count: 1,
+                }],
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(decision.consumed_planner_round);
+        assert_eq!(
+            decision.queue_update_action,
+            Some(QueueUpdateAction::Replace)
+        );
+        assert!(decision.planner_artifact.as_ref().is_some_and(|artifact| {
+            artifact.decision.payload.get("queue_update_action")
+                == Some(&Value::String("Replace".to_string()))
+        }));
     }
 
     #[tokio::test]
