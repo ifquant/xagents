@@ -156,6 +156,7 @@ pub struct PlanningTraceAggregateStats {
     pub non_consuming_resumed_traces: usize,
     pub status_answer_total: usize,
     pub status_answer_traces: usize,
+    pub resume_provenance_counts: BTreeMap<String, usize>,
     pub path_counts: BTreeMap<String, usize>,
     pub outcome_counts: BTreeMap<String, usize>,
     pub grouped_counts: BTreeMap<String, usize>,
@@ -165,6 +166,7 @@ pub struct PlanningTraceAggregateStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanningTraceAggregateComparison {
     pub baseline_stats: PlanningTraceAggregateStats,
+    pub resume_provenance_deltas: BTreeMap<String, isize>,
     pub path_deltas: BTreeMap<String, isize>,
     pub outcome_deltas: BTreeMap<String, isize>,
     pub grouped_deltas: BTreeMap<String, isize>,
@@ -1055,6 +1057,10 @@ impl FileSessionStore {
         {
             let baseline_stats = aggregate_trace_stats(&baseline_traces, query);
             Some(PlanningTraceAggregateComparison {
+                resume_provenance_deltas: diff_count_maps(
+                    &stats.resume_provenance_counts,
+                    &baseline_stats.resume_provenance_counts,
+                ),
                 path_deltas: diff_count_maps(&stats.path_counts, &baseline_stats.path_counts),
                 outcome_deltas: diff_count_maps(
                     &stats.outcome_counts,
@@ -1466,6 +1472,7 @@ fn aggregate_trace_stats(
     traces: &[SessionTraceSummary],
     query: &PlanningTraceQuery,
 ) -> PlanningTraceAggregateStats {
+    let mut resume_provenance_counts = BTreeMap::new();
     let mut path_counts = BTreeMap::new();
     let mut outcome_counts = BTreeMap::new();
     let mut grouped_counts = BTreeMap::new();
@@ -1489,6 +1496,10 @@ fn aggregate_trace_stats(
         status_answer_total += trace.trace.status_answer_count;
         if trace.trace.status_answer_count > 0 {
             status_answer_traces += 1;
+        }
+        if let Some(resume_provenance) = &trace.trace.resume_provenance {
+            let key = format!("{resume_provenance:?}");
+            *resume_provenance_counts.entry(key).or_insert(0) += 1;
         }
         let path_key = trace.trace.path.as_ref().map_or_else(
             || "unknown".to_string(),
@@ -1522,6 +1533,8 @@ fn aggregate_trace_stats(
         }
     }
 
+    let resume_provenance_counts =
+        maybe_limit_count_map(resume_provenance_counts, query.top_groups_limit);
     let path_counts = maybe_limit_count_map(path_counts, query.top_groups_limit);
     let outcome_counts = maybe_limit_count_map(outcome_counts, query.top_groups_limit);
     let grouped_counts = maybe_limit_count_map(grouped_counts, query.top_groups_limit);
@@ -1537,6 +1550,7 @@ fn aggregate_trace_stats(
         non_consuming_resumed_traces,
         status_answer_total,
         status_answer_traces,
+        resume_provenance_counts,
         path_counts,
         outcome_counts,
         grouped_counts,
@@ -3222,6 +3236,23 @@ mod tests {
             )
             .await
             .expect("append baseline");
+        store
+            .append(
+                &baseline_session,
+                &ExecutionEvent::TaskQueueRecorded {
+                    trace_id: Some(PlanningTraceId("trace-baseline".to_string())),
+                    turn_index: 1,
+                    preplanned: false,
+                    queue_update_action: QueueUpdateAction::Resume,
+                    resume_provenance: Some(ResumeProvenance::ExplicitContinue),
+                    queue: TaskQueue { steps: vec![] },
+                    goal: "resume baseline".to_string(),
+                    done_condition: "done".to_string(),
+                    replan_reason: "test".to_string(),
+                },
+            )
+            .await
+            .expect("append baseline resume");
 
         let baseline_ns = store
             .resume(&baseline_session)
@@ -3261,6 +3292,23 @@ mod tests {
             )
             .await
             .expect("append current");
+        store
+            .append(
+                &current_session,
+                &ExecutionEvent::TaskQueueRecorded {
+                    trace_id: Some(PlanningTraceId("trace-current".to_string())),
+                    turn_index: 1,
+                    preplanned: false,
+                    queue_update_action: QueueUpdateAction::Resume,
+                    resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+                    queue: TaskQueue { steps: vec![] },
+                    goal: "resume current".to_string(),
+                    done_condition: "done".to_string(),
+                    replan_reason: "test".to_string(),
+                },
+            )
+            .await
+            .expect("append current resume");
 
         let current_ns = store
             .resume(&current_session)
@@ -3297,6 +3345,30 @@ mod tests {
         let comparison = result.comparison.expect("comparison should exist");
         assert_eq!(
             comparison.baseline_stats.path_counts.get("knowledge"),
+            Some(&1)
+        );
+        assert_eq!(
+            comparison
+                .baseline_stats
+                .resume_provenance_counts
+                .get("ExplicitContinue"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .resume_provenance_counts
+                .get("LowBudgetStatusFollowUpConfirmation"),
+            Some(&1)
+        );
+        assert_eq!(
+            comparison.resume_provenance_deltas.get("ExplicitContinue"),
+            Some(&-1)
+        );
+        assert_eq!(
+            comparison
+                .resume_provenance_deltas
+                .get("LowBudgetStatusFollowUpConfirmation"),
             Some(&1)
         );
         assert_eq!(comparison.path_deltas.get("action"), Some(&1));

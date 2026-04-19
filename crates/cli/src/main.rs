@@ -449,6 +449,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         "stats_status_answer_traces={}",
         result.stats.status_answer_traces
     );
+    for (provenance, count) in &result.stats.resume_provenance_counts {
+        println!("stats_resume_provenance_{provenance}={count}");
+    }
     if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
         println!("stats_bucket_size_ns={bucket_size_ns}");
     }
@@ -485,6 +488,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
             "baseline_stats_non_consuming_resumed_traces={}",
             comparison.baseline_stats.non_consuming_resumed_traces
         );
+        for (provenance, count) in &comparison.baseline_stats.resume_provenance_counts {
+            println!("baseline_stats_resume_provenance_{provenance}={count}");
+        }
         for (path, count) in &comparison.baseline_stats.path_counts {
             println!("baseline_stats_path_{path}={count}");
         }
@@ -496,6 +502,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (bucket, count) in &comparison.baseline_stats.time_buckets {
             println!("baseline_stats_bucket_{bucket}={count}");
+        }
+        for (provenance, delta) in &comparison.resume_provenance_deltas {
+            println!("delta_resume_provenance_{provenance}={delta}");
         }
         for (path, delta) in &comparison.path_deltas {
             println!("delta_path_{path}={delta}");
