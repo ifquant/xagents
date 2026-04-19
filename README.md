@@ -478,7 +478,7 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `--non-consuming-resumed-max`
 - `--updated-after-ns`
 - `--updated-before-ns`
-- `--group-by path|outcome|plan-control-kind|path-outcome`
+- `--group-by path|outcome|plan-control-kind|path-outcome|path-plan-control-kind|outcome-plan-control-kind`
 - `--bucket-size-ns`
 - `--top-groups-limit`
 
@@ -513,6 +513,8 @@ xagents trace-search --updated-after-ns 1712800000000000000 --updated-before-ns 
 ```bash
 xagents trace-search --group-by path --group-by outcome
 xagents trace-search --group-by plan-control-kind
+xagents trace-search --group-by path-plan-control-kind
+xagents trace-search --group-by outcome-plan-control-kind
 xagents trace-search --group-by path-outcome
 ```
 
@@ -522,6 +524,8 @@ xagents trace-search --group-by path-outcome
 - `outcome:<name>`
 - `plan_control_kind:<name>`
 - `path:<name>|outcome:<name>`
+- `path:<name>|plan_control_kind:<name>`
+- `outcome:<name>|plan_control_kind:<name>`
 
 如果你要做长期分析，可以进一步打开时间分桶和 top-N 聚合：
 
