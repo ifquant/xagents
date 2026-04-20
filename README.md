@@ -257,6 +257,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 同时也可以按结果侧拆开：`outcome + resume_stop_reason + resumed_append_state` 现在能直接区分 `message_merged` 型收口和 `status_answered` 型收口分别落在哪类 stop pattern 上
 - 除了 path/outcome 视角，`trace-search` 现在也能把 `resume_stop_reason` 和 `dominant_resume_confirmation_pattern` 直接组合起来，因此 stop provenance 已经可以和“这条恢复确认链最终被系统解释成什么主模式”一起看
 - 这条 dominant 组合现在也可以按结果侧拆开：`outcome + resume_stop_reason + dominant_resume_confirmation_pattern` 已经能直接看出不同 stop provenance 最后分别落成哪类 dominant confirmation outcome
+- 到这里，`path + outcome + resume_stop_reason + dominant_resume_confirmation_pattern` 这条四维诊断轴也已经可用，所以 replay 和 trace-search 可以直接定位“哪条路径上的哪种 dominant confirmation，最终因什么 stop reason 落成什么结果”
 - 在此之外，`trace-search` 现在还支持直接聚合 `dominant_resume_confirmation_pattern` 本身，所以 mixed resumed-confirmation history 最终被系统解释成哪条主模式，已经可以跨 session 直接统计
 - 当 session 已经出现过 `LowBudgetStatusFollowUpConfirmation`，恢复后的弱确认词（如 `ok`、`okay`、`好的`、`行`）会在低 planner budget 下沿用这条恢复历史，继续按 direct resume policy 解释，而不是重新把它当成新 planning 请求
 - 这条恢复历史现在还可以跨出“最后一轮 budget”本身：只要 session 已经证明过一次 `status-check -> confirmation -> direct resume` 链成立，后续弱确认词也可以在非低预算场景下直接续跑 unfinished queue，并用新的 `HistoryBasedStatusFollowUpConfirmation` provenance 显式落盘
