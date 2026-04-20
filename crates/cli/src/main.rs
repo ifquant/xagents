@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, PlanControlKind, PlannedExecutionPath, PlanningTraceId, ResumeProvenance,
-    SessionId,
+    ResumeStopReason, SessionId,
 };
 use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
@@ -61,6 +61,8 @@ enum Commands {
         #[arg(long, value_enum)]
         resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long, value_enum)]
+        resume_stop_reason: Option<CliResumeStopReason>,
+        #[arg(long, value_enum)]
         dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long, value_enum)]
         dominant_resume_confirmation_control_kind: Option<CliPlanControlKind>,
@@ -108,6 +110,8 @@ enum Commands {
         resume_provenance: Option<CliResumeProvenance>,
         #[arg(long, value_enum)]
         resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        #[arg(long, value_enum)]
+        resume_stop_reason: Option<CliResumeStopReason>,
         #[arg(long, value_enum)]
         dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long, value_enum)]
@@ -177,6 +181,7 @@ enum CliTraceGroupBy {
     Path,
     Outcome,
     PlanControlKind,
+    ResumeStopReason,
     ResumedAppendState,
     DominantResumeConfirmationPattern,
     PathDominantResumeConfirmationPattern,
@@ -209,6 +214,12 @@ enum CliResumeProvenance {
 enum CliResumeConfirmationSource {
     LowBudget,
     HistoryBased,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum CliResumeStopReason {
+    HistoryBasedConfirmation,
+    RepeatedContinuationPreservingConfirmation,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -302,6 +313,7 @@ async fn main() -> Result<()> {
             outcome,
             resume_provenance,
             resume_confirmation_source,
+            resume_stop_reason,
             dominant_resume_confirmation_source,
             dominant_resume_confirmation_control_kind,
             planner_rounds_consumed_min,
@@ -337,6 +349,7 @@ async fn main() -> Result<()> {
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
+                    resume_stop_reason: resume_stop_reason.map(Into::into),
                     dominant_resume_confirmation_source: dominant_resume_confirmation_source
                         .map(Into::into),
                     dominant_resume_confirmation_control_kind:
@@ -373,6 +386,7 @@ async fn main() -> Result<()> {
             outcome,
             resume_provenance,
             resume_confirmation_source,
+            resume_stop_reason,
             dominant_resume_confirmation_source,
             dominant_resume_confirmation_control_kind,
             planner_rounds_consumed_min,
@@ -402,6 +416,7 @@ async fn main() -> Result<()> {
                     outcome,
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
+                    resume_stop_reason: resume_stop_reason.map(Into::into),
                     dominant_resume_confirmation_source: dominant_resume_confirmation_source
                         .map(Into::into),
                     dominant_resume_confirmation_control_kind:
@@ -504,6 +519,9 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     if let Some(resume_confirmation_source) = &trace.resume_confirmation_source {
         println!("trace_resume_confirmation_source={resume_confirmation_source:?}");
     }
+    if let Some(resume_stop_reason) = &trace.resume_stop_reason {
+        println!("trace_resume_stop_reason={resume_stop_reason:?}");
+    }
     if let Some(dominant_resume_confirmation_pattern) = &trace.dominant_resume_confirmation_pattern
     {
         println!(
@@ -579,6 +597,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for (kind, count) in &result.stats.plan_control_kind_counts {
         println!("stats_plan_control_kind_{kind}={count}");
     }
+    for (reason, count) in &result.stats.resume_stop_reason_counts {
+        println!("stats_resume_stop_reason_{reason}={count}");
+    }
     for (source, count) in &result.stats.resume_confirmation_source_counts {
         println!("stats_resume_confirmation_source_{source}={count}");
     }
@@ -638,6 +659,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for (kind, count) in &comparison.baseline_stats.plan_control_kind_counts {
             println!("baseline_stats_plan_control_kind_{kind}={count}");
         }
+        for (reason, count) in &comparison.baseline_stats.resume_stop_reason_counts {
+            println!("baseline_stats_resume_stop_reason_{reason}={count}");
+        }
         for (source, count) in &comparison.baseline_stats.resume_confirmation_source_counts {
             println!("baseline_stats_resume_confirmation_source_{source}={count}");
         }
@@ -664,6 +688,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (kind, delta) in &comparison.plan_control_kind_deltas {
             println!("delta_plan_control_kind_{kind}={delta}");
+        }
+        for (reason, delta) in &comparison.resume_stop_reason_deltas {
+            println!("delta_resume_stop_reason_{reason}={delta}");
         }
         for (state, delta) in &comparison.resumed_append_state_deltas {
             println!("delta_resumed_append_state_{state}={delta}");
@@ -744,6 +771,7 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             CliTraceGroupBy::Path => PlanningTraceGroupBy::Path,
             CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
             CliTraceGroupBy::PlanControlKind => PlanningTraceGroupBy::PlanControlKind,
+            CliTraceGroupBy::ResumeStopReason => PlanningTraceGroupBy::ResumeStopReason,
             CliTraceGroupBy::ResumedAppendState => PlanningTraceGroupBy::ResumedAppendState,
             CliTraceGroupBy::DominantResumeConfirmationPattern => {
                 PlanningTraceGroupBy::DominantResumeConfirmationPattern
@@ -814,6 +842,19 @@ impl From<CliResumeConfirmationSource> for ResumeConfirmationSource {
         match value {
             CliResumeConfirmationSource::LowBudget => ResumeConfirmationSource::LowBudget,
             CliResumeConfirmationSource::HistoryBased => ResumeConfirmationSource::HistoryBased,
+        }
+    }
+}
+
+impl From<CliResumeStopReason> for ResumeStopReason {
+    fn from(value: CliResumeStopReason) -> Self {
+        match value {
+            CliResumeStopReason::HistoryBasedConfirmation => {
+                ResumeStopReason::HistoryBasedConfirmation
+            }
+            CliResumeStopReason::RepeatedContinuationPreservingConfirmation => {
+                ResumeStopReason::RepeatedContinuationPreservingConfirmation
+            }
         }
     }
 }
