@@ -219,6 +219,7 @@ pub struct PlanningTraceAggregateComparison {
 pub enum PlanningTraceGroupBy {
     Path,
     Outcome,
+    StopAwareOutcome,
     PlanControlKind,
     ResumeStopReason,
     DominantResumeStopReason,
@@ -1985,11 +1986,16 @@ fn aggregate_trace_stats(
                     )
                 })
                 .unwrap_or_else(|| "unknown".to_string());
+            let stop_aware_outcome_key =
+                stop_aware_outcome_key(trace.trace.outcome.as_deref()).unwrap_or("unknown");
             let resumed_append_state_key =
                 resumed_append_state_key(trace.trace.resumed_append_count);
             let key = match group {
                 PlanningTraceGroupBy::Path => format!("path:{path_key}"),
                 PlanningTraceGroupBy::Outcome => format!("outcome:{outcome_key}"),
+                PlanningTraceGroupBy::StopAwareOutcome => {
+                    format!("stop_aware_outcome:{stop_aware_outcome_key}")
+                }
                 PlanningTraceGroupBy::PlanControlKind => {
                     format!("plan_control_kind:{plan_control_kind_key}")
                 }
@@ -7718,6 +7724,152 @@ mod tests {
             comparison
                 .stop_aware_outcome_deltas
                 .get("repeated-continuation-preserving-stop"),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_supports_stop_aware_outcome_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_id = SessionId("session-stop-aware-outcome-grouping".to_string());
+        fs::create_dir_all(dir.path().join("trace-summaries"))
+            .await
+            .expect("trace summaries dir");
+
+        fs::write(
+            store.trace_summaries_path(&session_id),
+            serde_json::to_vec_pretty(&vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-history-stop".to_string()),
+                    request: Some("history stop".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedHistoryConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("history-based-clean-stop".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                    resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 0,
+                    event_count: 3,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-repeated-stop".to_string()),
+                    request: Some("repeated stop".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("repeated-continuation-preserving-stop".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    dominant_resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 2,
+                    event_count: 4,
+                    last_updated_at_ns: 20,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-non-stop-aware".to_string()),
+                    request: Some("merged".to_string()),
+                    path: Some(PlannedExecutionPath::Knowledge),
+                    plan_control_kind: None,
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 0,
+                    resume_count: 0,
+                    resume_provenance: None,
+                    resume_confirmation_source: None,
+                    resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
+                    dominant_resume_confirmation_pattern: None,
+                    planner_rounds_consumed: 1,
+                    non_consuming_resumed_count: 0,
+                    status_answer_count: 0,
+                    resumed_append_count: 0,
+                    event_count: 2,
+                    last_updated_at_ns: 30,
+                },
+            ])
+            .expect("serialize summaries"),
+        )
+        .await
+        .expect("write summaries");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::StopAwareOutcome],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::StopAwareOutcome]
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("stop_aware_outcome:history-based-clean-stop"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("stop_aware_outcome:repeated-continuation-preserving-stop"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("stop_aware_outcome:unknown"),
             Some(&1)
         );
     }

@@ -184,6 +184,7 @@ enum CliTraceSort {
 enum CliTraceGroupBy {
     Path,
     Outcome,
+    StopAwareOutcome,
     PlanControlKind,
     ResumeStopReason,
     DominantResumeStopReason,
@@ -812,6 +813,7 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
         match value {
             CliTraceGroupBy::Path => PlanningTraceGroupBy::Path,
             CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
+            CliTraceGroupBy::StopAwareOutcome => PlanningTraceGroupBy::StopAwareOutcome,
             CliTraceGroupBy::PlanControlKind => PlanningTraceGroupBy::PlanControlKind,
             CliTraceGroupBy::ResumeStopReason => PlanningTraceGroupBy::ResumeStopReason,
             CliTraceGroupBy::DominantResumeStopReason => {

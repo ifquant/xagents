@@ -593,16 +593,14 @@ impl NullBrainProvider {
 
         if matches!(observation, Some(PlannerObservation::ResumedInput { .. }))
             && prior_status_answers > 0
-            && prior_status_resume_confirmations
             && has_model
             && resumed_wrap_up_request
             && repeated_continuation_preserving_stop
-            && resumed_append_state == ResumedAppendState::Multiple
         {
             return Self::serialize_frontloaded_control_follow_up_artifact(
                 request,
                 normalized,
-                "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms",
+                "finish the resumed confirmation flow and stop without extending the queue after repeated continuation-preserving confirms",
                 PlanControlKind::ResumedResumeConfirmationFollowUp,
                 QueueUpdateAction::Stop,
                 Some(ResumeConfirmationSource::LowBudget),
@@ -3480,11 +3478,9 @@ mod tests {
         .expect("decode planning artifact");
 
         assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
-        assert!(
-            artifact.queue.steps[1]
-                .instruction
-                .contains("stop after repeated continuation-preserving confirms")
-        );
+        assert!(artifact.queue.steps[1].instruction.contains(
+            "stop without extending the queue after repeated continuation-preserving confirms"
+        ));
     }
 
     #[test]
@@ -3581,6 +3577,181 @@ mod tests {
         assert_eq!(
             artifact.replan_reason,
             "history-based confirmation front-loaded a clean stop follow-up"
+        );
+    }
+
+    #[test]
+    fn planner_route_frontloads_repeated_stop_wrap_up_request_without_history_vectors() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "finish it".to_string(),
+                originating_request: Some("finish it".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![],
+                    resume_confirmation_source_history: vec![],
+                    plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: None,
+                    dominant_resume_stop_reason: Some(
+                        xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    resumed_append_state: ResumedAppendState::Single,
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
+                dominant_resume_stop_reason: Some(
+                    xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                ),
+                resumed_append_state: ResumedAppendState::Single,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 3,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        let control = artifact
+            .decision
+            .control
+            .as_ref()
+            .expect("frontloaded control metadata");
+        assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert_eq!(
+            control.kind,
+            PlanControlKind::ResumedResumeConfirmationFollowUp
+        );
+        assert_eq!(
+            control.resume_stop_reason,
+            Some(xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation)
+        );
+        assert!(artifact.queue.steps[1].instruction.contains(
+            "stop without extending the queue after repeated continuation-preserving confirms"
+        ));
+        assert_eq!(
+            artifact.done_condition,
+            "repeated continuation-preserving confirmation flow stopped without extending the queue"
+        );
+    }
+
+    #[test]
+    fn planner_route_frontloads_history_based_wrap_up_request_over_mixed_low_budget_history() {
+        let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&PlannerContextPacket {
+                request: "finish it".to_string(),
+                originating_request: Some("finish it".to_string()),
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 2,
+                    prior_turns_completed: 4,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                        provenance:
+                            xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 2,
+                    }],
+                    resume_confirmation_source_history: vec![
+                        xagents_core::ResumeConfirmationSourceHistoryEntry {
+                            source: xagents_core::ResumeConfirmationSource::LowBudget,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                        count: 2,
+                    }],
+                    dominant_resume_confirmation_pattern: Some(
+                        xagents_core::ResumeConfirmationPattern {
+                            source: ResumeConfirmationSource::HistoryBased,
+                            control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        },
+                    ),
+                    dominant_resume_stop_reason: Some(
+                        xagents_core::ResumeStopReason::HistoryBasedConfirmation,
+                    ),
+                    resumed_append_state: ResumedAppendState::Multiple,
+                },
+                memory_packet: None,
+                status_answer_count: 2,
+                resume_provenance_history: vec![xagents_core::ResumeProvenanceHistoryEntry {
+                    provenance: xagents_core::ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![
+                    xagents_core::ResumeConfirmationSourceHistoryEntry {
+                        source: xagents_core::ResumeConfirmationSource::LowBudget,
+                        count: 2,
+                    },
+                ],
+                plan_control_kind_history: vec![xagents_core::PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(
+                    xagents_core::ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    },
+                ),
+                dominant_resume_stop_reason: Some(
+                    xagents_core::ResumeStopReason::HistoryBasedConfirmation,
+                ),
+                resumed_append_state: ResumedAppendState::Multiple,
+                remaining_steps: 7,
+                remaining_tool_calls: 3,
+                timeout_secs: 5,
+                critic_review_mode: xagents_core::CriticReviewMode::OnFailure,
+                control_plane_budget: ControlPlaneBudgetSnapshot {
+                    remaining_planner_rounds: 3,
+                    remaining_critic_reviews: 1,
+                    planner_timeout_secs: 5,
+                    critic_timeout_secs: 3,
+                },
+            })
+            .expect("serialize packet"),
+            &AgentProfile::coding_default(),
+        ))
+        .expect("decode planning artifact");
+
+        let control = artifact
+            .decision
+            .control
+            .as_ref()
+            .expect("frontloaded control metadata");
+        assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert_eq!(
+            control.kind,
+            PlanControlKind::ResumedHistoryConfirmationFollowUp
+        );
+        assert_eq!(
+            control.confirmation_source,
+            Some(ResumeConfirmationSource::HistoryBased)
+        );
+        assert_eq!(
+            control.resume_stop_reason,
+            Some(xagents_core::ResumeStopReason::HistoryBasedConfirmation)
+        );
+        assert!(
+            artifact.queue.steps[1]
+                .instruction
+                .contains("stop cleanly after history-based confirmation")
         );
     }
 
