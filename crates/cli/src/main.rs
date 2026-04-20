@@ -186,6 +186,7 @@ enum CliTraceGroupBy {
     ResumeStopReasonResumedAppendState,
     PathResumeStopReasonResumedAppendState,
     OutcomeResumeStopReasonResumedAppendState,
+    ResumeStopReasonDominantResumeConfirmationPattern,
     DominantResumeConfirmationPattern,
     PathDominantResumeConfirmationPattern,
     OutcomeDominantResumeConfirmationPattern,
@@ -784,6 +785,9 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             }
             CliTraceGroupBy::OutcomeResumeStopReasonResumedAppendState => {
                 PlanningTraceGroupBy::OutcomeResumeStopReasonResumedAppendState
+            }
+            CliTraceGroupBy::ResumeStopReasonDominantResumeConfirmationPattern => {
+                PlanningTraceGroupBy::ResumeStopReasonDominantResumeConfirmationPattern
             }
             CliTraceGroupBy::DominantResumeConfirmationPattern => {
                 PlanningTraceGroupBy::DominantResumeConfirmationPattern

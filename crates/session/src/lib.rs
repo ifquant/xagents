@@ -218,6 +218,7 @@ pub enum PlanningTraceGroupBy {
     ResumeStopReasonResumedAppendState,
     PathResumeStopReasonResumedAppendState,
     OutcomeResumeStopReasonResumedAppendState,
+    ResumeStopReasonDominantResumeConfirmationPattern,
     DominantResumeConfirmationPattern,
     PathDominantResumeConfirmationPattern,
     OutcomeDominantResumeConfirmationPattern,
@@ -1922,6 +1923,11 @@ fn aggregate_trace_stats(
                 PlanningTraceGroupBy::OutcomeResumeStopReasonResumedAppendState => {
                     format!(
                         "outcome:{outcome_key}|resume_stop_reason:{resume_stop_reason_key}|resumed_append_state:{resumed_append_state_key}"
+                    )
+                }
+                PlanningTraceGroupBy::ResumeStopReasonDominantResumeConfirmationPattern => {
+                    format!(
+                        "resume_stop_reason:{resume_stop_reason_key}|dominant_resume_confirmation_pattern:{dominant_resume_confirmation_pattern_key}"
                     )
                 }
                 PlanningTraceGroupBy::DominantResumeConfirmationPattern => {
@@ -5725,6 +5731,125 @@ mod tests {
                 .get(
                     "dominant_resume_confirmation_pattern:source:LowBudget|control_kind:ResumedLowBudgetConfirmationFollowUp"
                 ),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_supports_resume_stop_reason_dominant_pattern_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_id = SessionId("session-stop-reason-dominant-pattern".to_string());
+        fs::create_dir_all(dir.path().join("trace-summaries"))
+            .await
+            .expect("trace summaries dir");
+
+        fs::write(
+            store.trace_summaries_path(&session_id),
+            serde_json::to_vec_pretty(&vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-history".to_string()),
+                    request: Some("history".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedHistoryConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                    resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 0,
+                    event_count: 3,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-repeated".to_string()),
+                    request: Some("repeated".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    }),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 2,
+                    event_count: 5,
+                    last_updated_at_ns: 20,
+                },
+            ])
+            .expect("serialize summaries"),
+        )
+        .await
+        .expect("write summaries");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                resume_stop_reason: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![
+                    PlanningTraceGroupBy::ResumeStopReasonDominantResumeConfirmationPattern,
+                ],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::ResumeStopReasonDominantResumeConfirmationPattern]
+        );
+        assert_eq!(
+            result.stats.grouped_counts.get(
+                "resume_stop_reason:HistoryBasedConfirmation|dominant_resume_confirmation_pattern:source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp"
+            ),
+            Some(&1)
+        );
+        assert_eq!(
+            result.stats.grouped_counts.get(
+                "resume_stop_reason:RepeatedContinuationPreservingConfirmation|dominant_resume_confirmation_pattern:source:LowBudget|control_kind:ResumedResumeConfirmationFollowUp"
+            ),
             Some(&1)
         );
     }
