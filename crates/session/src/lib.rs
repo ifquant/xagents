@@ -684,6 +684,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             resume_provenance,
             resume_confirmation_source,
             plan_control_kind,
+            resume_stop_reason,
             queue,
             goal,
             done_condition,
@@ -714,7 +715,7 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             },
             "TaskQueueRecorded",
             format!(
-                "action={queue_update_action:?} provenance={resume_provenance:?} confirmation_source={resume_confirmation_source:?} plan_control_kind={plan_control_kind:?} goal={} steps={} done_condition={}",
+                "action={queue_update_action:?} provenance={resume_provenance:?} confirmation_source={resume_confirmation_source:?} plan_control_kind={plan_control_kind:?} resume_stop_reason={resume_stop_reason:?} goal={} steps={} done_condition={}",
                 preview_text(goal),
                 queue.steps.len(),
                 preview_text(done_condition)
@@ -2316,6 +2317,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     plan_control_kind: None,
+                    resume_stop_reason: None,
                     queue: TaskQueue {
                         steps: vec![TaskStep {
                             id: TaskStepId::new(),
@@ -2477,6 +2479,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
                     resume_confirmation_source: None,
                     plan_control_kind: None,
+                    resume_stop_reason: None,
                     queue: TaskQueue {
                         steps: vec![TaskStep {
                             id: TaskStepId("step-1".to_string()),
@@ -2539,6 +2542,9 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                resume_stop_reason: Some(
+                    xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                ),
                 queue: TaskQueue {
                     steps: vec![TaskStep {
                         id: TaskStepId("step-1".to_string()),
@@ -2570,6 +2576,11 @@ mod tests {
             nodes[0]
                 .summary
                 .contains("plan_control_kind=Some(ResumedResumeConfirmationFollowUp)")
+        );
+        assert!(
+            nodes[0].summary.contains(
+                "resume_stop_reason=Some(RepeatedContinuationPreservingConfirmation)"
+            )
         );
     }
 
@@ -2658,6 +2669,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({
                 "kind": "resumed-history-confirmation-follow-up",
@@ -4450,6 +4462,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
                     resume_confirmation_source: None,
                     plan_control_kind: None,
+                    resume_stop_reason: None,
                     queue: TaskQueue { steps: vec![] },
                     goal: "resume baseline".to_string(),
                     done_condition: "done".to_string(),
@@ -4510,6 +4523,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
                     resume_confirmation_source: None,
                     plan_control_kind: None,
+                    resume_stop_reason: None,
                     queue: TaskQueue { steps: vec![] },
                     goal: "resume current".to_string(),
                     done_condition: "done".to_string(),
@@ -4641,6 +4655,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: None,
                 status_answer_count: None,
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -4656,6 +4671,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: None,
                 status_answer_count: None,
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -4778,6 +4794,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: None,
                 status_answer_count: None,
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -4793,6 +4810,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: None,
                 status_answer_count: None,
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -4950,6 +4968,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: None,
                 status_answer_count: None,
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -4965,6 +4984,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: None,
                 status_answer_count: None,
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5104,6 +5124,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5119,6 +5140,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5236,6 +5258,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5251,6 +5274,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5368,6 +5392,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5383,6 +5408,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5500,6 +5526,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5515,6 +5542,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5655,6 +5683,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5670,6 +5699,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5810,6 +5840,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5825,6 +5856,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5942,6 +5974,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };
@@ -5957,6 +5990,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({}),
         };

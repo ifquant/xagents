@@ -528,6 +528,7 @@ impl NullBrainProvider {
                     delegation_result_kind: None,
                     confirmation_source: None,
                     status_answer_count: Some(prior_status_answers),
+                    resume_stop_reason: None,
                 }),
                 payload: serde_json::json!({
                     "kind": "resumed-status-follow-up",
@@ -562,6 +563,9 @@ impl NullBrainProvider {
                     QueueUpdateAction::Stop,
                     Some(ResumeConfirmationSource::LowBudget),
                     Some(prior_status_answers),
+                    Some(
+                        xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
                 );
             }
             if should_frontload_follow_up
@@ -575,6 +579,7 @@ impl NullBrainProvider {
                     QueueUpdateAction::Stop,
                     Some(ResumeConfirmationSource::HistoryBased),
                     Some(prior_status_answers),
+                    Some(xagents_core::ResumeStopReason::HistoryBasedConfirmation),
                 );
             }
             if should_frontload_follow_up && effective_prior_low_budget_status_resume_confirmations
@@ -600,6 +605,7 @@ impl NullBrainProvider {
                     low_budget_queue_action,
                     Some(ResumeConfirmationSource::LowBudget),
                     Some(prior_status_answers),
+                    None,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -624,6 +630,7 @@ impl NullBrainProvider {
                         ResumeConfirmationSource::LowBudget
                     }),
                     status_answer_count: Some(prior_status_answers),
+                    resume_stop_reason: None,
                 }),
                 payload: serde_json::json!({
                     "kind": if effective_prior_history_based_status_resume_confirmations {
@@ -677,6 +684,7 @@ impl NullBrainProvider {
                             delegation_result_kind: None,
                             confirmation_source: None,
                             status_answer_count: None,
+                            resume_stop_reason: None,
                         }),
                         payload: serde_json::json!({ "kind": "delegation-step" }),
                     },
@@ -706,6 +714,7 @@ impl NullBrainProvider {
                         delegation_result_kind: None,
                         confirmation_source: None,
                         status_answer_count: None,
+                        resume_stop_reason: None,
                     }),
                     payload: serde_json::json!({ "kind": "explicit-follow-up" }),
                 });
@@ -722,6 +731,7 @@ impl NullBrainProvider {
                     delegation_result_kind: None,
                     confirmation_source: None,
                     status_answer_count: None,
+                    resume_stop_reason: None,
                 }),
                 payload: serde_json::json!({ "kind": "external-result-follow-up" }),
             });
@@ -756,6 +766,7 @@ impl NullBrainProvider {
                             delegation_result_kind: Some(observation.result_contract.kind.clone()),
                             confirmation_source: None,
                             status_answer_count: None,
+                            resume_stop_reason: None,
                         }),
                         payload: serde_json::json!({
                             "kind": "delegation-merge-directive",
@@ -780,6 +791,7 @@ impl NullBrainProvider {
                         "integrate the delegated result and finish the task",
                         PlanControlKind::DelegationResultMerge,
                         QueueUpdateAction::Append,
+                        None,
                         None,
                         None,
                     );
@@ -809,6 +821,7 @@ impl NullBrainProvider {
                             delegation_result_kind: Some(observation.result_contract.kind.clone()),
                             confirmation_source: None,
                             status_answer_count: None,
+                            resume_stop_reason: None,
                         }),
                         payload: serde_json::json!({
                             "kind": "delegation-result-merge",
@@ -845,6 +858,7 @@ impl NullBrainProvider {
                     QueueUpdateAction::Replace,
                     None,
                     None,
+                    None,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -859,6 +873,7 @@ impl NullBrainProvider {
                     delegation_result_kind: None,
                     confirmation_source: None,
                     status_answer_count: None,
+                    resume_stop_reason: None,
                 }),
                 payload: serde_json::json!({ "kind": "control-follow-up" }),
             });
@@ -879,6 +894,7 @@ impl NullBrainProvider {
                     QueueUpdateAction::Replace,
                     None,
                     None,
+                    None,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -893,6 +909,7 @@ impl NullBrainProvider {
                     delegation_result_kind: None,
                     confirmation_source: None,
                     status_answer_count: None,
+                    resume_stop_reason: None,
                 }),
                 payload: serde_json::json!({ "kind": "timeout-follow-up" }),
             });
@@ -911,6 +928,7 @@ impl NullBrainProvider {
                     QueueUpdateAction::Replace,
                     None,
                     None,
+                    None,
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -925,6 +943,7 @@ impl NullBrainProvider {
                     delegation_result_kind: None,
                     confirmation_source: None,
                     status_answer_count: None,
+                    resume_stop_reason: None,
                 }),
                 payload: serde_json::json!({ "kind": "critic-review-noop" }),
             });
@@ -1234,6 +1253,7 @@ impl NullBrainProvider {
                     delegation_result_kind: None,
                     confirmation_source: None,
                     status_answer_count: None,
+                    resume_stop_reason: None,
                 }),
                 payload: serde_json::json!({
                     "kind": Self::plan_control_label(&PlanControlKind::FrontloadedFollowUp),
@@ -1255,6 +1275,7 @@ impl NullBrainProvider {
         queue_update_action: QueueUpdateAction,
         confirmation_source: Option<ResumeConfirmationSource>,
         status_answer_count: Option<usize>,
+        resume_stop_reason: Option<xagents_core::ResumeStopReason>,
     ) -> String {
         let artifact = PlanningArtifact {
             goal: logical_request.to_string(),
@@ -1290,6 +1311,7 @@ impl NullBrainProvider {
                     delegation_result_kind: None,
                     confirmation_source: confirmation_source.clone(),
                     status_answer_count,
+                    resume_stop_reason: resume_stop_reason.clone(),
                 }),
                 payload: serde_json::json!({
                     "kind": Self::plan_control_label(&kind),
@@ -1300,6 +1322,10 @@ impl NullBrainProvider {
                         ResumeConfirmationSource::LowBudget => "low-budget",
                     }),
                     "status_answer_count": status_answer_count,
+                    "resume_stop_reason": resume_stop_reason.as_ref().map(|reason| match reason {
+                        xagents_core::ResumeStopReason::HistoryBasedConfirmation => "history-based-confirmation",
+                        xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation => "repeated-continuation-preserving-confirmation",
+                    }),
                 }),
             },
             done_condition: "control recovery and follow-up steps completed".to_string(),

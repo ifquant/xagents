@@ -270,6 +270,8 @@ pub struct PlanControlMetadata {
     pub confirmation_source: Option<ResumeConfirmationSource>,
     #[serde(default)]
     pub status_answer_count: Option<usize>,
+    #[serde(default)]
+    pub resume_stop_reason: Option<ResumeStopReason>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -349,6 +351,12 @@ pub enum QueueUpdateAction {
 pub enum ResumeConfirmationSource {
     LowBudget,
     HistoryBased,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum ResumeStopReason {
+    HistoryBasedConfirmation,
+    RepeatedContinuationPreservingConfirmation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -775,6 +783,8 @@ pub enum ExecutionEvent {
         resume_confirmation_source: Option<ResumeConfirmationSource>,
         #[serde(default)]
         plan_control_kind: Option<PlanControlKind>,
+        #[serde(default)]
+        resume_stop_reason: Option<ResumeStopReason>,
         queue: TaskQueue,
         goal: String,
         done_condition: String,
@@ -1078,6 +1088,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                 status_answer_count: Some(2),
+                resume_stop_reason: None,
             }),
             payload: serde_json::json!({
                 "kind": "legacy-frontloaded-follow-up"

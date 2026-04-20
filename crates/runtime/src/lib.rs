@@ -3726,6 +3726,11 @@ impl AgentRuntime {
                         .control
                         .as_ref()
                         .map(|control| control.kind.clone()),
+                    resume_stop_reason: planning_artifact
+                        .decision
+                        .control
+                        .as_ref()
+                        .and_then(|control| control.resume_stop_reason.clone()),
                     queue: planning_artifact.queue.clone(),
                     goal: planning_artifact.goal.clone(),
                     done_condition: planning_artifact.done_condition.clone(),
@@ -9861,6 +9866,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: None,
                 status_answer_count: Some(1),
+                resume_stop_reason: None,
             }),
             payload: json!({}),
         };
@@ -9905,6 +9911,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 plan_control_kind: None,
+                resume_stop_reason: None,
                 queue: artifact.queue.clone(),
                 goal: artifact.goal.clone(),
                 done_condition: artifact.done_condition.clone(),
@@ -9942,6 +9949,7 @@ mod tests {
                 delegation_result_kind: None,
                 confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 status_answer_count: Some(1),
+                resume_stop_reason: None,
             }),
             payload: json!({}),
         };
@@ -9999,6 +10007,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                resume_stop_reason: None,
                 queue: TaskQueue { steps: Vec::new() },
                 goal: "resume queue".to_string(),
                 done_condition: "queue exhausted".to_string(),
@@ -10012,6 +10021,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                resume_stop_reason: None,
                 queue: TaskQueue { steps: Vec::new() },
                 goal: "resume queue".to_string(),
                 done_condition: "queue exhausted".to_string(),
