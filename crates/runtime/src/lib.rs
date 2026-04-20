@@ -21,10 +21,11 @@ use xagents_core::{
     PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
     ResumeConfirmationPattern, ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry,
-    ResumeProvenance, ResumeProvenanceHistoryEntry, ResumedAppendState, ReviewObservation,
-    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId,
-    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
-    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ResumeProvenance, ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState,
+    ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor};
@@ -99,6 +100,7 @@ enum CoordinatorObservation {
         resume_confirmation_source_history: Vec<ResumeConfirmationSourceHistoryEntry>,
         plan_control_kind_history: Vec<xagents_core::PlanControlKindHistoryEntry>,
         dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
+        dominant_resume_stop_reason: Option<ResumeStopReason>,
         resumed_append_state: ResumedAppendState,
         planner_prompt: String,
     },
@@ -810,6 +812,7 @@ impl AgentRuntime {
                 resume_confirmation_source_history,
                 plan_control_kind_history,
                 dominant_resume_confirmation_pattern,
+                dominant_resume_stop_reason,
                 resumed_append_state,
                 ..
             } => PlannerObservation::ResumedInput {
@@ -821,6 +824,7 @@ impl AgentRuntime {
                 resume_confirmation_source_history: resume_confirmation_source_history.clone(),
                 plan_control_kind_history: plan_control_kind_history.clone(),
                 dominant_resume_confirmation_pattern: dominant_resume_confirmation_pattern.clone(),
+                dominant_resume_stop_reason: dominant_resume_stop_reason.clone(),
                 resumed_append_state: resumed_append_state.clone(),
             },
             CoordinatorObservation::ToolSuccess {
@@ -971,6 +975,7 @@ impl AgentRuntime {
                 resume_confirmation_source_history,
                 plan_control_kind_history,
                 dominant_resume_confirmation_pattern,
+                dominant_resume_stop_reason,
                 resumed_append_state,
                 planner_prompt,
             } => {
@@ -1010,6 +1015,7 @@ impl AgentRuntime {
                     *status_answer_count,
                     resume_confirmation_source_history,
                     plan_control_kind_history,
+                    dominant_resume_stop_reason.as_ref(),
                     resumed_append_state,
                 );
                 let has_low_budget_status_resume_history =
@@ -1135,6 +1141,7 @@ impl AgentRuntime {
                         plan_control_kind_history: plan_control_kind_history.clone(),
                         dominant_resume_confirmation_pattern: dominant_resume_confirmation_pattern
                             .clone(),
+                        dominant_resume_stop_reason: dominant_resume_stop_reason.clone(),
                         resumed_append_state: resumed_append_state.clone(),
                     },
                     memory_packet.clone(),
@@ -2124,6 +2131,7 @@ impl AgentRuntime {
         prior_status_answers: usize,
         resume_confirmation_source_history: &[ResumeConfirmationSourceHistoryEntry],
         plan_control_kind_history: &[PlanControlKindHistoryEntry],
+        dominant_resume_stop_reason: Option<&ResumeStopReason>,
         resumed_append_state: &ResumedAppendState,
     ) -> bool {
         if prior_status_answers == 0 {
@@ -2158,6 +2166,13 @@ impl AgentRuntime {
                 ) && entry.count > 0
             });
         if !prior_status_resume_confirmations {
+            return false;
+        }
+        if matches!(
+            dominant_resume_stop_reason,
+            Some(ResumeStopReason::HistoryBasedConfirmation)
+        ) && Self::request_is_weak_status_answer_resume_confirmation(request)
+        {
             return false;
         }
         if *resumed_append_state == ResumedAppendState::Multiple {
@@ -2380,6 +2395,7 @@ impl AgentRuntime {
         let mut resume_provenance_counts: HashMap<ResumeProvenance, usize> = HashMap::new();
         let mut resume_confirmation_source_counts: HashMap<ResumeConfirmationSource, usize> =
             HashMap::new();
+        let mut resume_stop_reason_counts: HashMap<ResumeStopReason, usize> = HashMap::new();
         let mut plan_control_kind_counts: HashMap<PlanControlKind, usize> = HashMap::new();
         let mut delegation_history: HashMap<TaskStepId, DelegationMemoryEntry> = HashMap::new();
 
@@ -2401,6 +2417,9 @@ impl AgentRuntime {
                         *plan_control_kind_counts
                             .entry(control.kind.clone())
                             .or_insert(0) += 1;
+                        if let Some(reason) = control.resume_stop_reason.clone() {
+                            *resume_stop_reason_counts.entry(reason).or_insert(0) += 1;
+                        }
                         last_planner_resume_confirmation_source =
                             Self::resume_confirmation_source_from_plan_control(control);
                         if let Some(source) = &last_planner_resume_confirmation_source {
@@ -2416,6 +2435,7 @@ impl AgentRuntime {
                     queue_update_action,
                     resume_provenance,
                     plan_control_kind,
+                    resume_stop_reason,
                     queue,
                     goal,
                     done_condition,
@@ -2457,6 +2477,11 @@ impl AgentRuntime {
                         )
                     {
                         resumed_append_count += 1;
+                    }
+                    if *queue_update_action == QueueUpdateAction::Stop
+                        && let Some(reason) = resume_stop_reason.clone()
+                    {
+                        *resume_stop_reason_counts.entry(reason).or_insert(0) += 1;
                     }
                     current_queue_goal = Some(goal.clone());
                     current_queue_done_condition = Some(done_condition.clone());
@@ -2592,6 +2617,8 @@ impl AgentRuntime {
                 .clone()
                 .or_else(|| last_planner_resume_confirmation_source.clone()),
         );
+        let dominant_resume_stop_reason =
+            Self::dominant_resume_stop_reason(&resume_stop_reason_counts);
         let resumed_append_state = Self::resumed_append_state(resumed_append_count);
 
         SessionMemoryPacket {
@@ -2632,9 +2659,23 @@ impl AgentRuntime {
                 &plan_control_kind_counts,
             ),
             dominant_resume_confirmation_pattern,
+            dominant_resume_stop_reason,
             resumed_append_state,
             delegation_history: delegation_history.into_values().collect(),
         }
+    }
+
+    fn dominant_resume_stop_reason(
+        counts: &HashMap<ResumeStopReason, usize>,
+    ) -> Option<ResumeStopReason> {
+        counts
+            .iter()
+            .max_by(|(left_reason, left_count), (right_reason, right_count)| {
+                left_count
+                    .cmp(right_count)
+                    .then_with(|| format!("{:?}", left_reason).cmp(&format!("{:?}", right_reason)))
+            })
+            .map(|(reason, _)| reason.clone())
     }
 
     fn resumed_append_state(count: usize) -> ResumedAppendState {
@@ -2996,6 +3037,9 @@ impl AgentRuntime {
         let dominant_resume_confirmation_pattern = memory_packet
             .as_ref()
             .and_then(|packet| packet.dominant_resume_confirmation_pattern.clone());
+        let dominant_resume_stop_reason = memory_packet
+            .as_ref()
+            .and_then(|packet| packet.dominant_resume_stop_reason.clone());
         let resumed_append_state = memory_packet
             .as_ref()
             .map_or(ResumedAppendState::None, |packet| {
@@ -3011,6 +3055,7 @@ impl AgentRuntime {
             resume_confirmation_source_history,
             plan_control_kind_history,
             dominant_resume_confirmation_pattern,
+            dominant_resume_stop_reason,
             resumed_append_state,
             remaining_steps: profile.budget.max_steps.saturating_sub(turns_completed),
             remaining_tool_calls: profile
@@ -3891,6 +3936,10 @@ impl AgentRuntime {
                     .memory_packet
                     .as_ref()
                     .and_then(|packet| packet.dominant_resume_confirmation_pattern.clone()),
+                dominant_resume_stop_reason: context
+                    .memory_packet
+                    .as_ref()
+                    .and_then(|packet| packet.dominant_resume_stop_reason.clone()),
                 resumed_append_state: context
                     .memory_packet
                     .as_ref()
@@ -6842,6 +6891,7 @@ mod tests {
                     count: 1,
                 }],
                 &[],
+                None,
                 &ResumedAppendState::None,
             )
         );
@@ -6851,6 +6901,7 @@ mod tests {
                 1,
                 &[],
                 &[],
+                None,
                 &ResumedAppendState::None,
             )
         );
@@ -6863,6 +6914,20 @@ mod tests {
                     count: 1,
                 }],
                 &[],
+                None,
+                &ResumedAppendState::None,
+            )
+        );
+        assert!(
+            !AgentRuntime::request_prefers_status_answer_resume_confirmation(
+                "ok",
+                1,
+                &[ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    count: 1,
+                }],
+                &[],
+                Some(&ResumeStopReason::HistoryBasedConfirmation),
                 &ResumedAppendState::None,
             )
         );
@@ -6875,6 +6940,7 @@ mod tests {
                     kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     count: 1,
                 }],
+                None,
                 &ResumedAppendState::None,
             )
         );
@@ -6890,6 +6956,7 @@ mod tests {
                     kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                     count: 2,
                 }],
+                None,
                 &ResumedAppendState::Multiple,
             )
         );
@@ -6905,6 +6972,7 @@ mod tests {
                     kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                     count: 2,
                 }],
+                None,
                 &ResumedAppendState::Multiple,
             )
         );
@@ -6971,6 +7039,7 @@ mod tests {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     }),
+                    dominant_resume_stop_reason: None,
                     resumed_append_state: ResumedAppendState::None,
                     delegation_history: vec![],
                 }),
@@ -6990,6 +7059,7 @@ mod tests {
                     source: ResumeConfirmationSource::HistoryBased,
                     control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7086,6 +7156,7 @@ mod tests {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                     }),
+                    dominant_resume_stop_reason: None,
                     resumed_append_state: ResumedAppendState::Multiple,
                     delegation_history: vec![],
                 }),
@@ -7108,6 +7179,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::Multiple,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7193,6 +7265,7 @@ mod tests {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     }),
+                    dominant_resume_stop_reason: None,
                     resumed_append_state: ResumedAppendState::None,
                     delegation_history: vec![],
                 }),
@@ -7212,6 +7285,7 @@ mod tests {
                     source: ResumeConfirmationSource::HistoryBased,
                     control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7290,6 +7364,7 @@ mod tests {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                     }),
+                    dominant_resume_stop_reason: None,
                     resumed_append_state: ResumedAppendState::None,
                     delegation_history: vec![],
                 }),
@@ -7306,6 +7381,7 @@ mod tests {
                     source: ResumeConfirmationSource::HistoryBased,
                     control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7391,6 +7467,7 @@ mod tests {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                     }),
+                    dominant_resume_stop_reason: None,
                     resumed_append_state: ResumedAppendState::None,
                     delegation_history: vec![],
                 }),
@@ -7407,6 +7484,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7520,6 +7598,7 @@ mod tests {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                     }),
+                    dominant_resume_stop_reason: None,
                     resumed_append_state: ResumedAppendState::None,
                     delegation_history: vec![],
                 }),
@@ -7560,6 +7639,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7620,6 +7700,7 @@ mod tests {
                     source: ResumeConfirmationSource::HistoryBased,
                     control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7673,6 +7754,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7730,6 +7812,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7797,6 +7880,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::Multiple,
                 planner_prompt: "resume context".to_string(),
             },
@@ -7850,6 +7934,7 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                 }),
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::Multiple,
                 planner_prompt: "resume context".to_string(),
             },
@@ -10280,6 +10365,7 @@ mod tests {
                 dominant_resume_confirmation_pattern: packet
                     .dominant_resume_confirmation_pattern
                     .clone(),
+                dominant_resume_stop_reason: packet.dominant_resume_stop_reason.clone(),
                 resumed_append_state: packet.resumed_append_state.clone(),
             },
             Some(packet.clone()),

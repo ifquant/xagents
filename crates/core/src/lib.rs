@@ -303,6 +303,8 @@ pub enum PlannerObservation {
         #[serde(default)]
         dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
         #[serde(default)]
+        dominant_resume_stop_reason: Option<ResumeStopReason>,
+        #[serde(default)]
         resumed_append_state: ResumedAppendState,
     },
     ExternalResult(ExternalObservationRequest),
@@ -330,6 +332,8 @@ pub struct PlannerContextPacket {
     pub plan_control_kind_history: Vec<PlanControlKindHistoryEntry>,
     #[serde(default)]
     pub dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
+    #[serde(default)]
+    pub dominant_resume_stop_reason: Option<ResumeStopReason>,
     #[serde(default)]
     pub resumed_append_state: ResumedAppendState,
     pub remaining_steps: u32,
@@ -512,6 +516,8 @@ pub struct SessionMemoryPacket {
     pub plan_control_kind_history: Vec<PlanControlKindHistoryEntry>,
     #[serde(default)]
     pub dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
+    #[serde(default)]
+    pub dominant_resume_stop_reason: Option<ResumeStopReason>,
     #[serde(default)]
     pub resumed_append_state: ResumedAppendState,
     #[serde(default)]
@@ -1245,6 +1251,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
                 delegation_history: vec![DelegationMemoryEntry {
                     task_step_id: TaskStepId("step-1".to_string()),
@@ -1263,6 +1270,7 @@ mod tests {
             resume_confirmation_source_history: vec![],
             plan_control_kind_history: vec![],
             dominant_resume_confirmation_pattern: None,
+            dominant_resume_stop_reason: None,
             resumed_append_state: ResumedAppendState::None,
             remaining_steps: 8,
             remaining_tool_calls: 3,
@@ -1316,6 +1324,7 @@ mod tests {
                 resume_confirmation_source_history: vec![],
                 plan_control_kind_history: vec![],
                 dominant_resume_confirmation_pattern: None,
+                dominant_resume_stop_reason: None,
                 resumed_append_state: ResumedAppendState::None,
             }
         );
