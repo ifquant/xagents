@@ -1014,6 +1014,7 @@ impl AgentRuntime {
                     memory_packet.as_ref().is_some_and(|memory_packet| {
                         control_plane_budget.remaining_planner_rounds <= 1
                             && memory_packet.active_queue_preplanned.unwrap_or(false)
+                            && dominant_resume_stop_reason.is_none()
                             && Self::request_prefers_preplanned_queue_wrap_up(&turn.prompt)
                     });
                 let confirmation_request = Self::request_prefers_status_answer_resume_confirmation(
@@ -6648,6 +6649,228 @@ mod tests {
                 if reason.contains("low_budget_preplanned_wrap_up=true")
         )));
         assert!(!second.final_output.trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_stop_wrap_up_request_uses_planner_instead_of_direct_resume() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ModelBackedPlannerRouter));
+
+        let profile = AgentProfile::coding_default();
+        let turn = CoordinatorTurn {
+            prompt: "finish it".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: Some(SessionMemoryPacket {
+                    session_goal: Some("resume guarded queue".to_string()),
+                    completed_steps: vec![],
+                    open_steps: vec!["shell:printf 'step two\\n'".to_string()],
+                    important_outputs: vec![],
+                    tool_findings: vec![],
+                    critic_findings: vec![],
+                    pending_questions: vec![],
+                    last_user_intent: Some("run a guarded queue".to_string()),
+                    active_queue: Some(TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'step two\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    }),
+                    active_queue_goal: Some("resume guarded queue".to_string()),
+                    active_queue_done_condition: Some("queue exhausted".to_string()),
+                    last_queue_update_action: Some(QueueUpdateAction::Append),
+                    active_queue_resume_provenance: Some(
+                        ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    ),
+                    active_queue_resume_confirmation_source: Some(
+                        ResumeConfirmationSource::LowBudget,
+                    ),
+                    active_queue_trace_id: None,
+                    active_queue_preplanned: Some(true),
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                        provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                        count: 2,
+                    }],
+                    resume_confirmation_source_history: vec![
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::LowBudget,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                        count: 2,
+                    }],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    }),
+                    dominant_resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    resumed_append_state: ResumedAppendState::Multiple,
+                    delegation_history: vec![],
+                }),
+                active_event_count: 4,
+                prior_turns_completed: 2,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::LowBudgetStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::LowBudget,
+                    count: 2,
+                }],
+                plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::LowBudget,
+                    control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                }),
+                dominant_resume_stop_reason: Some(
+                    ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                ),
+                resumed_append_state: ResumedAppendState::Multiple,
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 1, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(decision.consumed_planner_round);
+        assert!(!decision.non_consuming_resumed);
+        let artifact = decision.planner_artifact.expect("planner artifact");
+        assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert!(
+            artifact.queue.steps[1]
+                .instruction
+                .contains("stop after repeated continuation-preserving confirms")
+        );
+    }
+
+    #[tokio::test]
+    async fn history_based_stop_wrap_up_request_uses_planner_and_clean_stop_artifact() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ModelBackedPlannerRouter));
+
+        let profile = AgentProfile::coding_default();
+        let turn = CoordinatorTurn {
+            prompt: "finish it".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: Some(SessionMemoryPacket {
+                    session_goal: Some("resume guarded queue".to_string()),
+                    completed_steps: vec![],
+                    open_steps: vec!["shell:printf 'step two\\n'".to_string()],
+                    important_outputs: vec![],
+                    tool_findings: vec![],
+                    critic_findings: vec![],
+                    pending_questions: vec![],
+                    last_user_intent: Some("run a guarded queue".to_string()),
+                    active_queue: Some(TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'step two\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    }),
+                    active_queue_goal: Some("resume guarded queue".to_string()),
+                    active_queue_done_condition: Some("queue exhausted".to_string()),
+                    last_queue_update_action: Some(QueueUpdateAction::Resume),
+                    active_queue_resume_provenance: Some(
+                        ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    ),
+                    active_queue_resume_confirmation_source: Some(
+                        ResumeConfirmationSource::HistoryBased,
+                    ),
+                    active_queue_trace_id: None,
+                    active_queue_preplanned: Some(true),
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                        provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                        count: 2,
+                    }],
+                    resume_confirmation_source_history: vec![
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::HistoryBased,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        count: 2,
+                    }],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
+                    dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    resumed_append_state: ResumedAppendState::Single,
+                    delegation_history: vec![],
+                }),
+                active_event_count: 4,
+                prior_turns_completed: 2,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    count: 2,
+                }],
+                plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                }),
+                dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                resumed_append_state: ResumedAppendState::Single,
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 1, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(decision.consumed_planner_round);
+        assert!(!decision.non_consuming_resumed);
+        let artifact = decision.planner_artifact.expect("planner artifact");
+        assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert!(
+            artifact.queue.steps[1]
+                .instruction
+                .contains("stop cleanly after history-based confirmation")
+        );
     }
 
     #[tokio::test]
