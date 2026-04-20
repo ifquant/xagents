@@ -63,6 +63,8 @@ enum Commands {
         #[arg(long, value_enum)]
         resume_stop_reason: Option<CliResumeStopReason>,
         #[arg(long, value_enum)]
+        dominant_resume_stop_reason: Option<CliResumeStopReason>,
+        #[arg(long, value_enum)]
         dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long, value_enum)]
         dominant_resume_confirmation_control_kind: Option<CliPlanControlKind>,
@@ -112,6 +114,8 @@ enum Commands {
         resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long, value_enum)]
         resume_stop_reason: Option<CliResumeStopReason>,
+        #[arg(long, value_enum)]
+        dominant_resume_stop_reason: Option<CliResumeStopReason>,
         #[arg(long, value_enum)]
         dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
         #[arg(long, value_enum)]
@@ -182,6 +186,7 @@ enum CliTraceGroupBy {
     Outcome,
     PlanControlKind,
     ResumeStopReason,
+    DominantResumeStopReason,
     ResumedAppendState,
     ResumeStopReasonResumedAppendState,
     PathResumeStopReasonResumedAppendState,
@@ -320,6 +325,7 @@ async fn main() -> Result<()> {
             resume_provenance,
             resume_confirmation_source,
             resume_stop_reason,
+            dominant_resume_stop_reason,
             dominant_resume_confirmation_source,
             dominant_resume_confirmation_control_kind,
             planner_rounds_consumed_min,
@@ -356,6 +362,7 @@ async fn main() -> Result<()> {
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
                     resume_stop_reason: resume_stop_reason.map(Into::into),
+                    dominant_resume_stop_reason: dominant_resume_stop_reason.map(Into::into),
                     dominant_resume_confirmation_source: dominant_resume_confirmation_source
                         .map(Into::into),
                     dominant_resume_confirmation_control_kind:
@@ -393,6 +400,7 @@ async fn main() -> Result<()> {
             resume_provenance,
             resume_confirmation_source,
             resume_stop_reason,
+            dominant_resume_stop_reason,
             dominant_resume_confirmation_source,
             dominant_resume_confirmation_control_kind,
             planner_rounds_consumed_min,
@@ -423,6 +431,7 @@ async fn main() -> Result<()> {
                     resume_provenance: resume_provenance.map(Into::into),
                     resume_confirmation_source: resume_confirmation_source.map(Into::into),
                     resume_stop_reason: resume_stop_reason.map(Into::into),
+                    dominant_resume_stop_reason: dominant_resume_stop_reason.map(Into::into),
                     dominant_resume_confirmation_source: dominant_resume_confirmation_source
                         .map(Into::into),
                     dominant_resume_confirmation_control_kind:
@@ -528,6 +537,9 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     if let Some(resume_stop_reason) = &trace.resume_stop_reason {
         println!("trace_resume_stop_reason={resume_stop_reason:?}");
     }
+    if let Some(dominant_resume_stop_reason) = &trace.dominant_resume_stop_reason {
+        println!("trace_dominant_resume_stop_reason={dominant_resume_stop_reason:?}");
+    }
     if let Some(dominant_resume_confirmation_pattern) = &trace.dominant_resume_confirmation_pattern
     {
         println!(
@@ -606,6 +618,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for (reason, count) in &result.stats.resume_stop_reason_counts {
         println!("stats_resume_stop_reason_{reason}={count}");
     }
+    for (reason, count) in &result.stats.dominant_resume_stop_reason_counts {
+        println!("stats_dominant_resume_stop_reason_{reason}={count}");
+    }
     for (source, count) in &result.stats.resume_confirmation_source_counts {
         println!("stats_resume_confirmation_source_{source}={count}");
     }
@@ -668,6 +683,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for (reason, count) in &comparison.baseline_stats.resume_stop_reason_counts {
             println!("baseline_stats_resume_stop_reason_{reason}={count}");
         }
+        for (reason, count) in &comparison.baseline_stats.dominant_resume_stop_reason_counts {
+            println!("baseline_stats_dominant_resume_stop_reason_{reason}={count}");
+        }
         for (source, count) in &comparison.baseline_stats.resume_confirmation_source_counts {
             println!("baseline_stats_resume_confirmation_source_{source}={count}");
         }
@@ -697,6 +715,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (reason, delta) in &comparison.resume_stop_reason_deltas {
             println!("delta_resume_stop_reason_{reason}={delta}");
+        }
+        for (reason, delta) in &comparison.dominant_resume_stop_reason_deltas {
+            println!("delta_dominant_resume_stop_reason_{reason}={delta}");
         }
         for (state, delta) in &comparison.resumed_append_state_deltas {
             println!("delta_resumed_append_state_{state}={delta}");
@@ -778,6 +799,9 @@ impl From<CliTraceGroupBy> for PlanningTraceGroupBy {
             CliTraceGroupBy::Outcome => PlanningTraceGroupBy::Outcome,
             CliTraceGroupBy::PlanControlKind => PlanningTraceGroupBy::PlanControlKind,
             CliTraceGroupBy::ResumeStopReason => PlanningTraceGroupBy::ResumeStopReason,
+            CliTraceGroupBy::DominantResumeStopReason => {
+                PlanningTraceGroupBy::DominantResumeStopReason
+            }
             CliTraceGroupBy::ResumedAppendState => PlanningTraceGroupBy::ResumedAppendState,
             CliTraceGroupBy::ResumeStopReasonResumedAppendState => {
                 PlanningTraceGroupBy::ResumeStopReasonResumedAppendState

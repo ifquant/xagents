@@ -86,6 +86,8 @@ pub struct PlanningTraceSummary {
     #[serde(default)]
     pub resume_stop_reason: Option<ResumeStopReason>,
     #[serde(default)]
+    pub dominant_resume_stop_reason: Option<ResumeStopReason>,
+    #[serde(default)]
     pub dominant_resume_confirmation_pattern: Option<ResumeConfirmationPattern>,
     #[serde(default)]
     pub planner_rounds_consumed: usize,
@@ -120,6 +122,7 @@ pub struct PlanningTraceQuery {
     pub resume_provenance: Option<ResumeProvenance>,
     pub resume_confirmation_source: Option<ResumeConfirmationSource>,
     pub resume_stop_reason: Option<ResumeStopReason>,
+    pub dominant_resume_stop_reason: Option<ResumeStopReason>,
     pub dominant_resume_confirmation_source: Option<ResumeConfirmationSource>,
     pub dominant_resume_confirmation_control_kind: Option<PlanControlKind>,
     pub planner_rounds_consumed_min: Option<usize>,
@@ -186,6 +189,7 @@ pub struct PlanningTraceAggregateStats {
     pub resume_provenance_counts: BTreeMap<String, usize>,
     pub resume_confirmation_source_counts: BTreeMap<String, usize>,
     pub resume_stop_reason_counts: BTreeMap<String, usize>,
+    pub dominant_resume_stop_reason_counts: BTreeMap<String, usize>,
     pub dominant_resume_confirmation_pattern_counts: BTreeMap<String, usize>,
     pub path_counts: BTreeMap<String, usize>,
     pub outcome_counts: BTreeMap<String, usize>,
@@ -201,6 +205,7 @@ pub struct PlanningTraceAggregateComparison {
     pub resume_provenance_deltas: BTreeMap<String, isize>,
     pub resume_confirmation_source_deltas: BTreeMap<String, isize>,
     pub resume_stop_reason_deltas: BTreeMap<String, isize>,
+    pub dominant_resume_stop_reason_deltas: BTreeMap<String, isize>,
     pub dominant_resume_confirmation_pattern_deltas: BTreeMap<String, isize>,
     pub path_deltas: BTreeMap<String, isize>,
     pub outcome_deltas: BTreeMap<String, isize>,
@@ -214,6 +219,7 @@ pub enum PlanningTraceGroupBy {
     Outcome,
     PlanControlKind,
     ResumeStopReason,
+    DominantResumeStopReason,
     ResumedAppendState,
     ResumeStopReasonResumedAppendState,
     PathResumeStopReasonResumedAppendState,
@@ -424,6 +430,7 @@ impl PlanningTraceSummary {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_pattern: None,
             planner_rounds_consumed: 0,
             non_consuming_resumed_count: 0,
@@ -516,12 +523,22 @@ impl PlanningTraceSummary {
                 self.outcome = Some(format!("task_step_failed:{reason}"));
             }
             ExecutionEvent::CoordinatorObservationRecorded {
+                observation,
                 non_consuming_resumed,
                 ..
             } => {
                 self.observation_count += 1;
                 if *non_consuming_resumed {
                     self.non_consuming_resumed_count += 1;
+                }
+                if self.dominant_resume_stop_reason.is_none() {
+                    if let PlannerObservation::ResumedInput {
+                        dominant_resume_stop_reason,
+                        ..
+                    } = observation
+                    {
+                        self.dominant_resume_stop_reason = dominant_resume_stop_reason.clone();
+                    }
                 }
             }
             ExecutionEvent::TaskQueueRecorded {
@@ -911,16 +928,23 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             resume_provenance_history,
             resume_confirmation_source_history,
             plan_control_kind_history,
+            dominant_resume_stop_reason,
             ..
         } => format!(
-            "resumed_input memory_present={} active_events={} prior_turns={} status_answers={} resume_history={} confirmation_history={} control_history={}",
+            "resumed_input memory_present={} active_events={} prior_turns={} status_answers={} resume_history={} confirmation_history={} control_history={} dominant_resume_stop_reason={}",
             memory_present,
             active_event_count,
             prior_turns_completed,
             status_answer_count,
             resume_provenance_history.len(),
             resume_confirmation_source_history.len(),
-            plan_control_kind_history.len()
+            plan_control_kind_history.len(),
+            preview_option(
+                dominant_resume_stop_reason
+                    .as_ref()
+                    .map(|reason| format!("{reason:?}"))
+                    .as_deref()
+            )
         ),
         PlannerObservation::ExternalResult(result) => format!(
             "external_result kind={} tool={} request={} result={}",
@@ -1130,6 +1154,7 @@ impl FileSessionStore {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_pattern: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
@@ -1253,6 +1278,10 @@ impl FileSessionStore {
                 resume_stop_reason_deltas: diff_count_maps(
                     &stats.resume_stop_reason_counts,
                     &baseline_stats.resume_stop_reason_counts,
+                ),
+                dominant_resume_stop_reason_deltas: diff_count_maps(
+                    &stats.dominant_resume_stop_reason_counts,
+                    &baseline_stats.dominant_resume_stop_reason_counts,
                 ),
                 resumed_append_state_deltas: diff_count_maps(
                     &stats.resumed_append_state_counts,
@@ -1467,6 +1496,7 @@ fn rebuild_trace_summaries_from_events(
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_pattern: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 0,
@@ -1540,6 +1570,10 @@ fn trace_matches_query(
         .resume_stop_reason
         .as_ref()
         .is_none_or(|expected| trace.resume_stop_reason.as_ref() == Some(expected));
+    let dominant_resume_stop_reason_matches = query
+        .dominant_resume_stop_reason
+        .as_ref()
+        .is_none_or(|expected| trace.dominant_resume_stop_reason.as_ref() == Some(expected));
     let dominant_resume_confirmation_source_matches = query
         .dominant_resume_confirmation_source
         .as_ref()
@@ -1592,6 +1626,7 @@ fn trace_matches_query(
         && resume_provenance_matches
         && resume_confirmation_source_matches
         && resume_stop_reason_matches
+        && dominant_resume_stop_reason_matches
         && dominant_resume_confirmation_source_matches
         && dominant_resume_confirmation_control_kind_matches
         && planner_rounds_min_matches
@@ -1792,6 +1827,7 @@ fn aggregate_trace_stats(
 ) -> PlanningTraceAggregateStats {
     let mut plan_control_kind_counts = BTreeMap::new();
     let mut resume_stop_reason_counts = BTreeMap::new();
+    let mut dominant_resume_stop_reason_counts = BTreeMap::new();
     let mut resume_provenance_counts = BTreeMap::new();
     let mut resume_confirmation_source_counts = BTreeMap::new();
     let mut dominant_resume_confirmation_pattern_counts = BTreeMap::new();
@@ -1842,6 +1878,10 @@ fn aggregate_trace_stats(
             let key = format!("{resume_stop_reason:?}");
             *resume_stop_reason_counts.entry(key).or_insert(0) += 1;
         }
+        if let Some(dominant_resume_stop_reason) = &trace.trace.dominant_resume_stop_reason {
+            let key = format!("{dominant_resume_stop_reason:?}");
+            *dominant_resume_stop_reason_counts.entry(key).or_insert(0) += 1;
+        }
         if let Some(resume_confirmation_source) = &trace.trace.resume_confirmation_source {
             let key = format!("{resume_confirmation_source:?}");
             *resume_confirmation_source_counts.entry(key).or_insert(0) += 1;
@@ -1887,6 +1927,12 @@ fn aggregate_trace_stats(
                 .as_ref()
                 .map(|source| format!("{source:?}"))
                 .unwrap_or_else(|| "unknown".to_string());
+            let dominant_resume_stop_reason_key = trace
+                .trace
+                .dominant_resume_stop_reason
+                .as_ref()
+                .map(|reason| format!("{reason:?}"))
+                .unwrap_or_else(|| "unknown".to_string());
             let dominant_resume_confirmation_pattern_key = trace
                 .trace
                 .dominant_resume_confirmation_pattern
@@ -1908,6 +1954,9 @@ fn aggregate_trace_stats(
                 }
                 PlanningTraceGroupBy::ResumeStopReason => {
                     format!("resume_stop_reason:{resume_stop_reason_key}")
+                }
+                PlanningTraceGroupBy::DominantResumeStopReason => {
+                    format!("dominant_resume_stop_reason:{dominant_resume_stop_reason_key}")
                 }
                 PlanningTraceGroupBy::ResumedAppendState => {
                     format!("resumed_append_state:{resumed_append_state_key}")
@@ -2033,6 +2082,8 @@ fn aggregate_trace_stats(
         maybe_limit_count_map(plan_control_kind_counts, query.top_groups_limit);
     let resume_stop_reason_counts =
         maybe_limit_count_map(resume_stop_reason_counts, query.top_groups_limit);
+    let dominant_resume_stop_reason_counts =
+        maybe_limit_count_map(dominant_resume_stop_reason_counts, query.top_groups_limit);
     let resumed_append_state_counts =
         maybe_limit_count_map(resumed_append_state_counts, query.top_groups_limit);
     let resume_provenance_counts =
@@ -2051,6 +2102,7 @@ fn aggregate_trace_stats(
     PlanningTraceAggregateStats {
         plan_control_kind_counts,
         resume_stop_reason_counts,
+        dominant_resume_stop_reason_counts,
         grouped_by: query.group_by.clone(),
         bucket_size_ns: query.bucket_size_ns,
         top_groups_limit: query.top_groups_limit,
@@ -2737,6 +2789,50 @@ mod tests {
     }
 
     #[test]
+    fn planning_trace_summary_captures_dominant_resume_stop_reason_from_resumed_observation() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![ExecutionEvent::CoordinatorObservationRecorded {
+                trace_id: Some(trace_id.clone()),
+                task_step_id: None,
+                turn_index: 4,
+                preplanned: false,
+                non_consuming_resumed: true,
+                observation: PlannerObservation::ResumedInput {
+                    memory_present: true,
+                    active_event_count: 6,
+                    prior_turns_completed: 3,
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![],
+                    resume_confirmation_source_history: vec![],
+                    plan_control_kind_history: vec![],
+                    dominant_resume_confirmation_pattern: None,
+                    dominant_resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    resumed_append_state: xagents_core::ResumedAppendState::Multiple,
+                },
+                control_plane_budget: test_control_plane_budget(),
+            }],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let summary = PlanningTraceSummary::from_trace(&trace);
+
+        assert_eq!(
+            summary.dominant_resume_stop_reason,
+            Some(ResumeStopReason::RepeatedContinuationPreservingConfirmation)
+        );
+    }
+
+    #[test]
     fn planning_trace_summary_uses_frontloaded_confirmation_control_metadata() {
         let trace_id = PlanningTraceId::new();
         let decision = PlanDecision {
@@ -3052,6 +3148,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
@@ -3072,6 +3169,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
@@ -3092,6 +3190,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
@@ -3110,6 +3209,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3158,6 +3258,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
@@ -3178,6 +3279,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 1,
@@ -3198,6 +3300,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 3,
                     non_consuming_resumed_count: 0,
@@ -3216,6 +3319,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: Some(1),
@@ -3265,6 +3369,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
@@ -3285,6 +3390,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3305,6 +3411,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
@@ -3323,6 +3430,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3372,6 +3480,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
@@ -3392,6 +3501,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3412,6 +3522,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 2,
@@ -3430,6 +3541,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3479,6 +3591,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
@@ -3499,6 +3612,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3519,6 +3633,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3537,6 +3652,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3588,6 +3704,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
@@ -3608,6 +3725,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
@@ -3628,6 +3746,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 2,
                     non_consuming_resumed_count: 0,
@@ -3646,6 +3765,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3699,6 +3819,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3719,6 +3840,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3741,6 +3863,7 @@ mod tests {
                     ),
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3759,6 +3882,7 @@ mod tests {
             resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3796,6 +3920,7 @@ mod tests {
             resume_provenance: Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation),
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3848,6 +3973,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3868,6 +3994,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3890,6 +4017,7 @@ mod tests {
                     ),
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -3908,6 +4036,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -3962,6 +4091,7 @@ mod tests {
                     ),
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
@@ -3987,6 +4117,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
@@ -4008,6 +4139,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: Some(ResumeStopReason::RepeatedContinuationPreservingConfirmation),
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -4040,6 +4172,113 @@ mod tests {
     }
 
     #[test]
+    fn session_trace_query_filters_by_dominant_resume_stop_reason() {
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: vec![
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-001".to_string()),
+                    request: Some("history stop".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedHistoryConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(
+                        ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    ),
+                    resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                    resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 0,
+                    event_count: 3,
+                    last_updated_at_ns: 10,
+                },
+                PlanningTraceSummary {
+                    trace_id: PlanningTraceId("trace-002".to_string()),
+                    request: Some("append stop".to_string()),
+                    path: Some(PlannedExecutionPath::Model),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    instruction: None,
+                    outcome: Some("message_merged".to_string()),
+                    observation_count: 1,
+                    resume_count: 1,
+                    resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    dominant_resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::LowBudget,
+                        control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    }),
+                    planner_rounds_consumed: 0,
+                    non_consuming_resumed_count: 1,
+                    status_answer_count: 1,
+                    resumed_append_count: 2,
+                    event_count: 4,
+                    last_updated_at_ns: 20,
+                },
+            ],
+        };
+
+        let result = record.query_planning_trace_summaries(&PlanningTraceQuery {
+            path: None,
+            plan_control_kind: None,
+            outcome: None,
+            resume_provenance: None,
+            resume_confirmation_source: None,
+            resume_stop_reason: None,
+            dominant_resume_stop_reason: Some(
+                ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+            ),
+            dominant_resume_confirmation_source: None,
+            dominant_resume_confirmation_control_kind: None,
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
+            non_consuming_resumed_min: None,
+            non_consuming_resumed_max: None,
+            status_answer_min: None,
+            status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            sort: PlanningTraceSort::Recent,
+            offset: 0,
+            limit: Some(10),
+        });
+
+        assert_eq!(result.total, 1);
+        assert_eq!(result.returned, 1);
+        assert_eq!(result.traces[0].trace_id.0, "trace-002");
+        assert_eq!(
+            result.traces[0].dominant_resume_stop_reason,
+            Some(ResumeStopReason::RepeatedContinuationPreservingConfirmation)
+        );
+    }
+
+    #[test]
     fn session_trace_query_filters_by_dominant_resume_confirmation_pattern() {
         let record = SessionRecord {
             session_id: SessionId::new(),
@@ -4060,6 +4299,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::ExplicitContinue),
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -4080,6 +4320,7 @@ mod tests {
                     resume_provenance: Some(ResumeProvenance::LowBudgetStatusFollowUpConfirmation),
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedLowBudgetConfirmationFollowUp,
@@ -4105,6 +4346,7 @@ mod tests {
                     ),
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
@@ -4126,6 +4368,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
             dominant_resume_confirmation_control_kind: Some(
                 PlanControlKind::ResumedHistoryConfirmationFollowUp,
@@ -4249,6 +4492,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -4375,6 +4619,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -4427,6 +4672,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 0,
@@ -4447,6 +4693,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -4465,6 +4712,7 @@ mod tests {
             resume_provenance: None,
             resume_confirmation_source: None,
             resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
             dominant_resume_confirmation_source: None,
             dominant_resume_confirmation_control_kind: None,
             planner_rounds_consumed_min: None,
@@ -4590,6 +4838,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -4776,6 +5025,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -4949,6 +5199,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -5091,6 +5342,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -5144,6 +5396,139 @@ mod tests {
             result
                 .stats
                 .resume_stop_reason_counts
+                .get("RepeatedContinuationPreservingConfirmation"),
+            Some(&1)
+        );
+    }
+
+    #[tokio::test]
+    async fn search_supports_dominant_resume_stop_reason_grouping() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        let session_one = SessionId("session-one".to_string());
+        let session_two = SessionId("session-two".to_string());
+
+        store
+            .append(
+                &session_one,
+                &ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: Some(PlanningTraceId("trace-one".to_string())),
+                    task_step_id: None,
+                    turn_index: 1,
+                    preplanned: false,
+                    non_consuming_resumed: true,
+                    observation: PlannerObservation::ResumedInput {
+                        memory_present: true,
+                        active_event_count: 4,
+                        prior_turns_completed: 2,
+                        status_answer_count: 1,
+                        resume_provenance_history: vec![],
+                        resume_confirmation_source_history: vec![],
+                        plan_control_kind_history: vec![],
+                        dominant_resume_confirmation_pattern: None,
+                        dominant_resume_stop_reason: Some(
+                            ResumeStopReason::HistoryBasedConfirmation,
+                        ),
+                        resumed_append_state: xagents_core::ResumedAppendState::None,
+                    },
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append one");
+
+        store
+            .append(
+                &session_two,
+                &ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: Some(PlanningTraceId("trace-two".to_string())),
+                    task_step_id: None,
+                    turn_index: 1,
+                    preplanned: false,
+                    non_consuming_resumed: true,
+                    observation: PlannerObservation::ResumedInput {
+                        memory_present: true,
+                        active_event_count: 5,
+                        prior_turns_completed: 3,
+                        status_answer_count: 2,
+                        resume_provenance_history: vec![],
+                        resume_confirmation_source_history: vec![],
+                        plan_control_kind_history: vec![],
+                        dominant_resume_confirmation_pattern: None,
+                        dominant_resume_stop_reason: Some(
+                            ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                        ),
+                        resumed_append_state: xagents_core::ResumedAppendState::Multiple,
+                    },
+                    control_plane_budget: test_control_plane_budget(),
+                },
+            )
+            .await
+            .expect("append two");
+
+        let result = store
+            .search_planning_trace_summaries(&PlanningTraceQuery {
+                path: None,
+                plan_control_kind: None,
+                outcome: None,
+                resume_provenance: None,
+                resume_confirmation_source: None,
+                resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
+                dominant_resume_confirmation_source: None,
+                dominant_resume_confirmation_control_kind: None,
+                planner_rounds_consumed_min: None,
+                planner_rounds_consumed_max: None,
+                non_consuming_resumed_min: None,
+                non_consuming_resumed_max: None,
+                status_answer_min: None,
+                status_answer_max: None,
+                resumed_append_min: None,
+                resumed_append_max: None,
+                updated_after_ns: None,
+                updated_before_ns: None,
+                compare_updated_after_ns: None,
+                compare_updated_before_ns: None,
+                group_by: vec![PlanningTraceGroupBy::DominantResumeStopReason],
+                bucket_size_ns: None,
+                top_groups_limit: None,
+                sort: PlanningTraceSort::Recent,
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("search");
+
+        assert_eq!(
+            result.stats.grouped_by,
+            vec![PlanningTraceGroupBy::DominantResumeStopReason]
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("dominant_resume_stop_reason:HistoryBasedConfirmation"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .grouped_counts
+                .get("dominant_resume_stop_reason:RepeatedContinuationPreservingConfirmation",),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .dominant_resume_stop_reason_counts
+                .get("HistoryBasedConfirmation"),
+            Some(&1)
+        );
+        assert_eq!(
+            result
+                .stats
+                .dominant_resume_stop_reason_counts
                 .get("RepeatedContinuationPreservingConfirmation"),
             Some(&1)
         );
@@ -5260,6 +5645,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -5435,6 +5821,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -5566,6 +5953,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -5701,6 +6089,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -5774,6 +6163,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
@@ -5799,6 +6189,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
@@ -5824,6 +6215,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -5893,6 +6285,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
@@ -5918,6 +6311,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
@@ -5943,6 +6337,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6074,6 +6469,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6232,6 +6628,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6390,6 +6787,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6463,6 +6861,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::HistoryBased,
                         control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
@@ -6488,6 +6887,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
@@ -6513,6 +6913,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6646,6 +7047,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6803,6 +7205,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6879,6 +7282,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_pattern: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 1,
@@ -6906,6 +7310,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_pattern: None,
                 planner_rounds_consumed: 0,
                 non_consuming_resumed_count: 1,
@@ -6927,6 +7332,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -6993,6 +7399,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
@@ -7013,6 +7420,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7033,6 +7441,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7055,6 +7464,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -7128,6 +7538,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7148,6 +7559,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7168,6 +7580,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7190,6 +7603,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -7266,6 +7680,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7288,6 +7703,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7310,6 +7726,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7332,6 +7749,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -7406,6 +7824,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7428,6 +7847,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7450,6 +7870,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7472,6 +7893,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -7545,6 +7967,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7567,6 +7990,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7589,6 +8013,7 @@ mod tests {
                     resume_stop_reason: Some(
                         ResumeStopReason::RepeatedContinuationPreservingConfirmation,
                     ),
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7611,6 +8036,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -7684,6 +8110,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7704,6 +8131,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7724,6 +8152,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: None,
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 1,
                     non_consuming_resumed_count: 0,
@@ -7746,6 +8175,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -7822,6 +8252,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7842,6 +8273,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7862,6 +8294,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7884,6 +8317,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,
@@ -7960,6 +8394,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -7980,6 +8415,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -8000,6 +8436,7 @@ mod tests {
                     resume_provenance: None,
                     resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
                     resume_stop_reason: None,
+                    dominant_resume_stop_reason: None,
                     dominant_resume_confirmation_pattern: None,
                     planner_rounds_consumed: 0,
                     non_consuming_resumed_count: 1,
@@ -8022,6 +8459,7 @@ mod tests {
                 resume_provenance: None,
                 resume_confirmation_source: None,
                 resume_stop_reason: None,
+                dominant_resume_stop_reason: None,
                 dominant_resume_confirmation_source: None,
                 dominant_resume_confirmation_control_kind: None,
                 planner_rounds_consumed_min: None,

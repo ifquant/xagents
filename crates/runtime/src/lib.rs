@@ -81,6 +81,12 @@ enum WorkerExecution {
     PlaceholderTool(ToolCall),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WeakStatusResumeShortcutPolicy {
+    DirectResume,
+    PlannerFallback,
+}
+
 #[derive(Clone, Debug)]
 struct CoordinatorTurn {
     prompt: String,
@@ -2168,17 +2174,11 @@ impl AgentRuntime {
         if !prior_status_resume_confirmations {
             return false;
         }
-        if matches!(
-            dominant_resume_stop_reason,
-            Some(ResumeStopReason::HistoryBasedConfirmation)
-        ) && Self::request_is_weak_status_answer_resume_confirmation(request)
-        {
+        if !Self::request_is_weak_status_answer_resume_confirmation(request) {
             return false;
         }
-        if *resumed_append_state == ResumedAppendState::Multiple {
-            return false;
-        }
-        Self::request_is_weak_status_answer_resume_confirmation(request)
+        Self::weak_status_resume_shortcut_policy(dominant_resume_stop_reason, resumed_append_state)
+            == WeakStatusResumeShortcutPolicy::DirectResume
     }
 
     fn request_is_weak_status_answer_resume_confirmation(request: &str) -> bool {
@@ -2187,6 +2187,21 @@ impl AgentRuntime {
             normalized.as_str(),
             "ok" | "okay" | "sounds good" | "alright" | "fine" | "sure"
         ) || matches!(request.trim(), "好" | "好的" | "行" | "可以" | "那好")
+    }
+
+    fn weak_status_resume_shortcut_policy(
+        dominant_resume_stop_reason: Option<&ResumeStopReason>,
+        resumed_append_state: &ResumedAppendState,
+    ) -> WeakStatusResumeShortcutPolicy {
+        if matches!(
+            dominant_resume_stop_reason,
+            Some(ResumeStopReason::HistoryBasedConfirmation)
+        ) || *resumed_append_state == ResumedAppendState::Multiple
+        {
+            WeakStatusResumeShortcutPolicy::PlannerFallback
+        } else {
+            WeakStatusResumeShortcutPolicy::DirectResume
+        }
     }
 
     fn planning_artifact_from_memory(
@@ -6978,6 +6993,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn weak_status_resume_shortcut_policy_requires_planner_for_stop_aware_chains() {
+        assert_eq!(
+            AgentRuntime::weak_status_resume_shortcut_policy(
+                Some(&ResumeStopReason::HistoryBasedConfirmation),
+                &ResumedAppendState::None,
+            ),
+            WeakStatusResumeShortcutPolicy::PlannerFallback
+        );
+        assert_eq!(
+            AgentRuntime::weak_status_resume_shortcut_policy(None, &ResumedAppendState::Multiple,),
+            WeakStatusResumeShortcutPolicy::PlannerFallback
+        );
+        assert_eq!(
+            AgentRuntime::weak_status_resume_shortcut_policy(None, &ResumedAppendState::Single,),
+            WeakStatusResumeShortcutPolicy::DirectResume
+        );
+    }
+
     #[tokio::test]
     async fn history_based_status_confirmation_can_resume_without_low_budget() {
         let dir = tempdir().expect("tempdir");
@@ -7200,6 +7234,232 @@ mod tests {
             decision.planner_artifact.as_ref().is_some_and(|artifact| {
                 artifact.decision.reason == "guard resumed planner route"
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn history_based_stop_dominant_weak_confirmation_uses_planner_instead_of_direct_resume() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let profile = AgentProfile::coding_default();
+        let turn = CoordinatorTurn {
+            prompt: "ok".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: Some(SessionMemoryPacket {
+                    session_goal: Some("resume guarded queue".to_string()),
+                    completed_steps: vec![],
+                    open_steps: vec!["shell:printf 'step two\\n'".to_string()],
+                    important_outputs: vec![],
+                    tool_findings: vec![],
+                    critic_findings: vec![],
+                    pending_questions: vec![],
+                    last_user_intent: Some("run a guarded queue".to_string()),
+                    active_queue: Some(TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'step two\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    }),
+                    active_queue_goal: Some("resume guarded queue".to_string()),
+                    active_queue_done_condition: Some("queue exhausted".to_string()),
+                    last_queue_update_action: Some(QueueUpdateAction::Resume),
+                    active_queue_resume_provenance: Some(
+                        ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    ),
+                    active_queue_resume_confirmation_source: Some(
+                        ResumeConfirmationSource::HistoryBased,
+                    ),
+                    active_queue_trace_id: None,
+                    active_queue_preplanned: Some(false),
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                        provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                        count: 2,
+                    }],
+                    resume_confirmation_source_history: vec![
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::HistoryBased,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        count: 2,
+                    }],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
+                    dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    resumed_append_state: ResumedAppendState::None,
+                    delegation_history: vec![],
+                }),
+                active_event_count: 4,
+                prior_turns_completed: 2,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    count: 2,
+                }],
+                plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                }),
+                dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                resumed_append_state: ResumedAppendState::None,
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(decision.consumed_planner_round);
+        assert!(!decision.non_consuming_resumed);
+        assert_eq!(
+            decision.queue_update_action,
+            Some(QueueUpdateAction::Replace)
+        );
+        assert!(
+            decision.planner_artifact.as_ref().is_some_and(|artifact| {
+                artifact.decision.reason == "guard resumed planner route"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn history_based_stop_dominant_strong_confirmation_keeps_direct_resume() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        )
+        .with_planner_router(Arc::new(ResumeQueueGuardRouter));
+
+        let profile = AgentProfile::coding_default();
+        let turn = CoordinatorTurn {
+            prompt: "go ahead".to_string(),
+            observation: CoordinatorObservation::ResumedInput {
+                memory_present: true,
+                memory_packet: Some(SessionMemoryPacket {
+                    session_goal: Some("resume guarded queue".to_string()),
+                    completed_steps: vec![],
+                    open_steps: vec!["shell:printf 'step two\\n'".to_string()],
+                    important_outputs: vec![],
+                    tool_findings: vec![],
+                    critic_findings: vec![],
+                    pending_questions: vec![],
+                    last_user_intent: Some("run a guarded queue".to_string()),
+                    active_queue: Some(TaskQueue {
+                        steps: vec![TaskStep {
+                            id: TaskStepId::new(),
+                            kind: TaskStepKind::Tool,
+                            instruction: "shell:printf 'step two\\n'".to_string(),
+                            status: TaskStepStatus::Planned,
+                            delegatable: false,
+                        }],
+                    }),
+                    active_queue_goal: Some("resume guarded queue".to_string()),
+                    active_queue_done_condition: Some("queue exhausted".to_string()),
+                    last_queue_update_action: Some(QueueUpdateAction::Resume),
+                    active_queue_resume_provenance: Some(
+                        ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    ),
+                    active_queue_resume_confirmation_source: Some(
+                        ResumeConfirmationSource::HistoryBased,
+                    ),
+                    active_queue_trace_id: None,
+                    active_queue_preplanned: Some(false),
+                    status_answer_count: 2,
+                    resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                        provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                        count: 2,
+                    }],
+                    resume_confirmation_source_history: vec![
+                        ResumeConfirmationSourceHistoryEntry {
+                            source: ResumeConfirmationSource::HistoryBased,
+                            count: 2,
+                        },
+                    ],
+                    plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                        kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        count: 2,
+                    }],
+                    dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                        source: ResumeConfirmationSource::HistoryBased,
+                        control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    }),
+                    dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    resumed_append_state: ResumedAppendState::None,
+                    delegation_history: vec![],
+                }),
+                active_event_count: 4,
+                prior_turns_completed: 2,
+                status_answer_count: 2,
+                resume_provenance_history: vec![ResumeProvenanceHistoryEntry {
+                    provenance: ResumeProvenance::HistoryBasedStatusFollowUpConfirmation,
+                    count: 2,
+                }],
+                resume_confirmation_source_history: vec![ResumeConfirmationSourceHistoryEntry {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    count: 2,
+                }],
+                plan_control_kind_history: vec![PlanControlKindHistoryEntry {
+                    kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    count: 2,
+                }],
+                dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                    source: ResumeConfirmationSource::HistoryBased,
+                    control_kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                }),
+                dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                resumed_append_state: ResumedAppendState::None,
+                planner_prompt: "resume context".to_string(),
+            },
+        };
+        let mut planner_rounds_used = 0;
+        let decision = runtime
+            .plan_next_turn(&turn, &profile, 0, 2, 0, &mut planner_rounds_used, 0)
+            .await
+            .expect("decision");
+
+        assert!(!decision.consumed_planner_round);
+        assert!(decision.non_consuming_resumed);
+        assert_eq!(
+            decision.queue_update_action,
+            Some(QueueUpdateAction::Resume)
+        );
+        assert_eq!(
+            decision.resume_provenance,
+            Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation)
+        );
+        assert!(
+            decision
+                .reason
+                .contains("history_based_status_resume_confirmation=true")
         );
     }
 

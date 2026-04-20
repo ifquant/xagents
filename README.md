@@ -261,6 +261,8 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 这条 dominant 组合现在也可以按结果侧拆开：`outcome + resume_stop_reason + dominant_resume_confirmation_pattern` 已经能直接看出不同 stop provenance 最后分别落成哪类 dominant confirmation outcome
 - 到这里，`path + outcome + resume_stop_reason + dominant_resume_confirmation_pattern` 这条四维诊断轴也已经可用，所以 replay 和 trace-search 可以直接定位“哪条路径上的哪种 dominant confirmation，最终因什么 stop reason 落成什么结果”
 - 在此之外，`trace-search` 现在还支持直接聚合 `dominant_resume_confirmation_pattern` 本身，所以 mixed resumed-confirmation history 最终被系统解释成哪条主模式，已经可以跨 session 直接统计
+- `dominant_resume_stop_reason` 现在也已经进入 `PlanningTraceSummary`、trace query、aggregate/comparison 和 CLI 输出，所以“当前这条恢复链最主要的 stop interpretation 是什么”不再只能从 event history 手工推断
+- `trace` / `trace-search` 现在可以直接按 `dominant_resume_stop_reason` 过滤，并支持 `dominant-resume-stop-reason` group-by；aggregate/comparison 也会直接输出对应的 counts / deltas，因此 dominant stop pattern 已经和 `resume_stop_reason`、`dominant_resume_confirmation_pattern` 一样成为正式分析维度
 - 当 session 已经出现过 `LowBudgetStatusFollowUpConfirmation`，恢复后的弱确认词（如 `ok`、`okay`、`好的`、`行`）会在低 planner budget 下沿用这条恢复历史，继续按 direct resume policy 解释，而不是重新把它当成新 planning 请求
 - 这条恢复历史现在还可以跨出“最后一轮 budget”本身：只要 session 已经证明过一次 `status-check -> confirmation -> direct resume` 链成立，后续弱确认词也可以在非低预算场景下直接续跑 unfinished queue，并用新的 `HistoryBasedStatusFollowUpConfirmation` provenance 显式落盘
 - 一旦恢复确认已经进入 `HistoryBasedStatusFollowUpConfirmation` 阶段，runtime 和 built-in planner 现在都会优先读取显式 `resume_confirmation_source_history`，沿用这条“历史链已成立”的 source，而不再继续把后续弱确认词记成新的 `LowBudgetStatusFollowUpConfirmation`
@@ -506,13 +508,15 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `--plan-control-kind`
 - `--resume-provenance`
 - `--resume-confirmation-source`
+- `--resume-stop-reason`
+- `--dominant-resume-stop-reason`
 - `--planner-rounds-consumed-min`
 - `--planner-rounds-consumed-max`
 - `--non-consuming-resumed-min`
 - `--non-consuming-resumed-max`
 - `--updated-after-ns`
 - `--updated-before-ns`
-- `--group-by path|outcome|plan-control-kind|path-outcome|path-plan-control-kind|outcome-plan-control-kind|path-outcome-plan-control-kind`
+- `--group-by path|outcome|plan-control-kind|resume-stop-reason|dominant-resume-stop-reason|path-outcome|path-plan-control-kind|outcome-plan-control-kind|path-outcome-plan-control-kind`
 - `--bucket-size-ns`
 - `--top-groups-limit`
 
@@ -531,6 +535,8 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `stats.plan_control_kind_counts`
 - `stats.resume_provenance_counts`
 - `stats.resume_confirmation_source_counts`
+- `stats.resume_stop_reason_counts`
+- `stats.dominant_resume_stop_reason_counts`
 - `stats.resumed_append_total`
 - `stats.resumed_append_traces`
 - `stats.path_counts`
@@ -570,6 +576,7 @@ xagents trace-search --updated-after-ns 1712800000000000000 --updated-before-ns 
 ```bash
 xagents trace-search --group-by path --group-by outcome
 xagents trace-search --group-by plan-control-kind
+xagents trace-search --group-by dominant-resume-stop-reason
 xagents trace-search --group-by path-plan-control-kind
 xagents trace-search --group-by outcome-plan-control-kind
 xagents trace-search --group-by path-outcome-plan-control-kind
@@ -581,6 +588,8 @@ xagents trace-search --group-by path-outcome
 - `path:<name>`
 - `outcome:<name>`
 - `plan_control_kind:<name>`
+- `resume_stop_reason:<name>`
+- `dominant_resume_stop_reason:<name>`
 - `path:<name>|outcome:<name>`
 - `path:<name>|plan_control_kind:<name>`
 - `outcome:<name>|plan_control_kind:<name>`
@@ -614,6 +623,8 @@ xagents trace-search \
 - `baseline_stats.*`
 - `delta_path_*`
 - `delta_outcome_*`
+- `delta_resume_stop_reason_*`
+- `delta_dominant_resume_stop_reason_*`
 - `delta_group_*`
 - `delta_bucket_*`
 
