@@ -578,10 +578,18 @@ impl PlanningTraceSummary {
                                 )
                             });
                     }
-                } else if *queue_update_action == QueueUpdateAction::Stop
-                    && self.resume_stop_reason.is_none()
-                {
-                    self.resume_stop_reason = resume_stop_reason.clone();
+                } else if *queue_update_action == QueueUpdateAction::Stop {
+                    if self.resume_stop_reason.is_none() {
+                        self.resume_stop_reason = resume_stop_reason.clone();
+                    }
+                    if self.outcome.is_none() {
+                        self.outcome = stop_aware_outcome_label(
+                            resume_stop_reason
+                                .as_ref()
+                                .or(self.resume_stop_reason.as_ref()),
+                        )
+                        .map(std::string::ToString::to_string);
+                    }
                 }
             }
             ExecutionEvent::ToolCallCompleted { .. } => {
@@ -757,7 +765,8 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             },
             "TaskQueueRecorded",
             format!(
-                "action={queue_update_action:?} provenance={resume_provenance:?} confirmation_source={resume_confirmation_source:?} plan_control_kind={plan_control_kind:?} resume_stop_reason={resume_stop_reason:?} goal={} steps={} done_condition={}",
+                "action={queue_update_action:?} provenance={resume_provenance:?} confirmation_source={resume_confirmation_source:?} plan_control_kind={plan_control_kind:?} resume_stop_reason={resume_stop_reason:?} stop_outcome={} goal={} steps={} done_condition={}",
+                preview_option(stop_aware_outcome_label(resume_stop_reason.as_ref())),
                 preview_text(goal),
                 queue.steps.len(),
                 preview_text(done_condition)
@@ -1014,6 +1023,16 @@ fn describe_control_plane_budget(budget: &ControlPlaneBudgetSnapshot) -> String 
         budget.planner_timeout_secs,
         budget.critic_timeout_secs
     )
+}
+
+fn stop_aware_outcome_label(reason: Option<&ResumeStopReason>) -> Option<&'static str> {
+    match reason {
+        Some(ResumeStopReason::HistoryBasedConfirmation) => Some("history-based-clean-stop"),
+        Some(ResumeStopReason::RepeatedContinuationPreservingConfirmation) => {
+            Some("repeated-continuation-preserving-stop")
+        }
+        None => None,
+    }
 }
 
 fn preview_option(value: Option<&str>) -> String {
@@ -2718,6 +2737,75 @@ mod tests {
                 .summary
                 .contains("resume_stop_reason=Some(RepeatedContinuationPreservingConfirmation)")
         );
+        assert!(
+            nodes[0]
+                .summary
+                .contains("stop_outcome=repeated-continuation-preserving-stop")
+        );
+    }
+
+    #[test]
+    fn planning_trace_nodes_expose_stop_aware_queue_outcomes() {
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::TaskQueueRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 5,
+                    preplanned: false,
+                    queue_update_action: QueueUpdateAction::Stop,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                    plan_control_kind: Some(PlanControlKind::ResumedHistoryConfirmationFollowUp),
+                    resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    queue: TaskQueue { steps: vec![] },
+                    goal: "finish resumed confirmation flow".to_string(),
+                    done_condition:
+                        "history-based confirmation flow acknowledged and stopped".to_string(),
+                    replan_reason:
+                        "history-based confirmation front-loaded a clean stop follow-up"
+                            .to_string(),
+                },
+                ExecutionEvent::TaskQueueRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 6,
+                    preplanned: false,
+                    queue_update_action: QueueUpdateAction::Stop,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+                    resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    queue: TaskQueue { steps: vec![] },
+                    goal: "finish resumed confirmation flow".to_string(),
+                    done_condition: "repeated continuation-preserving confirmation flow stopped without extending the queue".to_string(),
+                    replan_reason: "repeated continuation-preserving confirmation front-loaded a stop follow-up".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let nodes = trace.nodes();
+
+        assert_eq!(nodes.len(), 2);
+        assert!(
+            nodes[0]
+                .summary
+                .contains("stop_outcome=history-based-clean-stop")
+        );
+        assert!(
+            nodes[1]
+                .summary
+                .contains("stop_outcome=repeated-continuation-preserving-stop")
+        );
     }
 
     #[test]
@@ -2893,6 +2981,76 @@ mod tests {
         );
         assert_eq!(summary.status_answer_count, 2);
         assert_eq!(summary.planner_rounds_consumed, 1);
+    }
+
+    #[test]
+    fn planning_trace_summary_captures_stop_aware_outcome_from_queue_stop() {
+        let trace_id = PlanningTraceId::new();
+        let decision = PlanDecision {
+            path: PlannedExecutionPath::Model,
+            instruction: Some("wrap up".to_string()),
+            reason: "test".to_string(),
+            confidence: 0.9,
+            control: Some(PlanControlMetadata {
+                kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                frontloaded: true,
+                follow_up_goal: Some(
+                    "finish the resumed confirmation flow and stop cleanly".to_string(),
+                ),
+                delegation_result_kind: None,
+                confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                status_answer_count: Some(2),
+                resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+            }),
+            payload: serde_json::json!({}),
+        };
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: trace_id.clone(),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "wrap up".to_string(),
+                    planning_artifact: test_planning_artifact(&decision),
+                    decision,
+                    control_plane_budget: test_control_plane_budget(),
+                },
+                ExecutionEvent::TaskQueueRecorded {
+                    trace_id: Some(trace_id.clone()),
+                    turn_index: 1,
+                    preplanned: false,
+                    queue_update_action: QueueUpdateAction::Stop,
+                    resume_provenance: None,
+                    resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                    plan_control_kind: Some(PlanControlKind::ResumedHistoryConfirmationFollowUp),
+                    resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+                    queue: TaskQueue { steps: vec![] },
+                    goal: "finish resumed confirmation flow".to_string(),
+                    done_condition: "history-based confirmation flow acknowledged and stopped"
+                        .to_string(),
+                    replan_reason: "history-based confirmation front-loaded a clean stop follow-up"
+                        .to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let summary = PlanningTraceSummary::from_trace(&trace);
+
+        assert_eq!(summary.outcome.as_deref(), Some("history-based-clean-stop"));
+        assert_eq!(
+            summary.resume_stop_reason,
+            Some(ResumeStopReason::HistoryBasedConfirmation)
+        );
     }
 
     #[tokio::test]
