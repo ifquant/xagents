@@ -525,6 +525,12 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     }
     if let Some(outcome) = &trace.outcome {
         println!("trace_outcome={outcome}");
+        if matches!(
+            outcome.as_str(),
+            "history-based-clean-stop" | "repeated-continuation-preserving-stop"
+        ) {
+            println!("trace_stop_aware_outcome={outcome}");
+        }
     }
     println!("trace_observations={}", trace.observation_count);
     println!("trace_resumes={}", trace.resume_count);
@@ -627,6 +633,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for (pattern, count) in &result.stats.dominant_resume_confirmation_pattern_counts {
         println!("stats_dominant_resume_confirmation_pattern_{pattern}={count}");
     }
+    for (outcome, count) in &result.stats.stop_aware_outcome_counts {
+        println!("stats_stop_aware_outcome_{outcome}={count}");
+    }
     if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
         println!("stats_bucket_size_ns={bucket_size_ns}");
     }
@@ -695,6 +704,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         {
             println!("baseline_stats_dominant_resume_confirmation_pattern_{pattern}={count}");
         }
+        for (outcome, count) in &comparison.baseline_stats.stop_aware_outcome_counts {
+            println!("baseline_stats_stop_aware_outcome_{outcome}={count}");
+        }
         for (path, count) in &comparison.baseline_stats.path_counts {
             println!("baseline_stats_path_{path}={count}");
         }
@@ -727,6 +739,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         }
         for (pattern, delta) in &comparison.dominant_resume_confirmation_pattern_deltas {
             println!("delta_dominant_resume_confirmation_pattern_{pattern}={delta}");
+        }
+        for (outcome, delta) in &comparison.stop_aware_outcome_deltas {
+            println!("delta_stop_aware_outcome_{outcome}={delta}");
         }
         for (path, delta) in &comparison.path_deltas {
             println!("delta_path_{path}={delta}");
