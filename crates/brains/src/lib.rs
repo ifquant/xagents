@@ -1387,6 +1387,22 @@ impl NullBrainProvider {
         status_answer_count: Option<usize>,
         resume_stop_reason: Option<xagents_core::ResumeStopReason>,
     ) -> String {
+        let (done_condition, replan_reason) = match resume_stop_reason.as_ref() {
+            Some(xagents_core::ResumeStopReason::HistoryBasedConfirmation) => (
+                "history-based confirmation flow acknowledged and stopped".to_string(),
+                "history-based confirmation front-loaded a clean stop follow-up".to_string(),
+            ),
+            Some(xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation) => (
+                "repeated continuation-preserving confirmation flow stopped without extending the queue"
+                    .to_string(),
+                "repeated continuation-preserving confirmation front-loaded a stop follow-up"
+                    .to_string(),
+            ),
+            None => (
+                "control recovery and follow-up steps completed".to_string(),
+                "low planner budget front-loaded a control-path follow-up".to_string(),
+            ),
+        };
         let artifact = PlanningArtifact {
             goal: logical_request.to_string(),
             queue: TaskQueue {
@@ -1438,8 +1454,8 @@ impl NullBrainProvider {
                     }),
                 }),
             },
-            done_condition: "control recovery and follow-up steps completed".to_string(),
-            replan_reason: "low planner budget front-loaded a control-path follow-up".to_string(),
+            done_condition,
+            replan_reason,
         };
         Self::serialize_planning_artifact(artifact)
     }
@@ -3083,6 +3099,14 @@ mod tests {
                 .contains("stop after repeated continuation-preserving confirms")
         );
         assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert_eq!(
+            artifact.done_condition,
+            "repeated continuation-preserving confirmation flow stopped without extending the queue"
+        );
+        assert_eq!(
+            artifact.replan_reason,
+            "repeated continuation-preserving confirmation front-loaded a stop follow-up"
+        );
     }
 
     #[test]
@@ -3175,6 +3199,14 @@ mod tests {
                 .contains("stop after repeated continuation-preserving confirms")
         );
         assert_eq!(artifact.queue_update_action, Some(QueueUpdateAction::Stop));
+        assert_eq!(
+            artifact.done_condition,
+            "repeated continuation-preserving confirmation flow stopped without extending the queue"
+        );
+        assert_eq!(
+            artifact.replan_reason,
+            "repeated continuation-preserving confirmation front-loaded a stop follow-up"
+        );
     }
 
     #[test]
@@ -3541,6 +3573,14 @@ mod tests {
             artifact.queue.steps[1]
                 .instruction
                 .contains("stop cleanly after history-based confirmation")
+        );
+        assert_eq!(
+            artifact.done_condition,
+            "history-based confirmation flow acknowledged and stopped"
+        );
+        assert_eq!(
+            artifact.replan_reason,
+            "history-based confirmation front-loaded a clean stop follow-up"
         );
     }
 
