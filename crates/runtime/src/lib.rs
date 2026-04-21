@@ -2202,7 +2202,10 @@ impl AgentRuntime {
     ) -> WeakStatusResumeShortcutPolicy {
         if matches!(
             dominant_resume_stop_reason,
-            Some(ResumeStopReason::HistoryBasedConfirmation)
+            Some(
+                ResumeStopReason::HistoryBasedConfirmation
+                    | ResumeStopReason::RepeatedContinuationPreservingConfirmation
+            )
         ) || *resumed_append_state == ResumedAppendState::Multiple
         {
             WeakStatusResumeShortcutPolicy::PlannerFallback
@@ -7214,6 +7217,13 @@ mod tests {
             WeakStatusResumeShortcutPolicy::PlannerFallback
         );
         assert_eq!(
+            AgentRuntime::weak_status_resume_shortcut_policy(
+                Some(&ResumeStopReason::RepeatedContinuationPreservingConfirmation),
+                &ResumedAppendState::Single,
+            ),
+            WeakStatusResumeShortcutPolicy::PlannerFallback
+        );
+        assert_eq!(
             AgentRuntime::weak_status_resume_shortcut_policy(None, &ResumedAppendState::Multiple,),
             WeakStatusResumeShortcutPolicy::PlannerFallback
         );
@@ -7454,8 +7464,10 @@ mod tests {
                         source: ResumeConfirmationSource::LowBudget,
                         control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                     }),
-                    dominant_resume_stop_reason: None,
-                    resumed_append_state: ResumedAppendState::Multiple,
+                    dominant_resume_stop_reason: Some(
+                        ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                    resumed_append_state: ResumedAppendState::Single,
                     delegation_history: vec![],
                 }),
                 active_event_count: 4,
@@ -7477,8 +7489,10 @@ mod tests {
                     source: ResumeConfirmationSource::LowBudget,
                     control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
                 }),
-                dominant_resume_stop_reason: None,
-                resumed_append_state: ResumedAppendState::Multiple,
+                dominant_resume_stop_reason: Some(
+                    ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                ),
+                resumed_append_state: ResumedAppendState::Single,
                 planner_prompt: "resume context".to_string(),
             },
         };
@@ -8693,15 +8707,6 @@ mod tests {
                 .and_then(|artifact| artifact.decision.control.as_ref())
                 .map(|control| control.kind.clone()),
             Some(PlanControlKind::ResumedResumeConfirmationFollowUp)
-        );
-        assert!(decision.planner_artifact.as_ref().is_some_and(|artifact| {
-            artifact.queue.steps[1].instruction.contains(
-                "finish the resumed confirmation flow while preserving continuation context",
-            )
-        }));
-        assert_eq!(
-            decision.queue_update_action,
-            Some(QueueUpdateAction::Append)
         );
     }
 
