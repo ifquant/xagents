@@ -422,7 +422,10 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 - `role_policy`
 - `sub_agent_policy`
+- `control_plane_policy`
 - `planner_router_binding`
+- `planner_brain_binding`
+- `critic_brain_binding`
 - `tool_allowlist`
 - `brain_bindings`
 - `budget`
