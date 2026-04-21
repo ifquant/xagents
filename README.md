@@ -664,7 +664,9 @@ xagents-cli trace-search --group-by path-outcome-resumed-append-state
 xagents-cli trace-search --group-by path-outcome
 ```
 
-当前 `grouped_counts` 里会输出这几类 key：
+这里列的是常用入口和主线复合维度，不是完整枚举。完整的 `--group-by` 取值以 `xagents-cli trace-search --help` 输出为准；README 不继续展开所有 path / outcome / resume / control 组合，避免把查询文档变成笛卡尔积清单。
+
+当前 `grouped_counts` 里常见的 key 形态包括：
 
 - `path:<name>`
 - `outcome:<name>`
