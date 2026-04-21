@@ -11,9 +11,10 @@ use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
 use xagents_session::{
-    FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceGroupBy, PlanningTraceNodeKind,
-    PlanningTraceQuery, PlanningTraceQueryResult, PlanningTraceRecord, PlanningTraceSort,
-    PlanningTraceSummary, ResumeConfirmationSource, SessionTraceSummary,
+    FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceAggregateComparison,
+    PlanningTraceGroupBy, PlanningTraceNodeKind, PlanningTraceQuery, PlanningTraceQueryResult,
+    PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary, ResumeConfirmationSource,
+    SessionTraceSummary,
 };
 use xagents_tools::BasicToolExecutor;
 
@@ -913,14 +914,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
             "baseline_stats_non_consuming_resumed_traces={}",
             comparison.baseline_stats.non_consuming_resumed_traces
         );
-        println!(
-            "baseline_stats_status_answer_total={}",
-            comparison.baseline_stats.status_answer_total
-        );
-        println!(
-            "baseline_stats_status_answer_traces={}",
-            comparison.baseline_stats.status_answer_traces
-        );
+        for line in baseline_status_answer_lines(comparison) {
+            println!("{line}");
+        }
         println!(
             "baseline_stats_resumed_append_total={}",
             comparison.baseline_stats.resumed_append_total
@@ -1005,6 +1001,19 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
             println!("delta_bucket_{bucket}={delta}");
         }
     }
+}
+
+fn baseline_status_answer_lines(comparison: &PlanningTraceAggregateComparison) -> [String; 2] {
+    [
+        format!(
+            "baseline_stats_status_answer_total={}",
+            comparison.baseline_stats.status_answer_total
+        ),
+        format!(
+            "baseline_stats_status_answer_traces={}",
+            comparison.baseline_stats.status_answer_traces
+        ),
+    ]
 }
 
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
@@ -1203,6 +1212,36 @@ impl From<CliPlanControlKind> for PlanControlKind {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use std::collections::BTreeMap;
+    use xagents_session::PlanningTraceAggregateStats;
+
+    fn empty_aggregate_stats() -> PlanningTraceAggregateStats {
+        PlanningTraceAggregateStats {
+            plan_control_kind_counts: BTreeMap::new(),
+            grouped_by: Vec::new(),
+            bucket_size_ns: None,
+            top_groups_limit: None,
+            planner_rounds_consumed_total: 0,
+            consuming_traces: 0,
+            non_consuming_resumed_total: 0,
+            non_consuming_resumed_traces: 0,
+            status_answer_total: 0,
+            status_answer_traces: 0,
+            resumed_append_total: 0,
+            resumed_append_traces: 0,
+            resumed_append_state_counts: BTreeMap::new(),
+            resume_provenance_counts: BTreeMap::new(),
+            resume_confirmation_source_counts: BTreeMap::new(),
+            resume_stop_reason_counts: BTreeMap::new(),
+            dominant_resume_stop_reason_counts: BTreeMap::new(),
+            dominant_resume_confirmation_pattern_counts: BTreeMap::new(),
+            stop_aware_outcome_counts: BTreeMap::new(),
+            path_counts: BTreeMap::new(),
+            outcome_counts: BTreeMap::new(),
+            grouped_counts: BTreeMap::new(),
+            time_buckets: BTreeMap::new(),
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn query_options_present_with(
@@ -1425,5 +1464,35 @@ mod tests {
         assert!(!help.contains("Minimal Rust multi-agent runtime CLI"));
         assert!(help.contains("Usage: xagents-cli"));
         assert!(!help.contains("Usage: xagents "));
+    }
+
+    #[test]
+    fn baseline_status_answer_output_lines_are_stable() {
+        let mut baseline_stats = empty_aggregate_stats();
+        baseline_stats.status_answer_total = 7;
+        baseline_stats.status_answer_traces = 3;
+        let comparison = PlanningTraceAggregateComparison {
+            plan_control_kind_deltas: BTreeMap::new(),
+            baseline_stats,
+            resumed_append_state_deltas: BTreeMap::new(),
+            resume_provenance_deltas: BTreeMap::new(),
+            resume_confirmation_source_deltas: BTreeMap::new(),
+            resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_confirmation_pattern_deltas: BTreeMap::new(),
+            stop_aware_outcome_deltas: BTreeMap::new(),
+            path_deltas: BTreeMap::new(),
+            outcome_deltas: BTreeMap::new(),
+            grouped_deltas: BTreeMap::new(),
+            time_bucket_deltas: BTreeMap::new(),
+        };
+
+        assert_eq!(
+            baseline_status_answer_lines(&comparison),
+            [
+                "baseline_stats_status_answer_total=7".to_string(),
+                "baseline_stats_status_answer_traces=3".to_string(),
+            ]
+        );
     }
 }
