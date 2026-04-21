@@ -363,6 +363,13 @@ impl CapabilityRegistry {
         if let Some(binding) = profile.critic_brain_binding.as_deref() {
             self.brains.validate_model_binding(binding)?;
         }
+        for tool in &profile.permission_policy.allowlist {
+            if !profile.tool_allowlist.contains(tool) {
+                return Err(anyhow!(
+                    "permission allowlist contains tool `{tool}` that is not enabled in tool_allowlist"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -9945,6 +9952,20 @@ mod tests {
                 .to_string()
                 .contains("unknown planner router binding `planner.missing`")
         );
+    }
+
+    #[test]
+    fn capability_registry_rejects_permission_allowlist_tools_not_enabled() {
+        let registry = CapabilityRegistry::with_builtins();
+        let mut profile = shell_auto_approved_profile();
+        profile.tool_allowlist.retain(|tool| tool != "shell");
+
+        let error = registry
+            .validate_profile(&profile)
+            .expect_err("permission allowlist must be a subset of tool allowlist");
+        assert!(error.to_string().contains(
+            "permission allowlist contains tool `shell` that is not enabled in tool_allowlist"
+        ));
     }
 
     #[tokio::test]
