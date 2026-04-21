@@ -527,6 +527,7 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `--updated-after-ns`
 - `--updated-before-ns`
 - `--group-by path|outcome|plan-control-kind|resume-stop-reason|dominant-resume-stop-reason|path-outcome|path-plan-control-kind|outcome-plan-control-kind|path-outcome-plan-control-kind`
+- `--group-by stop-aware-outcome`
 - `--bucket-size-ns`
 - `--top-groups-limit`
 
@@ -636,6 +637,7 @@ xagents trace-search \
 - `baseline_stats.*`
 - `delta_path_*`
 - `delta_outcome_*`
+- `delta_stop_aware_outcome_*`
 - `delta_resume_stop_reason_*`
 - `delta_dominant_resume_stop_reason_*`
 - `delta_group_*`
