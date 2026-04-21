@@ -874,8 +874,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     if let Some(top_groups_limit) = result.stats.top_groups_limit {
         println!("stats_top_groups_limit={top_groups_limit}");
     }
-    for (path, count) in &result.stats.path_counts {
-        println!("stats_path_{path}={count}");
+    for line in path_count_lines(&result.stats.path_counts) {
+        println!("{line}");
     }
     for (outcome, count) in &result.stats.outcome_counts {
         println!("stats_outcome_{outcome}={count}");
@@ -942,8 +942,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         ) {
             println!("{line}");
         }
-        for (path, count) in &comparison.baseline_stats.path_counts {
-            println!("baseline_stats_path_{path}={count}");
+        for line in path_baseline_count_lines(&comparison.baseline_stats.path_counts) {
+            println!("{line}");
         }
         for (outcome, count) in &comparison.baseline_stats.outcome_counts {
             println!("baseline_stats_outcome_{outcome}={count}");
@@ -984,8 +984,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in stop_aware_outcome_delta_lines(&comparison.stop_aware_outcome_deltas) {
             println!("{line}");
         }
-        for (path, delta) in &comparison.path_deltas {
-            println!("delta_path_{path}={delta}");
+        for line in path_delta_lines(&comparison.path_deltas) {
+            println!("{line}");
         }
         for (outcome, delta) in &comparison.outcome_deltas {
             println!("delta_outcome_{outcome}={delta}");
@@ -1280,6 +1280,27 @@ fn stop_aware_outcome_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<Strin
     deltas
         .iter()
         .map(|(outcome, delta)| format!("delta_stop_aware_outcome_{outcome}={delta}"))
+        .collect()
+}
+
+fn path_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(path, count)| format!("stats_path_{path}={count}"))
+        .collect()
+}
+
+fn path_baseline_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(path, count)| format!("baseline_stats_path_{path}={count}"))
+        .collect()
+}
+
+fn path_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(path, delta)| format!("delta_path_{path}={delta}"))
         .collect()
 }
 
@@ -2232,6 +2253,39 @@ mod tests {
             [
                 "delta_stop_aware_outcome_history-based-clean-stop=-4".to_string(),
                 "delta_stop_aware_outcome_repeated-continuation-preserving-stop=5".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn path_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([("model".to_string(), 7), ("tools".to_string(), 2)]);
+
+        assert_eq!(
+            path_count_lines(&counts),
+            [
+                "stats_path_model=7".to_string(),
+                "stats_path_tools=2".to_string(),
+            ]
+        );
+        assert_eq!(
+            path_baseline_count_lines(&counts),
+            [
+                "baseline_stats_path_model=7".to_string(),
+                "baseline_stats_path_tools=2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn path_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([("model".to_string(), -3), ("tools".to_string(), 4)]);
+
+        assert_eq!(
+            path_delta_lines(&deltas),
+            [
+                "delta_path_model=-3".to_string(),
+                "delta_path_tools=4".to_string(),
             ]
         );
     }
