@@ -603,7 +603,11 @@ xagents-cli trace-search --path knowledge --outcome message_merged --sort recent
 
 `trace-search` 结果现在还会直接附带最小聚合统计：
 
+- `sessions`
 - `matched_sessions`
+- `total`
+- `offset`
+- `returned`
 - `stats.planner_rounds_consumed_total`
 - `stats.consuming_traces`
 - `stats.non_consuming_resumed_total`
