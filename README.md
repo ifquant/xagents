@@ -742,6 +742,8 @@ xagents-cli trace-search \
 - `delta_group_*`
 - `delta_bucket_*`
 
+其中 `baseline_stats.*` 会镜像当前窗口的主要 `stats_*` 口径，包括 `baseline_stats_status_answer_total` 和 `baseline_stats_status_answer_traces` 这类 status-answer 统计；`delta_*` 则只表达当前窗口相对 baseline 的差值。
+
 这些 delta 的含义是：
 
 - `current_window_count - baseline_window_count`
