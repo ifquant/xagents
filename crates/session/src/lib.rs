@@ -2380,6 +2380,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn storage_stem_accepts_only_valid_session_ids() {
+        assert_eq!(
+            FileSessionStore::session_id_from_storage_stem("session-123"),
+            Some(SessionId("session-123".to_string()))
+        );
+        assert_eq!(
+            FileSessionStore::session_id_from_storage_stem("session.v1"),
+            Some(SessionId("session.v1".to_string()))
+        );
+        assert!(FileSessionStore::session_id_from_storage_stem("../escape").is_none());
+        assert!(FileSessionStore::session_id_from_storage_stem("nested/path").is_none());
+        assert!(FileSessionStore::session_id_from_storage_stem("session?bad").is_none());
+        assert!(FileSessionStore::session_id_from_storage_stem(".").is_none());
+        assert!(FileSessionStore::session_id_from_storage_stem("..").is_none());
+        assert!(FileSessionStore::session_id_from_storage_stem("").is_none());
+    }
+
+    #[test]
+    fn numbered_state_files_require_20_digit_json_names() {
+        assert!(FileSessionStore::is_numbered_state_file(Path::new(
+            "00000000000000000042.json"
+        )));
+        assert!(FileSessionStore::is_numbered_state_file(Path::new(
+            "/tmp/snapshots/99999999999999999999.json"
+        )));
+
+        assert!(!FileSessionStore::is_numbered_state_file(Path::new(
+            "42.json"
+        )));
+        assert!(!FileSessionStore::is_numbered_state_file(Path::new(
+            "00000000000000000042.tmp"
+        )));
+        assert!(!FileSessionStore::is_numbered_state_file(Path::new(
+            "0000000000000000004x.json"
+        )));
+        assert!(!FileSessionStore::is_numbered_state_file(Path::new(
+            "000000000000000000042.json"
+        )));
+        assert!(!FileSessionStore::is_numbered_state_file(Path::new(
+            ".json"
+        )));
+    }
+
     #[tokio::test]
     async fn append_and_resume_round_trip() {
         let dir = tempdir().expect("tempdir");
