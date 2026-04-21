@@ -12,9 +12,9 @@ use xagents_runtime::{
 };
 use xagents_session::{
     FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceAggregateComparison,
-    PlanningTraceGroupBy, PlanningTraceNodeKind, PlanningTraceQuery, PlanningTraceQueryResult,
-    PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary, ResumeConfirmationSource,
-    SessionTraceSummary,
+    PlanningTraceAggregateStats, PlanningTraceGroupBy, PlanningTraceNodeKind, PlanningTraceQuery,
+    PlanningTraceQueryResult, PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary,
+    ResumeConfirmationSource, SessionTraceSummary,
 };
 use xagents_tools::BasicToolExecutor;
 
@@ -838,14 +838,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         "stats_non_consuming_resumed_traces={}",
         result.stats.non_consuming_resumed_traces
     );
-    println!(
-        "stats_status_answer_total={}",
-        result.stats.status_answer_total
-    );
-    println!(
-        "stats_status_answer_traces={}",
-        result.stats.status_answer_traces
-    );
+    for line in status_answer_lines(&result.stats) {
+        println!("{line}");
+    }
     println!(
         "stats_resumed_append_total={}",
         result.stats.resumed_append_total
@@ -1013,6 +1008,13 @@ fn baseline_status_answer_lines(comparison: &PlanningTraceAggregateComparison) -
             "baseline_stats_status_answer_traces={}",
             comparison.baseline_stats.status_answer_traces
         ),
+    ]
+}
+
+fn status_answer_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
+    [
+        format!("stats_status_answer_total={}", stats.status_answer_total),
+        format!("stats_status_answer_traces={}", stats.status_answer_traces),
     ]
 }
 
@@ -1492,6 +1494,21 @@ mod tests {
             [
                 "baseline_stats_status_answer_total=7".to_string(),
                 "baseline_stats_status_answer_traces=3".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn current_status_answer_output_lines_are_stable() {
+        let mut stats = empty_aggregate_stats();
+        stats.status_answer_total = 11;
+        stats.status_answer_traces = 5;
+
+        assert_eq!(
+            status_answer_lines(&stats),
+            [
+                "stats_status_answer_total=11".to_string(),
+                "stats_status_answer_traces=5".to_string(),
             ]
         );
     }
