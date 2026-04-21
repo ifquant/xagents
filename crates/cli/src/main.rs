@@ -868,11 +868,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in stop_aware_outcome_count_lines(&result.stats.stop_aware_outcome_counts) {
         println!("{line}");
     }
-    if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
-        println!("stats_bucket_size_ns={bucket_size_ns}");
-    }
-    if let Some(top_groups_limit) = result.stats.top_groups_limit {
-        println!("stats_top_groups_limit={top_groups_limit}");
+    for line in aggregate_option_lines(&result.stats) {
+        println!("{line}");
     }
     for line in path_count_lines(&result.stats.path_counts) {
         println!("{line}");
@@ -1365,6 +1362,17 @@ fn time_bucket_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
         .iter()
         .map(|(bucket, delta)| format!("delta_bucket_{bucket}={delta}"))
         .collect()
+}
+
+fn aggregate_option_lines(stats: &PlanningTraceAggregateStats) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(bucket_size_ns) = stats.bucket_size_ns {
+        lines.push(format!("stats_bucket_size_ns={bucket_size_ns}"));
+    }
+    if let Some(top_groups_limit) = stats.top_groups_limit {
+        lines.push(format!("stats_top_groups_limit={top_groups_limit}"));
+    }
+    lines
 }
 
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
@@ -2462,5 +2470,27 @@ mod tests {
                 "delta_bucket_2000-2999=5".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn aggregate_option_output_lines_are_stable() {
+        let mut stats = empty_aggregate_stats();
+        stats.bucket_size_ns = Some(60);
+        stats.top_groups_limit = Some(5);
+
+        assert_eq!(
+            aggregate_option_lines(&stats),
+            [
+                "stats_bucket_size_ns=60".to_string(),
+                "stats_top_groups_limit=5".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn aggregate_option_output_lines_skip_absent_options() {
+        let stats = empty_aggregate_stats();
+
+        assert!(aggregate_option_lines(&stats).is_empty());
     }
 }
