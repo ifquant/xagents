@@ -847,8 +847,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in plan_control_kind_count_lines(&result.stats.plan_control_kind_counts) {
         println!("{line}");
     }
-    for (reason, count) in &result.stats.resume_stop_reason_counts {
-        println!("stats_resume_stop_reason_{reason}={count}");
+    for line in resume_stop_reason_count_lines(&result.stats.resume_stop_reason_counts) {
+        println!("{line}");
     }
     for (reason, count) in &result.stats.dominant_resume_stop_reason_counts {
         println!("stats_dominant_resume_stop_reason_{reason}={count}");
@@ -909,8 +909,10 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         ) {
             println!("{line}");
         }
-        for (reason, count) in &comparison.baseline_stats.resume_stop_reason_counts {
-            println!("baseline_stats_resume_stop_reason_{reason}={count}");
+        for line in baseline_resume_stop_reason_count_lines(
+            &comparison.baseline_stats.resume_stop_reason_counts,
+        ) {
+            println!("{line}");
         }
         for (reason, count) in &comparison.baseline_stats.dominant_resume_stop_reason_counts {
             println!("baseline_stats_dominant_resume_stop_reason_{reason}={count}");
@@ -945,8 +947,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in plan_control_kind_delta_lines(&comparison.plan_control_kind_deltas) {
             println!("{line}");
         }
-        for (reason, delta) in &comparison.resume_stop_reason_deltas {
-            println!("delta_resume_stop_reason_{reason}={delta}");
+        for line in resume_stop_reason_delta_lines(&comparison.resume_stop_reason_deltas) {
+            println!("{line}");
         }
         for (reason, delta) in &comparison.dominant_resume_stop_reason_deltas {
             println!("delta_dominant_resume_stop_reason_{reason}={delta}");
@@ -1134,6 +1136,27 @@ fn plan_control_kind_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String
     deltas
         .iter()
         .map(|(kind, delta)| format!("delta_plan_control_kind_{kind}={delta}"))
+        .collect()
+}
+
+fn resume_stop_reason_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(reason, count)| format!("stats_resume_stop_reason_{reason}={count}"))
+        .collect()
+}
+
+fn baseline_resume_stop_reason_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(reason, count)| format!("baseline_stats_resume_stop_reason_{reason}={count}"))
+        .collect()
+}
+
+fn resume_stop_reason_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(reason, delta)| format!("delta_resume_stop_reason_{reason}={delta}"))
         .collect()
 }
 
@@ -1873,6 +1896,46 @@ mod tests {
             [
                 "delta_plan_control_kind_ResumedHistoryConfirmationFollowUp=-3".to_string(),
                 "delta_plan_control_kind_ResumedResumeConfirmationFollowUp=6".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_stop_reason_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([
+            ("HistoryBasedConfirmation".to_string(), 4),
+            ("RepeatedContinuationPreservingConfirmation".to_string(), 9),
+        ]);
+
+        assert_eq!(
+            resume_stop_reason_count_lines(&counts),
+            [
+                "stats_resume_stop_reason_HistoryBasedConfirmation=4".to_string(),
+                "stats_resume_stop_reason_RepeatedContinuationPreservingConfirmation=9".to_string(),
+            ]
+        );
+        assert_eq!(
+            baseline_resume_stop_reason_count_lines(&counts),
+            [
+                "baseline_stats_resume_stop_reason_HistoryBasedConfirmation=4".to_string(),
+                "baseline_stats_resume_stop_reason_RepeatedContinuationPreservingConfirmation=9"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_stop_reason_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([
+            ("HistoryBasedConfirmation".to_string(), -4),
+            ("RepeatedContinuationPreservingConfirmation".to_string(), 5),
+        ]);
+
+        assert_eq!(
+            resume_stop_reason_delta_lines(&deltas),
+            [
+                "delta_resume_stop_reason_HistoryBasedConfirmation=-4".to_string(),
+                "delta_resume_stop_reason_RepeatedContinuationPreservingConfirmation=5".to_string(),
             ]
         );
     }
