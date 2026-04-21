@@ -2689,6 +2689,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_accepts_legacy_delegation_result_without_critic_notes() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_step_id = TaskStepId("step-legacy".to_string());
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&serde_json::json!({
+                    "DelegationCompleted": {
+                        "trace_id": null,
+                        "task_step_id": task_step_id,
+                        "result": {
+                            "status": "Completed",
+                            "summary": "legacy delegated result",
+                            "produced_output": "legacy delegated result",
+                            "result_payload": {
+                                "kind": "SummaryText",
+                                "content": "legacy delegated result"
+                            },
+                            "merge_directive": null
+                        }
+                    }
+                }))
+                .expect("legacy delegation event json")
+            ),
+        )
+        .await
+        .expect("write legacy event");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events.len(), 1);
+        let ExecutionEvent::DelegationCompleted { result, .. } = &resumed.events[0] else {
+            panic!("expected delegation completion event");
+        };
+        assert_eq!(result.summary, "legacy delegated result");
+        assert!(result.critic_notes.is_empty());
+
+        let (_, event_name, summary) = describe_trace_event(&resumed.events[0]);
+        assert_eq!(event_name, "DelegationCompleted");
+        assert!(summary.contains("summary=legacy delegated result"));
+    }
+
+    #[tokio::test]
     async fn file_session_store_rejects_path_traversal_session_ids() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
