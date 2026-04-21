@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use xagents_core::{ToolCall, ToolError, ToolErrorKind, ToolPermissionLevel, ToolResult, ToolSpec};
 
@@ -20,7 +20,7 @@ pub trait ToolExecutor: Send + Sync {
 pub struct BasicToolExecutor;
 
 impl BasicToolExecutor {
-    async fn run_shell(&self, command: &str, working_dir: &PathBuf) -> Result<ToolResult> {
+    async fn run_shell(&self, command: &str, working_dir: &Path) -> Result<ToolResult> {
         let output = Command::new("sh")
             .arg("-lc")
             .arg(command)
@@ -55,7 +55,7 @@ impl BasicToolExecutor {
         }
     }
 
-    async fn run_filesystem(&self, arguments: &Value, working_dir: &PathBuf) -> Result<ToolResult> {
+    async fn run_filesystem(&self, arguments: &Value, working_dir: &Path) -> Result<ToolResult> {
         let action = arguments
             .get("action")
             .and_then(Value::as_str)
@@ -95,7 +95,7 @@ impl BasicToolExecutor {
         }
     }
 
-    async fn run_search(&self, arguments: &Value, working_dir: &PathBuf) -> Result<ToolResult> {
+    async fn run_search(&self, arguments: &Value, working_dir: &Path) -> Result<ToolResult> {
         let pattern = arguments
             .get("pattern")
             .and_then(Value::as_str)
