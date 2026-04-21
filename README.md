@@ -628,6 +628,8 @@ xagents-cli trace-search --path knowledge --outcome message_merged --sort recent
 - `stats.outcome_counts`
 - `stats.grouped_counts`
 - `stats.time_buckets`
+- `stats.bucket_size_ns`
+- `stats.top_groups_limit`
 
 CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定是否展开具体 trace。`plan_control_kind` 现在也已经进入 summary/query/aggregate 主路径，所以像 `FrontloadedFollowUp`、`DelegationStep`、`ResumedStatusFollowUp` 这类控制语义，不必再打开 trace detail 才能看见。
 
