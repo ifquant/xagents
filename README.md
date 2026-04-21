@@ -184,7 +184,8 @@ cargo run -p xagents-cli -- schema
 .xagents-state/
 ├── events/<session-id>.jsonl
 ├── compactions/<session-id>/<seq>.json
-└── snapshots/<session-id>/<seq>.json
+├── snapshots/<session-id>/<seq>.json
+└── trace-summaries/<session-id>.json
 ```
 
 `profiles/` 默认相对于当前工作目录解析。如果你在仓库外运行 CLI，需要显式传入：
