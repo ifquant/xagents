@@ -880,8 +880,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in outcome_count_lines(&result.stats.outcome_counts) {
         println!("{line}");
     }
-    for (group, count) in &result.stats.grouped_counts {
-        println!("stats_group_{group}={count}");
+    for line in grouped_count_lines(&result.stats.grouped_counts) {
+        println!("{line}");
     }
     for (bucket, count) in &result.stats.time_buckets {
         println!("stats_bucket_{bucket}={count}");
@@ -948,8 +948,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in outcome_baseline_count_lines(&comparison.baseline_stats.outcome_counts) {
             println!("{line}");
         }
-        for (group, count) in &comparison.baseline_stats.grouped_counts {
-            println!("baseline_stats_group_{group}={count}");
+        for line in grouped_baseline_count_lines(&comparison.baseline_stats.grouped_counts) {
+            println!("{line}");
         }
         for (bucket, count) in &comparison.baseline_stats.time_buckets {
             println!("baseline_stats_bucket_{bucket}={count}");
@@ -990,8 +990,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in outcome_delta_lines(&comparison.outcome_deltas) {
             println!("{line}");
         }
-        for (group, delta) in &comparison.grouped_deltas {
-            println!("delta_group_{group}={delta}");
+        for line in grouped_delta_lines(&comparison.grouped_deltas) {
+            println!("{line}");
         }
         for (bucket, delta) in &comparison.time_bucket_deltas {
             println!("delta_bucket_{bucket}={delta}");
@@ -1322,6 +1322,27 @@ fn outcome_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
     deltas
         .iter()
         .map(|(outcome, delta)| format!("delta_outcome_{outcome}={delta}"))
+        .collect()
+}
+
+fn grouped_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(group, count)| format!("stats_group_{group}={count}"))
+        .collect()
+}
+
+fn grouped_baseline_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(group, count)| format!("baseline_stats_group_{group}={count}"))
+        .collect()
+}
+
+fn grouped_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(group, delta)| format!("delta_group_{group}={delta}"))
         .collect()
 }
 
@@ -2346,6 +2367,45 @@ mod tests {
             [
                 "delta_outcome_message_merged=-2".to_string(),
                 "delta_outcome_status_answered=5".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([
+            ("path:model|outcome:message_merged".to_string(), 4),
+            ("path:tools|outcome:status_answered".to_string(), 2),
+        ]);
+
+        assert_eq!(
+            grouped_count_lines(&counts),
+            [
+                "stats_group_path:model|outcome:message_merged=4".to_string(),
+                "stats_group_path:tools|outcome:status_answered=2".to_string(),
+            ]
+        );
+        assert_eq!(
+            grouped_baseline_count_lines(&counts),
+            [
+                "baseline_stats_group_path:model|outcome:message_merged=4".to_string(),
+                "baseline_stats_group_path:tools|outcome:status_answered=2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([
+            ("path:model|outcome:message_merged".to_string(), -1),
+            ("path:tools|outcome:status_answered".to_string(), 3),
+        ]);
+
+        assert_eq!(
+            grouped_delta_lines(&deltas),
+            [
+                "delta_group_path:model|outcome:message_merged=-1".to_string(),
+                "delta_group_path:tools|outcome:status_answered=3".to_string(),
             ]
         );
     }
