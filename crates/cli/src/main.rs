@@ -841,8 +841,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in resumed_append_state_count_lines(&result.stats.resumed_append_state_counts) {
         println!("{line}");
     }
-    for (provenance, count) in &result.stats.resume_provenance_counts {
-        println!("stats_resume_provenance_{provenance}={count}");
+    for line in resume_provenance_count_lines(&result.stats.resume_provenance_counts) {
+        println!("{line}");
     }
     for (kind, count) in &result.stats.plan_control_kind_counts {
         println!("stats_plan_control_kind_{kind}={count}");
@@ -899,8 +899,10 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         ) {
             println!("{line}");
         }
-        for (provenance, count) in &comparison.baseline_stats.resume_provenance_counts {
-            println!("baseline_stats_resume_provenance_{provenance}={count}");
+        for line in baseline_resume_provenance_count_lines(
+            &comparison.baseline_stats.resume_provenance_counts,
+        ) {
+            println!("{line}");
         }
         for (kind, count) in &comparison.baseline_stats.plan_control_kind_counts {
             println!("baseline_stats_plan_control_kind_{kind}={count}");
@@ -935,8 +937,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for (bucket, count) in &comparison.baseline_stats.time_buckets {
             println!("baseline_stats_bucket_{bucket}={count}");
         }
-        for (provenance, delta) in &comparison.resume_provenance_deltas {
-            println!("delta_resume_provenance_{provenance}={delta}");
+        for line in resume_provenance_delta_lines(&comparison.resume_provenance_deltas) {
+            println!("{line}");
         }
         for (kind, delta) in &comparison.plan_control_kind_deltas {
             println!("delta_plan_control_kind_{kind}={delta}");
@@ -1088,6 +1090,27 @@ fn resumed_append_state_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<Str
     deltas
         .iter()
         .map(|(state, delta)| format!("delta_resumed_append_state_{state}={delta}"))
+        .collect()
+}
+
+fn resume_provenance_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(provenance, count)| format!("stats_resume_provenance_{provenance}={count}"))
+        .collect()
+}
+
+fn baseline_resume_provenance_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(provenance, count)| format!("baseline_stats_resume_provenance_{provenance}={count}"))
+        .collect()
+}
+
+fn resume_provenance_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(provenance, delta)| format!("delta_resume_provenance_{provenance}={delta}"))
         .collect()
 }
 
@@ -1749,6 +1772,45 @@ mod tests {
             [
                 "delta_resumed_append_state_multiple=-2".to_string(),
                 "delta_resumed_append_state_single=4".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_provenance_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([
+            ("explicit_continue".to_string(), 2),
+            ("low_budget_preplanned_wrap_up".to_string(), 7),
+        ]);
+
+        assert_eq!(
+            resume_provenance_count_lines(&counts),
+            [
+                "stats_resume_provenance_explicit_continue=2".to_string(),
+                "stats_resume_provenance_low_budget_preplanned_wrap_up=7".to_string(),
+            ]
+        );
+        assert_eq!(
+            baseline_resume_provenance_count_lines(&counts),
+            [
+                "baseline_stats_resume_provenance_explicit_continue=2".to_string(),
+                "baseline_stats_resume_provenance_low_budget_preplanned_wrap_up=7".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_provenance_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([
+            ("explicit_continue".to_string(), -1),
+            ("low_budget_preplanned_wrap_up".to_string(), 4),
+        ]);
+
+        assert_eq!(
+            resume_provenance_delta_lines(&deltas),
+            [
+                "delta_resume_provenance_explicit_continue=-1".to_string(),
+                "delta_resume_provenance_low_budget_preplanned_wrap_up=4".to_string(),
             ]
         );
     }
