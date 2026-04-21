@@ -2517,6 +2517,13 @@ mod tests {
     }
 
     #[test]
+    fn trace_preview_text_truncates_utf8_safely() {
+        let preview = preview_text(&format!("{}\nnext line", "界".repeat(121)));
+
+        assert_eq!(preview, format!("{}...", "界".repeat(120)));
+    }
+
+    #[test]
     fn storage_stem_accepts_only_valid_session_ids() {
         assert_eq!(
             FileSessionStore::session_id_from_storage_stem("session-123"),
