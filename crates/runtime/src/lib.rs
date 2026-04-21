@@ -767,6 +767,17 @@ impl AgentRuntime {
         CapabilityRegistry::with_builtins()
     }
 
+    fn validate_execution_profile(profile: &AgentProfile) -> Result<()> {
+        for tool in &profile.permission_policy.allowlist {
+            if !profile.tool_allowlist.contains(tool) {
+                return Err(anyhow!(
+                    "permission allowlist contains tool `{tool}` that is not enabled in tool_allowlist"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn can_spawn_child(profile: &AgentProfile, current_depth: u8) -> bool {
         current_depth < profile.budget.max_spawn_depth
@@ -3872,6 +3883,7 @@ impl AgentRuntime {
 
     #[instrument(skip(self, profile))]
     pub async fn start_task(&self, input: String, profile: AgentProfile) -> Result<SessionHandle> {
+        Self::validate_execution_profile(&profile)?;
         let session_id = SessionId::new();
         let task_id = TaskId::new();
         self.run_session(session_id, task_id, input, profile, Vec::new(), None, 0)
@@ -3885,6 +3897,7 @@ impl AgentRuntime {
         input: String,
         profile: AgentProfile,
     ) -> Result<SessionHandle> {
+        Self::validate_execution_profile(&profile)?;
         let record = self.session_store.resume(&session_id).await?;
         let context = record.resumed_context();
         let task_id = record
@@ -6215,6 +6228,51 @@ mod tests {
 
         assert_eq!(handle.state, ExecutionState::Failed);
         assert!(handle.final_output.contains("tool denied"));
+    }
+
+    #[tokio::test]
+    async fn runtime_rejects_permission_allowlist_tool_not_enabled_before_start() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.tool_allowlist.retain(|tool| tool != "shell");
+
+        let error = runtime
+            .start_task("shell:printf 'blocked\\n'".to_string(), profile)
+            .await
+            .expect_err("runtime should reject invalid profile before execution");
+
+        assert!(error.to_string().contains(
+            "permission allowlist contains tool `shell` that is not enabled in tool_allowlist"
+        ));
+    }
+
+    #[tokio::test]
+    async fn runtime_rejects_permission_allowlist_tool_not_enabled_before_continue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let handle = runtime
+            .start_task(
+                "shell:printf 'initial\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+        let mut profile = shell_auto_approved_profile();
+        profile.tool_allowlist.retain(|tool| tool != "shell");
+
+        let error = runtime
+            .continue_session(
+                handle.session_id,
+                "shell:printf 'blocked\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect_err("runtime should reject invalid profile before resume");
+
+        assert!(error.to_string().contains(
+            "permission allowlist contains tool `shell` that is not enabled in tool_allowlist"
+        ));
     }
 
     #[tokio::test]

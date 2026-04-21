@@ -460,7 +460,7 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 这些 profile 字段把“agent 如何装配”从代码硬编码提升成外部配置入口，为后续领域 agent 扩展做准备。
 
-profile 校验会要求 `permission_policy.allowlist` 是 `tool_allowlist` 的子集。换句话说，一个工具必须先被 profile 启用，才允许进入自动批准集合；否则启动前的能力校验会直接报错，而不是等到执行时才被 permission gate 拒绝。
+profile 校验会要求 `permission_policy.allowlist` 是 `tool_allowlist` 的子集。换句话说，一个工具必须先被 profile 启用，才允许进入自动批准集合；否则启动前的能力校验会直接报错，而不是等到执行时才被 permission gate 拒绝。这个约束同时在 CLI profile 构建阶段和 `AgentRuntime::start_task(...)` / `continue_session(...)` 执行入口生效，避免库调用方绕过 CLI 校验。
 
 `sub_agent_policy` 当前控制：
 
