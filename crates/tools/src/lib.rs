@@ -291,6 +291,29 @@ mod tests {
         assert!(!shell.auto_allowed);
     }
 
+    #[test]
+    fn tool_specs_only_mark_readonly_tools_auto_allowed() {
+        let executor = BasicToolExecutor;
+        let specs = executor.specs();
+
+        for spec in specs {
+            match spec.permission {
+                ToolPermissionLevel::ReadOnly => {
+                    assert!(spec.auto_allowed, "{} should be auto-allowed", spec.name);
+                }
+                ToolPermissionLevel::Execute
+                | ToolPermissionLevel::Write
+                | ToolPermissionLevel::Network => {
+                    assert!(
+                        !spec.auto_allowed,
+                        "{} must not be auto-allowed for {:?}",
+                        spec.name, spec.permission
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn shell_runs_from_canonical_working_directory() {
         let dir = tempdir().expect("tempdir");

@@ -9955,10 +9955,19 @@ mod tests {
     #[test]
     fn capability_registry_validates_builtin_profiles() {
         let registry = CapabilityRegistry::with_builtins();
+        let checked_in_coding_profile: AgentProfile =
+            serde_json::from_str(include_str!("../../../profiles/coding-default.json"))
+                .expect("load checked-in coding profile");
 
         registry
+            .validate_profile(&AgentProfile::coding_default())
+            .expect("default coding profile should validate");
+        registry
+            .validate_profile(&checked_in_coding_profile)
+            .expect("checked-in coding profile should validate");
+        registry
             .validate_profile(&shell_auto_approved_profile())
-            .expect("coding profile should validate");
+            .expect("explicit shell test profile should validate");
         registry
             .validate_profile(&AgentProfile::blank_domain("domain-blank"))
             .expect("domain profile should validate");
