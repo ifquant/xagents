@@ -52,6 +52,21 @@ impl BasicToolExecutor {
             })
     }
 
+    fn required_non_empty_string_argument<'a>(
+        arguments: &'a Value,
+        tool_name: &str,
+        argument_name: &str,
+    ) -> Result<&'a str, ToolResult> {
+        let value = Self::required_string_argument(arguments, tool_name, argument_name)?;
+        if value.is_empty() {
+            Err(Self::validation_error(format!(
+                "{tool_name} tool requires a non-empty `{argument_name}` argument"
+            )))
+        } else {
+            Ok(value)
+        }
+    }
+
     async fn canonical_workspace_root(&self, working_dir: &Path) -> Result<PathBuf> {
         let root = tokio::fs::canonicalize(working_dir)
             .await
@@ -127,7 +142,7 @@ impl BasicToolExecutor {
             Ok(action) => action,
             Err(error) => return Ok(error),
         };
-        let path = match Self::required_string_argument(arguments, "filesystem", "path") {
+        let path = match Self::required_non_empty_string_argument(arguments, "filesystem", "path") {
             Ok(path) => path,
             Err(error) => return Ok(error),
         };
@@ -166,16 +181,12 @@ impl BasicToolExecutor {
     }
 
     async fn run_search(&self, arguments: &Value, working_dir: &Path) -> Result<ToolResult> {
-        let pattern = match Self::required_string_argument(arguments, "search", "pattern") {
+        let pattern = match Self::required_non_empty_string_argument(arguments, "search", "pattern")
+        {
             Ok(pattern) => pattern,
             Err(error) => return Ok(error),
         };
-        if pattern.is_empty() {
-            return Ok(Self::validation_error(
-                "search tool requires a non-empty `pattern` argument",
-            ));
-        }
-        let path = match Self::required_string_argument(arguments, "search", "path") {
+        let path = match Self::required_non_empty_string_argument(arguments, "search", "path") {
             Ok(path) => path,
             Err(error) => return Ok(error),
         };
@@ -533,6 +544,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filesystem_rejects_empty_path_argument() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "filesystem".to_string(),
+            arguments: json!({ "action": "list", "path": "" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(!result.success);
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("non-empty `path`"));
+    }
+
+    #[tokio::test]
     async fn filesystem_rejects_paths_outside_working_dir() {
         let dir = tempdir().expect("tempdir");
         let outside = tempdir().expect("outside tempdir");
@@ -687,6 +725,33 @@ mod tests {
                 ToolErrorKind::Validation
             );
         }
+    }
+
+    #[tokio::test]
+    async fn search_rejects_empty_path_argument() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "search".to_string(),
+            arguments: json!({ "pattern": "needle", "path": "" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(!result.success);
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("non-empty `path`"));
     }
 
     #[tokio::test]
