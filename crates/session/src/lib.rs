@@ -1163,6 +1163,12 @@ impl FileSessionStore {
             .join(format!("{key}.json")))
     }
 
+    fn session_id_from_storage_stem(stem: &str) -> Option<SessionId> {
+        let session_id = SessionId(stem.to_string());
+        Self::session_storage_key(&session_id).ok()?;
+        Some(session_id)
+    }
+
     async fn load_trace_summary_index(
         &self,
         session_id: &SessionId,
@@ -1250,8 +1256,12 @@ impl FileSessionStore {
                 if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
                     continue;
                 }
-                if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                    session_ids.insert(stem.to_string(), SessionId(stem.to_string()));
+                if let Some(session_id) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(Self::session_id_from_storage_stem)
+                {
+                    session_ids.insert(session_id.0.clone(), session_id);
                 }
             }
         }
@@ -1264,8 +1274,12 @@ impl FileSessionStore {
                 if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                     continue;
                 }
-                if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
-                    session_ids.insert(stem.to_string(), SessionId(stem.to_string()));
+                if let Some(session_id) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(Self::session_id_from_storage_stem)
+                {
+                    session_ids.insert(session_id.0.clone(), session_id);
                 }
             }
         }
@@ -2440,6 +2454,34 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.path().join("escape.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn file_session_store_ignores_invalid_session_ids_from_indexes() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let valid_session_id = SessionId("valid-session".to_string());
+
+        let events_dir = dir.path().join("events");
+        let summaries_dir = dir.path().join("trace-summaries");
+        fs::create_dir_all(&events_dir).await.expect("events dir");
+        fs::create_dir_all(&summaries_dir)
+            .await
+            .expect("summaries dir");
+        fs::write(events_dir.join("valid-session.jsonl"), "")
+            .await
+            .expect("valid events");
+        fs::write(events_dir.join("bad$name.jsonl"), "")
+            .await
+            .expect("invalid events");
+        fs::write(summaries_dir.join("also$bad.json"), "[]")
+            .await
+            .expect("invalid summaries");
+
+        assert_eq!(
+            store.list_session_ids().await.expect("session ids"),
+            vec![valid_session_id]
+        );
     }
 
     #[test]
