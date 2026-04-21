@@ -429,6 +429,10 @@ pub struct ExternalObservationRequest {
 pub struct ToolFailureObservation {
     pub originating_request: String,
     pub failure_kind: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub error_kind: Option<ToolErrorKind>,
     pub error_message: String,
 }
 
@@ -1149,12 +1153,28 @@ mod tests {
         let observation = ToolFailureObservation {
             originating_request: "inspect workspace".to_string(),
             failure_kind: "tool".to_string(),
+            tool_name: Some("shell".to_string()),
+            error_kind: Some(ToolErrorKind::ExecutionFailed),
             error_message: "tool execution failed: denied".to_string(),
         };
 
         let json = serde_json::to_string(&observation).expect("serialize");
         let decoded: ToolFailureObservation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn legacy_tool_failure_observation_defaults_typed_fields() {
+        let decoded: ToolFailureObservation = serde_json::from_str(
+            r#"{"originating_request":"inspect workspace","failure_kind":"tool","error_message":"tool execution failed: denied"}"#,
+        )
+        .expect("deserialize legacy observation");
+
+        assert_eq!(decoded.originating_request, "inspect workspace");
+        assert_eq!(decoded.failure_kind, "tool");
+        assert_eq!(decoded.tool_name, None);
+        assert_eq!(decoded.error_kind, None);
+        assert_eq!(decoded.error_message, "tool execution failed: denied");
     }
 
     #[test]

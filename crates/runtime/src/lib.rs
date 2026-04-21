@@ -3152,11 +3152,15 @@ impl AgentRuntime {
     fn tool_failure_observation(
         originating_request: &str,
         failure_kind: &str,
+        tool_name: Option<&str>,
+        error_kind: Option<&ToolErrorKind>,
         error_message: &str,
     ) -> ToolFailureObservation {
         ToolFailureObservation {
             originating_request: originating_request.to_string(),
             failure_kind: failure_kind.to_string(),
+            tool_name: tool_name.map(ToString::to_string),
+            error_kind: error_kind.cloned(),
             error_message: error_message.to_string(),
         }
     }
@@ -4938,6 +4942,8 @@ impl AgentRuntime {
                             observation: Self::tool_failure_observation(
                                 &worker_source_request,
                                 "brain",
+                                None,
+                                None,
                                 &final_output,
                             ),
                         },
@@ -5094,6 +5100,7 @@ impl AgentRuntime {
             tool_calls_used += 1;
 
             let mut should_continue = false;
+            let mut failed_error_kind: Option<ToolErrorKind> = None;
             let failed = match execution_result {
                 Ok(Ok(tool_result)) if tool_result.success => {
                     if let Some(stdout) = tool_result
@@ -5207,6 +5214,7 @@ impl AgentRuntime {
                         kind: ToolErrorKind::ExecutionFailed,
                         message: "tool failed without explicit error".to_string(),
                     });
+                    failed_error_kind = Some(error.kind.clone());
                     last_state = self
                         .persist_event(
                             &session_id,
@@ -5244,6 +5252,7 @@ impl AgentRuntime {
                         kind: ToolErrorKind::ExecutionFailed,
                         message: error.to_string(),
                     };
+                    failed_error_kind = Some(error.kind.clone());
                     last_state = self
                         .persist_event(
                             &session_id,
@@ -5277,6 +5286,7 @@ impl AgentRuntime {
                     true
                 }
                 Err(_) => {
+                    failed_error_kind = Some(ToolErrorKind::Timeout);
                     Self::mark_active_queue_step_status(
                         &mut active_queue,
                         current_task_step_id.as_ref(),
@@ -5327,6 +5337,8 @@ impl AgentRuntime {
                         observation: Self::tool_failure_observation(
                             &worker_source_request,
                             "tool",
+                            Some(&tool_call.tool_name),
+                            failed_error_kind.as_ref(),
                             &final_output,
                         ),
                     },
@@ -10243,6 +10255,22 @@ mod tests {
                 if instruction == "shell:printf 'tool failure recovery\\n'"
                     && reason.contains("replan after tool failure")
         )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { request, .. }
+                if serde_json::from_str::<PlannerContextPacket>(request)
+                    .ok()
+                    .is_some_and(|packet| {
+                        matches!(
+                            packet.observation,
+                            PlannerObservation::ToolFailure(ToolFailureObservation {
+                                tool_name: Some(ref tool_name),
+                                error_kind: Some(ToolErrorKind::ExecutionFailed),
+                                ..
+                            }) if tool_name == "shell"
+                        )
+                    })
+        )));
     }
 
     #[tokio::test]
@@ -10432,6 +10460,8 @@ mod tests {
                 &serde_json::to_string(&ToolFailureObservation {
                     originating_request: "summarize the workspace".to_string(),
                     failure_kind: "tool".to_string(),
+                    tool_name: Some("shell".to_string()),
+                    error_kind: Some(ToolErrorKind::ExecutionFailed),
                     error_message: "tool execution failed: denied".to_string(),
                 })
                 .expect("serialize observation"),

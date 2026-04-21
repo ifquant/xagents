@@ -1634,6 +1634,7 @@ impl NullBrainProvider {
 #[cfg(test)]
 mod tests {
     use super::{BrainBindingKind, BrainRegistry, NullBrainProvider};
+    use xagents_core::ToolErrorKind;
     use xagents_core::{
         AgentProfile, ControlPlaneBudgetSnapshot, CriticReviewObservation, DelegationObservation,
         ExternalObservationRequest, PermissionDeniedObservation, PlanControlKind,
@@ -1759,6 +1760,8 @@ mod tests {
             &serde_json::to_string(&ToolFailureObservation {
                 originating_request: "inspect workspace".to_string(),
                 failure_kind: "tool".to_string(),
+                tool_name: Some("shell".to_string()),
+                error_kind: Some(ToolErrorKind::ExecutionFailed),
                 error_message: "tool execution failed: denied".to_string(),
             })
             .expect("serialize observation"),

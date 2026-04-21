@@ -967,8 +967,16 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&result.result_summary)
         ),
         PlannerObservation::ToolFailure(failure) => format!(
-            "tool_failure kind={} request={} error={}",
+            "tool_failure kind={} tool={} error_kind={} request={} error={}",
             failure.failure_kind,
+            preview_option(failure.tool_name.as_deref()),
+            preview_option(
+                failure
+                    .error_kind
+                    .as_ref()
+                    .map(|kind| format!("{kind:?}"))
+                    .as_deref()
+            ),
             preview_text(&failure.originating_request),
             preview_text(&failure.error_message)
         ),
