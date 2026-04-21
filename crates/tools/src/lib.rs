@@ -338,7 +338,11 @@ impl ToolExecutor for BasicToolExecutor {
                 permission: ToolPermissionLevel::ReadOnly,
                 auto_allowed: true,
                 streaming: false,
-                error_kinds: vec![ToolErrorKind::Validation, ToolErrorKind::ExecutionFailed],
+                error_kinds: vec![
+                    ToolErrorKind::Validation,
+                    ToolErrorKind::ExecutionFailed,
+                    ToolErrorKind::Timeout,
+                ],
             },
             ToolSpec {
                 name: "search".to_string(),
@@ -354,7 +358,11 @@ impl ToolExecutor for BasicToolExecutor {
                 permission: ToolPermissionLevel::ReadOnly,
                 auto_allowed: true,
                 streaming: false,
-                error_kinds: vec![ToolErrorKind::Validation, ToolErrorKind::ExecutionFailed],
+                error_kinds: vec![
+                    ToolErrorKind::Validation,
+                    ToolErrorKind::ExecutionFailed,
+                    ToolErrorKind::Timeout,
+                ],
             },
             ToolSpec {
                 name: "web".to_string(),
@@ -426,6 +434,7 @@ mod tests {
         let shell = find_spec("shell");
         assert_eq!(shell.input_schema["properties"]["command"]["minLength"], 1);
         assert!(shell.error_kinds.contains(&ToolErrorKind::Validation));
+        assert!(shell.error_kinds.contains(&ToolErrorKind::Timeout));
 
         let filesystem = find_spec("filesystem");
         assert_eq!(
@@ -437,11 +446,13 @@ mod tests {
             json!(["read", "list"])
         );
         assert!(filesystem.error_kinds.contains(&ToolErrorKind::Validation));
+        assert!(filesystem.error_kinds.contains(&ToolErrorKind::Timeout));
 
         let search = find_spec("search");
         assert_eq!(search.input_schema["properties"]["pattern"]["minLength"], 1);
         assert_eq!(search.input_schema["properties"]["path"]["minLength"], 1);
         assert!(search.error_kinds.contains(&ToolErrorKind::Validation));
+        assert!(search.error_kinds.contains(&ToolErrorKind::Timeout));
     }
 
     #[tokio::test]
