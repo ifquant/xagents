@@ -449,6 +449,8 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 - 失败后是否需要 critic 介入
 - 一个任务最多允许产生多少个子 agent
 - resumed coordinator 默认使用哪种 `planner_router_binding`
+- planner / critic 分别使用哪个 model-capable binding
+- planner / critic 各自的 timeout 和 budget
 
 当前内置 router 选择有：
 
