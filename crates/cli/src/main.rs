@@ -592,7 +592,9 @@ async fn main() -> Result<()> {
                     offset,
                     limit,
                 });
-                println!("session_id={}", record.session_id.0);
+                for line in trace_list_session_header_lines(&record.session_id) {
+                    println!("{line}");
+                }
                 print_trace_query_result(&result);
                 for trace in result.traces {
                     print_trace_summary(&trace);
@@ -723,6 +725,10 @@ fn session_handle_lines(
         format!("state={state:?}"),
         final_output.to_string(),
     ]
+}
+
+fn trace_list_session_header_lines(session_id: &SessionId) -> [String; 1] {
+    [format!("session_id={}", session_id.0)]
 }
 
 fn resumed_session_lines(record: &SessionRecord, context: &ResumedContext) -> Vec<String> {
@@ -1738,6 +1744,14 @@ mod tests {
                 "state=Completed".to_string(),
                 "final answer".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn trace_list_session_header_output_lines_are_stable() {
+        assert_eq!(
+            trace_list_session_header_lines(&SessionId("session-1".to_string())),
+            ["session_id=session-1".to_string()]
         );
     }
 
