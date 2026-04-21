@@ -203,6 +203,8 @@ cargo run -p xagents-cli -- schema
 
 state store 不会把符号链接当作普通 state 文件或目录处理；如果写入目标已经是 symlink、目录或其他非普通文件，写入会失败，避免 state 目录内的占位文件把读写带到目录外。
 
+state store 还会在读写入口校验 state 根目录本身：缺失的 state dir 在读取时按空状态处理，在写入时自动创建；但如果 state root 已经是 symlink 或普通文件，会直接报错，而不是跟随到别的目录。
+
 如果 `events/`、`trace-summaries/`、`snapshots/<session-id>` 或 `compactions/<session-id>` 这些本应是目录的路径被普通文件占用，读取侧会把它们当成空目录处理，而不是让全局 `trace-search` 或 `resume` 直接失败。
 
 `events/<session-id>.jsonl` 如果缺失或该路径不是普通文件，`resume` 会按空事件流处理；这让目录占位这类不完整本地状态不会阻断一次空恢复。`trace-summaries/<session-id>.json` 是可重建的派生缓存。如果这个文件缺失、是旧格式、JSON 损坏，或者该路径不是普通文件，`resume` / `trace-search` 会回退到 events JSONL 重建 trace summary。相比之下，snapshot、compaction 是恢复语义的一部分；合法状态文件本身损坏时仍会暴露错误。

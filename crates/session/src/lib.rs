@@ -1238,6 +1238,19 @@ impl FileSessionStore {
         }
     }
 
+    async fn ensure_base_dir_for_write(&self) -> Result<()> {
+        Self::ensure_directory(&self.base_dir).await
+    }
+
+    async fn ensure_base_dir_for_read(&self) -> Result<bool> {
+        match fs::symlink_metadata(&self.base_dir).await {
+            Ok(metadata) if metadata.is_dir() => Ok(true),
+            Ok(_) => bail!("state root is not a directory: {}", self.base_dir.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn load_trace_summary_index(
         &self,
         session_id: &SessionId,
@@ -1319,6 +1332,10 @@ impl FileSessionStore {
     }
 
     pub async fn list_session_ids(&self) -> Result<Vec<SessionId>> {
+        if !self.ensure_base_dir_for_read().await? {
+            return Ok(Vec::new());
+        }
+
         let mut session_ids = BTreeMap::<String, SessionId>::new();
 
         let events_dir = self.base_dir.join("events");
@@ -1492,6 +1509,7 @@ impl FileSessionStore {
 #[async_trait]
 impl SessionStore for FileSessionStore {
     async fn append(&self, session_id: &SessionId, event: &ExecutionEvent) -> Result<()> {
+        self.ensure_base_dir_for_write().await?;
         let path = self.events_path(session_id)?;
         Self::ensure_parent(&path).await?;
         Self::ensure_regular_file_or_missing(&path).await?;
@@ -1508,6 +1526,7 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn snapshot(&self, snapshot: &SessionSnapshot) -> Result<()> {
+        self.ensure_base_dir_for_write().await?;
         let dir = self.snapshots_dir(&snapshot.session_id)?;
         Self::ensure_directory(&dir).await?;
         let path = dir.join(format!("{:020}.json", snapshot.seq));
@@ -1518,6 +1537,7 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn write_compaction(&self, compaction: &SessionCompaction) -> Result<()> {
+        self.ensure_base_dir_for_write().await?;
         let dir = self.compactions_dir(&compaction.session_id)?;
         Self::ensure_directory(&dir).await?;
         let path = dir.join(format!("{:020}.json", compaction.seq));
@@ -1528,9 +1548,10 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn resume(&self, session_id: &SessionId) -> Result<SessionRecord> {
+        let base_dir_exists = self.ensure_base_dir_for_read().await?;
         let events_path = self.events_path(session_id)?;
         let mut events = Vec::new();
-        if Self::is_regular_file(&events_path).await? {
+        if base_dir_exists && Self::is_regular_file(&events_path).await? {
             let content = fs::read_to_string(&events_path).await?;
             for line in content.lines().filter(|line| !line.trim().is_empty()) {
                 events.push(serde_json::from_str::<ExecutionEvent>(line)?);
@@ -2660,6 +2681,46 @@ mod tests {
                 .expect("outside file"),
             "outside"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_session_store_rejects_symlink_state_root() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let state_link = dir.path().join("state-link");
+        std::os::unix::fs::symlink(outside.path(), &state_link).expect("state root symlink");
+        let store = FileSessionStore::new(&state_link);
+        let session_id = SessionId("safe-session".to_string());
+        let event = ExecutionEvent::SessionStarted {
+            session_id: session_id.clone(),
+            task_id: TaskId::new(),
+            input: "test".to_string(),
+        };
+
+        assert!(store.append(&session_id, &event).await.is_err());
+        assert!(store.resume(&session_id).await.is_err());
+        assert!(store.list_session_ids().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn file_session_store_rejects_file_state_root() {
+        let dir = tempdir().expect("tempdir");
+        let state_file = dir.path().join("state-file");
+        fs::write(&state_file, "not a directory")
+            .await
+            .expect("state file");
+        let store = FileSessionStore::new(&state_file);
+        let session_id = SessionId("safe-session".to_string());
+        let event = ExecutionEvent::SessionStarted {
+            session_id: session_id.clone(),
+            task_id: TaskId::new(),
+            input: "test".to_string(),
+        };
+
+        assert!(store.append(&session_id, &event).await.is_err());
+        assert!(store.resume(&session_id).await.is_err());
+        assert!(store.list_session_ids().await.is_err());
     }
 
     #[tokio::test]
