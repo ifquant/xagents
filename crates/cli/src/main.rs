@@ -736,14 +736,8 @@ fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfi
 }
 
 fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
-    let nodes = trace.nodes();
-    for line in raw_trace_header_lines(trace, nodes.len()) {
+    for line in raw_trace_lines(trace) {
         println!("{line}");
-    }
-    for node in nodes {
-        for line in raw_trace_node_lines(node.index, node.kind, node.event_name, &node.summary) {
-            println!("{line}");
-        }
     }
     Ok(())
 }
@@ -1393,6 +1387,20 @@ fn raw_trace_node_lines(
     ]
 }
 
+fn raw_trace_lines(trace: &PlanningTraceRecord) -> Vec<String> {
+    let nodes = trace.nodes();
+    let mut lines = Vec::from(raw_trace_header_lines(trace, nodes.len()));
+    for node in nodes {
+        lines.extend(raw_trace_node_lines(
+            node.index,
+            node.kind,
+            node.event_name,
+            &node.summary,
+        ));
+    }
+    lines
+}
+
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
     for line in session_trace_summary_lines(trace) {
         println!("{line}");
@@ -1596,7 +1604,7 @@ impl From<CliPlanControlKind> for PlanControlKind {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use xagents_core::ResumeConfirmationPattern;
+    use xagents_core::{ExecutionEvent, ResumeConfirmationPattern};
     use xagents_session::PlanningTraceAggregateStats;
 
     fn empty_aggregate_stats() -> PlanningTraceAggregateStats {
@@ -2897,6 +2905,30 @@ mod tests {
                 "node[2].kind=plan".to_string(),
                 "node[2].event=PlannerDecisionRecorded".to_string(),
                 "node[2].summary=planner selected resumed confirmation".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_trace_output_lines_are_stable() {
+        let trace = PlanningTraceRecord {
+            trace_id: PlanningTraceId("raw-trace-1".to_string()),
+            events: vec![ExecutionEvent::MessageMerged {
+                trace_id: Some(PlanningTraceId("raw-trace-1".to_string())),
+                task_step_id: None,
+                content: "merged output".to_string(),
+            }],
+        };
+
+        assert_eq!(
+            raw_trace_lines(&trace),
+            [
+                "trace_id=raw-trace-1".to_string(),
+                "events=1".to_string(),
+                "nodes=1".to_string(),
+                "node[0].kind=merge".to_string(),
+                "node[0].event=MessageMerged".to_string(),
+                "node[0].summary=merged output".to_string(),
             ]
         );
     }
