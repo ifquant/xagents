@@ -1169,8 +1169,14 @@ impl FileSessionStore {
         Some(session_id)
     }
 
-    fn is_json_file(path: &Path) -> bool {
+    fn is_numbered_state_file(path: &Path) -> bool {
         path.extension().and_then(|ext| ext.to_str()) == Some("json")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem.len() == 20 && stem.bytes().all(|byte| byte.is_ascii_digit())
+                })
     }
 
     async fn load_trace_summary_index(
@@ -1468,7 +1474,7 @@ impl SessionStore for FileSessionStore {
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
-                if !Self::is_json_file(&path) {
+                if !Self::is_numbered_state_file(&path) {
                     continue;
                 }
                 if latest
@@ -1495,7 +1501,7 @@ impl SessionStore for FileSessionStore {
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
-                if !Self::is_json_file(&path) {
+                if !Self::is_numbered_state_file(&path) {
                     continue;
                 }
                 if latest
@@ -2498,7 +2504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_ignores_non_json_snapshot_and_compaction_files() {
+    async fn resume_ignores_non_state_snapshot_and_compaction_files() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
         let session_id = SessionId::new();
@@ -2539,6 +2545,15 @@ mod tests {
         .expect("write snapshot tmp");
         fs::write(
             store
+                .snapshots_dir(&session_id)
+                .expect("snapshot dir")
+                .join("latest.json"),
+            "not a numbered snapshot",
+        )
+        .await
+        .expect("write snapshot sidecar");
+        fs::write(
+            store
                 .compactions_dir(&session_id)
                 .expect("compaction dir")
                 .join("99999999999999999999.tmp"),
@@ -2546,6 +2561,15 @@ mod tests {
         )
         .await
         .expect("write compaction tmp");
+        fs::write(
+            store
+                .compactions_dir(&session_id)
+                .expect("compaction dir")
+                .join("latest.json"),
+            "not a numbered compaction",
+        )
+        .await
+        .expect("write compaction sidecar");
 
         let resumed = store.resume(&session_id).await.expect("resume");
         assert_eq!(
