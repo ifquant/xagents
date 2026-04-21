@@ -635,11 +635,7 @@ impl AgentProfile {
             timeout_secs: 5,
             result_schema: "text/plain".to_string(),
             permission_policy: PermissionPolicy {
-                allowlist: vec![
-                    "shell".to_string(),
-                    "filesystem".to_string(),
-                    "search".to_string(),
-                ],
+                allowlist: vec!["filesystem".to_string(), "search".to_string()],
                 auto_allow: true,
             },
         }
@@ -1066,6 +1062,19 @@ mod tests {
         let profile: AgentProfile =
             serde_json::from_str(include_str!("../../../profiles/coding-default.json"))
                 .expect("load checked-in coding profile");
+
+        assert!(profile.tool_allowlist.contains(&"shell".to_string()));
+        assert!(
+            !profile
+                .permission_policy
+                .allowlist
+                .contains(&"shell".to_string())
+        );
+    }
+
+    #[test]
+    fn coding_default_constructor_does_not_auto_approve_shell() {
+        let profile = AgentProfile::coding_default();
 
         assert!(profile.tool_allowlist.contains(&"shell".to_string()));
         assert!(

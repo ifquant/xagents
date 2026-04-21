@@ -1,7 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 use xagents_core::{ToolCall, ToolError, ToolErrorKind, ToolPermissionLevel, ToolResult, ToolSpec};
 
@@ -20,6 +20,30 @@ pub trait ToolExecutor: Send + Sync {
 pub struct BasicToolExecutor;
 
 impl BasicToolExecutor {
+    async fn resolve_workspace_path(&self, path: &str, working_dir: &Path) -> Result<PathBuf> {
+        let requested = Path::new(path);
+        if requested.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            bail!("tool path must stay within the working directory: {path}");
+        }
+
+        let root = tokio::fs::canonicalize(working_dir)
+            .await
+            .context("canonicalize tool working directory")?;
+        let full_path = root.join(requested);
+        let canonical = tokio::fs::canonicalize(&full_path)
+            .await
+            .with_context(|| format!("canonicalize tool path: {path}"))?;
+        if !canonical.starts_with(&root) {
+            bail!("tool path must stay within the working directory: {path}");
+        }
+        Ok(canonical)
+    }
+
     async fn run_shell(&self, command: &str, working_dir: &Path) -> Result<ToolResult> {
         let output = Command::new("sh")
             .arg("-lc")
@@ -61,7 +85,7 @@ impl BasicToolExecutor {
             .and_then(Value::as_str)
             .unwrap_or("read");
         let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
-        let full_path = working_dir.join(path);
+        let full_path = self.resolve_workspace_path(path, working_dir).await?;
         match action {
             "read" => {
                 let content = tokio::fs::read_to_string(&full_path).await?;
@@ -101,6 +125,7 @@ impl BasicToolExecutor {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+        self.resolve_workspace_path(path, working_dir).await?;
         let output = match Command::new("rg")
             .arg("--line-number")
             .arg("--color")
@@ -257,5 +282,93 @@ mod tests {
 
         assert!(result.success);
         assert_eq!(result.output["content"], "hello");
+    }
+
+    #[tokio::test]
+    async fn filesystem_rejects_paths_outside_working_dir() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("secret.txt");
+        tokio::fs::write(&outside_file, "secret")
+            .await
+            .expect("write outside file");
+
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "filesystem".to_string(),
+            arguments: json!({ "action": "read", "path": "../secret.txt" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_rejects_symlink_escape_from_working_dir() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("secret.txt");
+        tokio::fs::write(&outside_file, "secret")
+            .await
+            .expect("write outside file");
+        std::os::unix::fs::symlink(&outside_file, dir.path().join("secret-link")).expect("symlink");
+
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "filesystem".to_string(),
+            arguments: json!({ "action": "read", "path": "secret-link" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn search_rejects_absolute_paths_outside_working_dir() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "search".to_string(),
+            arguments: json!({
+                "pattern": "secret",
+                "path": outside.path().to_string_lossy().to_string()
+            }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
     }
 }

@@ -5500,6 +5500,25 @@ mod tests {
     struct DirectiveActionProvider;
     struct DirectiveKnowledgeProvider;
 
+    fn shell_auto_approved_profile() -> AgentProfile {
+        let mut profile = AgentProfile::coding_default();
+        if !profile.tool_allowlist.contains(&"shell".to_string()) {
+            profile.tool_allowlist.push("shell".to_string());
+        }
+        if !profile
+            .permission_policy
+            .allowlist
+            .contains(&"shell".to_string())
+        {
+            profile
+                .permission_policy
+                .allowlist
+                .push("shell".to_string());
+        }
+        profile.permission_policy.auto_allow = true;
+        profile
+    }
+
     fn test_artifact(
         path: PlannedExecutionPath,
         instruction: Option<String>,
@@ -6082,7 +6101,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "shell:printf 'hello runtime\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -6108,7 +6127,7 @@ mod tests {
     async fn permission_denial_fails_the_task() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.tool_allowlist = vec!["filesystem".to_string()];
         profile.permission_policy.allowlist = vec!["filesystem".to_string()];
 
@@ -6125,7 +6144,7 @@ mod tests {
     async fn budget_exhaustion_is_reported() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.budget.max_tool_calls = 0;
 
         let handle = runtime
@@ -6141,7 +6160,7 @@ mod tests {
     async fn spawn_depth_limit_is_enforced() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.budget.max_spawn_depth = 0;
 
         let handle = runtime
@@ -6157,7 +6176,7 @@ mod tests {
     async fn worker_spawn_policy_can_disable_child_agents() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.sub_agent_policy.worker_spawn_strategy = WorkerSpawnStrategy::Never;
 
         let handle = runtime
@@ -6175,7 +6194,7 @@ mod tests {
         let runtime = runtime_for(&dir);
 
         let handle = runtime
-            .start_task("shell:false".to_string(), AgentProfile::coding_default())
+            .start_task("shell:false".to_string(), shell_auto_approved_profile())
             .await
             .expect("start task");
 
@@ -6193,7 +6212,7 @@ mod tests {
             runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
 
         let handle = runtime
-            .start_task("shell:exit 1".to_string(), AgentProfile::coding_default())
+            .start_task("shell:exit 1".to_string(), shell_auto_approved_profile())
             .await
             .expect("start task");
 
@@ -6215,7 +6234,7 @@ mod tests {
     async fn timeout_is_reported() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.timeout_secs = 0;
 
         let handle = runtime
@@ -6243,7 +6262,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "search:needle:content".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -6305,7 +6324,7 @@ mod tests {
         let first = runtime
             .start_task(
                 "shell:printf 'first run\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start first task");
@@ -6313,7 +6332,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "shell:printf 'second run\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -6355,7 +6374,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         let first = runtime
             .start_task("run a guarded queue".to_string(), initial_profile)
@@ -6367,7 +6386,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "continue".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -6421,7 +6440,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         let first = runtime
             .start_task("run a guarded queue".to_string(), initial_profile)
@@ -6433,7 +6452,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "summarize the queue contents".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -6460,7 +6479,7 @@ mod tests {
     async fn continue_session_marks_resumed_preplanned_queue_as_preplanned() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
         initial_profile.permission_policy.auto_allow = true;
         initial_profile.control_plane_policy.max_planner_rounds = 1;
@@ -6479,7 +6498,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "continue".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -6535,7 +6554,7 @@ mod tests {
     async fn low_budget_preplanned_wrap_up_request_resumes_queue_directly() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
         initial_profile.permission_policy.auto_allow = true;
         initial_profile.control_plane_policy.max_planner_rounds = 1;
@@ -6550,7 +6569,7 @@ mod tests {
             .expect("start first task");
         assert!(first.final_output.contains("step budget exhausted"));
 
-        let mut continue_profile = AgentProfile::coding_default();
+        let mut continue_profile = shell_auto_approved_profile();
         continue_profile.control_plane_policy.max_planner_rounds = 1;
         let second = runtime
             .continue_session(
@@ -6618,7 +6637,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         initial_profile.control_plane_policy.max_planner_rounds = 1;
         let first = runtime
@@ -6631,7 +6650,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "finish it".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -6665,7 +6684,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "finish it".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -6776,7 +6795,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "finish it".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -6886,7 +6905,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         let first = runtime
             .start_task("run a guarded queue".to_string(), initial_profile)
@@ -6898,7 +6917,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "what should we do next".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -6961,7 +6980,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         let first = runtime
             .start_task("run a guarded queue".to_string(), initial_profile)
@@ -6973,7 +6992,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "what next".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -7040,7 +7059,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         initial_profile.control_plane_policy.max_planner_rounds = 1;
         let first = runtime
@@ -7053,7 +7072,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "what next".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("status check");
@@ -7063,7 +7082,7 @@ mod tests {
                 .contains("status-check answer from session memory")
         );
 
-        let mut continue_profile = AgentProfile::coding_default();
+        let mut continue_profile = shell_auto_approved_profile();
         continue_profile.control_plane_policy.max_planner_rounds = 1;
         let second = runtime
             .continue_session(
@@ -7294,7 +7313,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -7408,7 +7427,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -7523,7 +7542,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "continue then".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -7635,7 +7654,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "go ahead".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -7750,7 +7769,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "finish it".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -7861,7 +7880,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -7972,7 +7991,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "go ahead".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -8087,7 +8106,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
@@ -8196,7 +8215,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -8298,7 +8317,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
@@ -8401,7 +8420,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
@@ -8550,7 +8569,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
@@ -8604,7 +8623,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
@@ -8659,7 +8678,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
@@ -8718,7 +8737,7 @@ mod tests {
         )
         .with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
@@ -8773,7 +8792,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
 
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let turn = CoordinatorTurn {
             prompt: "ok".to_string(),
             observation: CoordinatorObservation::ResumedInput {
@@ -8831,7 +8850,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         initial_profile.control_plane_policy.max_planner_rounds = 1;
         let first = runtime
@@ -8840,7 +8859,7 @@ mod tests {
             .expect("start first task");
         assert!(first.final_output.contains("step budget exhausted"));
 
-        let mut continue_profile = AgentProfile::coding_default();
+        let mut continue_profile = shell_auto_approved_profile();
         continue_profile.control_plane_policy.max_planner_rounds = 1;
         let second = runtime
             .continue_session(
@@ -8885,7 +8904,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         let first = runtime
             .start_task("run a guarded queue".to_string(), initial_profile)
@@ -8897,7 +8916,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "what next".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("first status check");
@@ -8911,7 +8930,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "then what".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("follow-up status check");
@@ -8941,7 +8960,7 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
         .with_planner_router(Arc::new(ResumeQueueGuardRouter));
 
-        let mut initial_profile = AgentProfile::coding_default();
+        let mut initial_profile = shell_auto_approved_profile();
         initial_profile.budget.max_steps = 2;
         let first = runtime
             .start_task("run a guarded queue".to_string(), initial_profile)
@@ -8953,7 +8972,7 @@ mod tests {
             .continue_session(
                 first.session_id.clone(),
                 "then what".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("ambiguous follow-up");
@@ -9011,7 +9030,7 @@ mod tests {
         let initial = runtime
             .start_task(
                 "search:needle:content".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9020,7 +9039,7 @@ mod tests {
             .continue_session(
                 initial.session_id.clone(),
                 "what should we do next".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -9058,7 +9077,7 @@ mod tests {
         let initial = runtime
             .start_task(
                 "search:needle:content".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9067,7 +9086,7 @@ mod tests {
             .continue_session(
                 initial.session_id.clone(),
                 "what next".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -9089,7 +9108,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "summarize the current workspace".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9130,7 +9149,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "delegate this model step".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9197,7 +9216,7 @@ mod tests {
         let runtime = runtime_for(&dir)
             .with_brain_registry(brain_registry)
             .with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.brain_bindings = vec!["model.stub".to_string(), "action.directive".to_string()];
 
         let handle = runtime
@@ -9272,7 +9291,7 @@ mod tests {
         let runtime = runtime_for(&dir)
             .with_brain_registry(brain_registry)
             .with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.brain_bindings = vec!["model.stub".to_string(), "knowledge.directive".to_string()];
 
         let handle = runtime
@@ -9328,7 +9347,7 @@ mod tests {
     async fn model_backed_planner_can_emit_explicit_delegation_step() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("knowledge.placeholder".to_string());
@@ -9385,7 +9404,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "delegate this model step".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9420,7 +9439,7 @@ mod tests {
     async fn knowledge_prompt_uses_bound_knowledge_provider() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.planner_router_binding = "heuristic".to_string();
         profile
             .brain_bindings
@@ -9441,7 +9460,7 @@ mod tests {
     async fn initial_natural_language_can_route_to_knowledge_path() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("knowledge.placeholder".to_string());
@@ -9525,7 +9544,7 @@ mod tests {
     async fn action_prompt_uses_bound_action_provider() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("action.placeholder".to_string());
@@ -9547,7 +9566,7 @@ mod tests {
     async fn resumed_natural_language_can_route_to_action_path() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("action.placeholder".to_string());
@@ -9555,7 +9574,7 @@ mod tests {
         let initial = runtime
             .start_task(
                 "shell:printf 'first run\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9636,7 +9655,7 @@ mod tests {
         let error = runtime
             .start_task(
                 "knowledge:workspace layout".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect_err("knowledge prompt should fail without binding");
@@ -9656,7 +9675,7 @@ mod tests {
         let initial = runtime
             .start_task(
                 "shell:printf 'first run\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9665,7 +9684,7 @@ mod tests {
             .continue_session(
                 initial.session_id.clone(),
                 "repeat last output".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -9714,7 +9733,7 @@ mod tests {
         let initial = runtime
             .start_task(
                 "shell:printf 'first run\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9723,7 +9742,7 @@ mod tests {
             .continue_session(
                 initial.session_id.clone(),
                 "anything".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("continue task");
@@ -9743,7 +9762,7 @@ mod tests {
     #[tokio::test]
     async fn disabled_profile_router_skips_resumed_heuristic_routing() {
         let dir = tempdir().expect("tempdir");
-        let mut disabled_router_profile = AgentProfile::coding_default();
+        let mut disabled_router_profile = shell_auto_approved_profile();
         disabled_router_profile.planner_router_binding = "disabled".to_string();
         let registry = PlannerRouterRegistry::with_builtins();
         let runtime = runtime_for(&dir).with_planner_router(
@@ -9753,7 +9772,7 @@ mod tests {
         let initial = runtime
             .start_task(
                 "shell:printf 'first run\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9803,7 +9822,7 @@ mod tests {
         let registry = CapabilityRegistry::with_builtins();
 
         registry
-            .validate_profile(&AgentProfile::coding_default())
+            .validate_profile(&shell_auto_approved_profile())
             .expect("coding profile should validate");
         registry
             .validate_profile(&AgentProfile::blank_domain("domain-blank"))
@@ -9813,7 +9832,7 @@ mod tests {
     #[test]
     fn capability_registry_rejects_unknown_brain_binding() {
         let registry = CapabilityRegistry::with_builtins();
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.brain_bindings = vec!["model.missing".to_string()];
 
         let error = registry
@@ -9829,7 +9848,7 @@ mod tests {
     #[test]
     fn capability_registry_rejects_non_model_planner_brain_binding() {
         let registry = CapabilityRegistry::with_builtins();
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.planner_brain_binding = Some("knowledge.placeholder".to_string());
 
         let error = registry
@@ -9845,7 +9864,7 @@ mod tests {
     #[test]
     fn capability_registry_rejects_unknown_planner_router_binding() {
         let registry = CapabilityRegistry::with_builtins();
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.planner_router_binding = "planner.missing".to_string();
 
         let error = registry
@@ -9867,7 +9886,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "shell:printf 'initial tool\\n'".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -9907,7 +9926,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime =
             runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
 
         let handle = runtime
@@ -9934,7 +9953,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime =
             runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.permission_policy.allowlist = vec!["filesystem".to_string()];
         profile.permission_policy.auto_allow = true;
 
@@ -9966,7 +9985,7 @@ mod tests {
     async fn planner_probe_without_artifact_does_not_consume_last_round() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.max_planner_rounds = 1;
         let brains = runtime
             .brain_registry
@@ -10030,7 +10049,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime =
             runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
         profile.timeout_secs = 1;
 
@@ -10058,7 +10077,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime =
             runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Always;
         profile.sub_agent_policy.max_children_per_task = 1;
 
@@ -10083,7 +10102,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_model_backed_router_understands_external_result_follow_up() {
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let brains = BrainRegistry::with_builtins()
             .resolve_for_profile(&profile)
             .expect("resolve brains");
@@ -10105,7 +10124,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_model_backed_router_understands_tool_failure_observation() {
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let brains = BrainRegistry::with_builtins()
             .resolve_for_profile(&profile)
             .expect("resolve brains");
@@ -10132,7 +10151,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_model_backed_router_understands_review_observation() {
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let brains = BrainRegistry::with_builtins()
             .resolve_for_profile(&profile)
             .expect("resolve brains");
@@ -10158,7 +10177,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_model_backed_router_understands_timeout_observation() {
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let brains = BrainRegistry::with_builtins()
             .resolve_for_profile(&profile)
             .expect("resolve brains");
@@ -10185,7 +10204,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_model_backed_router_understands_critic_review_observation() {
-        let profile = AgentProfile::coding_default();
+        let profile = shell_auto_approved_profile();
         let brains = BrainRegistry::with_builtins()
             .resolve_for_profile(&profile)
             .expect("resolve brains");
@@ -10222,7 +10241,7 @@ mod tests {
             planner_brain_binding: Some("model.typed-planner".to_string()),
             critic_brain_binding: Some("model.typed-planner".to_string()),
             brain_bindings: vec!["model.typed-planner".to_string()],
-            ..AgentProfile::coding_default()
+            ..shell_auto_approved_profile()
         };
         let brains = registry
             .resolve_for_profile(&profile)
@@ -10251,7 +10270,7 @@ mod tests {
         let profile = AgentProfile {
             planner_brain_binding: Some("model.typed-planner".to_string()),
             brain_bindings: vec!["model.stub".to_string()],
-            ..AgentProfile::coding_default()
+            ..shell_auto_approved_profile()
         };
         let brains = registry
             .resolve_for_profile(&profile)
@@ -10277,7 +10296,7 @@ mod tests {
             Arc::new(TypedCriticReviewModelProvider)
         });
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.brain_bindings = vec!["model.typed-critic".to_string()];
         profile.planner_brain_binding = Some("model.typed-critic".to_string());
         profile.critic_brain_binding = Some("model.typed-critic".to_string());
@@ -10306,7 +10325,7 @@ mod tests {
             Arc::new(TypedCriticReviewModelProvider)
         });
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.brain_bindings = vec!["model.stub".to_string()];
         profile.critic_brain_binding = Some("model.typed-critic".to_string());
 
@@ -10329,7 +10348,7 @@ mod tests {
     async fn planner_timeout_policy_skips_slow_planner_route() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(SlowPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.control_plane_policy.planner_timeout_secs = 0;
 
         let handle = runtime
@@ -10355,7 +10374,7 @@ mod tests {
     async fn low_planner_budget_frontloads_follow_up_into_single_queue() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("knowledge.placeholder".to_string());
@@ -10407,7 +10426,7 @@ mod tests {
     async fn low_planner_budget_frontloads_permission_denied_recovery_into_single_queue() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.permission_policy.allowlist = vec!["filesystem".to_string()];
         profile.permission_policy.auto_allow = true;
         profile.control_plane_policy.max_planner_rounds = 1;
@@ -10458,7 +10477,7 @@ mod tests {
     async fn low_planner_budget_frontloads_timeout_recovery_into_single_queue() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
         profile.timeout_secs = 1;
         profile.control_plane_policy.max_planner_rounds = 1;
@@ -10509,7 +10528,7 @@ mod tests {
     async fn low_planner_budget_frontloads_delegation_merge_into_single_queue() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("knowledge.placeholder".to_string());
@@ -10559,7 +10578,7 @@ mod tests {
         let mut brain_registry = BrainRegistry::default();
         brain_registry.register_model("model.slow-critic", || Arc::new(SlowCriticModelProvider));
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.brain_bindings = vec!["model.slow-critic".to_string()];
         profile.planner_brain_binding = Some("model.slow-critic".to_string());
         profile.critic_brain_binding = Some("model.slow-critic".to_string());
@@ -10583,7 +10602,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime =
             runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Always;
         profile.control_plane_policy.max_critic_reviews = 0;
 
@@ -10611,7 +10630,7 @@ mod tests {
     async fn external_result_model_follow_up_stops_without_directive() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("knowledge.placeholder".to_string());
@@ -10647,7 +10666,7 @@ mod tests {
         });
         brain_registry.register_knowledge("knowledge.placeholder", || Arc::new(NullBrainProvider));
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.planner_router_binding = "heuristic".to_string();
         profile.planner_brain_binding = Some("model.follow-up".to_string());
         profile.critic_brain_binding = Some("model.follow-up".to_string());
@@ -10690,7 +10709,7 @@ mod tests {
         });
         brain_registry.register_knowledge("knowledge.placeholder", || Arc::new(NullBrainProvider));
         let runtime = runtime_for(&dir).with_brain_registry(brain_registry);
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.planner_router_binding = "heuristic".to_string();
         profile.planner_brain_binding = Some("model.append-follow-up".to_string());
         profile.critic_brain_binding = Some("model.append-follow-up".to_string());
@@ -10988,7 +11007,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let runtime =
             runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile
             .brain_bindings
             .push("knowledge.placeholder".to_string());
@@ -11019,7 +11038,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "run a two step queue".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -11068,7 +11087,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "run a tool model tool queue".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -11130,7 +11149,7 @@ mod tests {
         let handle = runtime
             .start_task(
                 "run a two step queue".to_string(),
-                AgentProfile::coding_default(),
+                shell_auto_approved_profile(),
             )
             .await
             .expect("start task");
@@ -11166,7 +11185,7 @@ mod tests {
     async fn resume_context_carries_preplanned_queue_provenance() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.permission_policy.allowlist = vec!["filesystem".to_string()];
         profile.permission_policy.auto_allow = true;
         profile.control_plane_policy.max_planner_rounds = 1;
@@ -11191,7 +11210,7 @@ mod tests {
     async fn resume_context_carries_plan_control_kind_history() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir).with_planner_router(Arc::new(ModelBackedPlannerRouter));
-        let mut profile = AgentProfile::coding_default();
+        let mut profile = shell_auto_approved_profile();
         profile.permission_policy.allowlist = vec!["filesystem".to_string()];
         profile.permission_policy.auto_allow = true;
         profile.control_plane_policy.max_planner_rounds = 1;
@@ -11233,7 +11252,7 @@ mod tests {
                 resumed_append_state: packet.resumed_append_state.clone(),
             },
             Some(packet.clone()),
-            &AgentProfile::coding_default(),
+            &shell_auto_approved_profile(),
             context.turns_completed,
             0,
             0,
