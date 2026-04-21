@@ -2640,6 +2640,152 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aggregate_stats_output_lines_include_non_empty_dimensions_in_order() {
+        let mut stats = empty_aggregate_stats();
+        stats.resumed_append_state_counts = BTreeMap::from([("multiple".to_string(), 2)]);
+        stats.resume_provenance_counts =
+            BTreeMap::from([("history_based_status_follow_up_confirmation".to_string(), 3)]);
+        stats.plan_control_kind_counts =
+            BTreeMap::from([("resumed_resume_confirmation_follow_up".to_string(), 5)]);
+        stats.resume_stop_reason_counts =
+            BTreeMap::from([("history_based_confirmation".to_string(), 7)]);
+        stats.dominant_resume_stop_reason_counts =
+            BTreeMap::from([("history_based_confirmation".to_string(), 11)]);
+        stats.resume_confirmation_source_counts =
+            BTreeMap::from([("history_based".to_string(), 13)]);
+        stats.dominant_resume_confirmation_pattern_counts =
+            BTreeMap::from([("history_based|stop".to_string(), 17)]);
+        stats.stop_aware_outcome_counts =
+            BTreeMap::from([("history-based-clean-stop".to_string(), 19)]);
+        stats.bucket_size_ns = Some(60);
+        stats.top_groups_limit = Some(4);
+        stats.path_counts = BTreeMap::from([("model".to_string(), 23)]);
+        stats.outcome_counts = BTreeMap::from([("status_answered".to_string(), 29)]);
+        stats.grouped_counts = BTreeMap::from([("path:model".to_string(), 31)]);
+        stats.time_buckets = BTreeMap::from([("1000-1059".to_string(), 37)]);
+
+        assert_eq!(
+            aggregate_stats_lines(&stats),
+            [
+                "stats_planner_rounds_consumed_total=0".to_string(),
+                "stats_consuming_traces=0".to_string(),
+                "stats_non_consuming_resumed_total=0".to_string(),
+                "stats_non_consuming_resumed_traces=0".to_string(),
+                "stats_status_answer_total=0".to_string(),
+                "stats_status_answer_traces=0".to_string(),
+                "stats_resumed_append_total=0".to_string(),
+                "stats_resumed_append_traces=0".to_string(),
+                "stats_resumed_append_state_multiple=2".to_string(),
+                "stats_resume_provenance_history_based_status_follow_up_confirmation=3".to_string(),
+                "stats_plan_control_kind_resumed_resume_confirmation_follow_up=5".to_string(),
+                "stats_resume_stop_reason_history_based_confirmation=7".to_string(),
+                "stats_dominant_resume_stop_reason_history_based_confirmation=11".to_string(),
+                "stats_resume_confirmation_source_history_based=13".to_string(),
+                "stats_dominant_resume_confirmation_pattern_history_based|stop=17".to_string(),
+                "stats_stop_aware_outcome_history-based-clean-stop=19".to_string(),
+                "stats_bucket_size_ns=60".to_string(),
+                "stats_top_groups_limit=4".to_string(),
+                "stats_path_model=23".to_string(),
+                "stats_outcome_status_answered=29".to_string(),
+                "stats_group_path:model=31".to_string(),
+                "stats_bucket_1000-1059=37".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn aggregate_comparison_output_lines_include_non_empty_dimensions_in_order() {
+        let mut comparison = empty_aggregate_comparison();
+        comparison.baseline_stats.resumed_append_state_counts =
+            BTreeMap::from([("multiple".to_string(), 2)]);
+        comparison.baseline_stats.resume_provenance_counts =
+            BTreeMap::from([("history_based_status_follow_up_confirmation".to_string(), 3)]);
+        comparison.baseline_stats.plan_control_kind_counts =
+            BTreeMap::from([("resumed_resume_confirmation_follow_up".to_string(), 5)]);
+        comparison.baseline_stats.resume_stop_reason_counts =
+            BTreeMap::from([("history_based_confirmation".to_string(), 7)]);
+        comparison.baseline_stats.dominant_resume_stop_reason_counts =
+            BTreeMap::from([("history_based_confirmation".to_string(), 11)]);
+        comparison.baseline_stats.resume_confirmation_source_counts =
+            BTreeMap::from([("history_based".to_string(), 13)]);
+        comparison
+            .baseline_stats
+            .dominant_resume_confirmation_pattern_counts =
+            BTreeMap::from([("history_based|stop".to_string(), 17)]);
+        comparison.baseline_stats.stop_aware_outcome_counts =
+            BTreeMap::from([("history-based-clean-stop".to_string(), 19)]);
+        comparison.baseline_stats.path_counts = BTreeMap::from([("model".to_string(), 23)]);
+        comparison.baseline_stats.outcome_counts =
+            BTreeMap::from([("status_answered".to_string(), 29)]);
+        comparison.baseline_stats.grouped_counts = BTreeMap::from([("path:model".to_string(), 31)]);
+        comparison.baseline_stats.time_buckets = BTreeMap::from([("1000-1059".to_string(), 37)]);
+        comparison.resume_provenance_deltas = BTreeMap::from([(
+            "history_based_status_follow_up_confirmation".to_string(),
+            -1,
+        )]);
+        comparison.plan_control_kind_deltas =
+            BTreeMap::from([("resumed_resume_confirmation_follow_up".to_string(), 2)]);
+        comparison.resume_stop_reason_deltas =
+            BTreeMap::from([("history_based_confirmation".to_string(), -3)]);
+        comparison.dominant_resume_stop_reason_deltas =
+            BTreeMap::from([("history_based_confirmation".to_string(), 4)]);
+        comparison.resumed_append_state_deltas = BTreeMap::from([("multiple".to_string(), -5)]);
+        comparison.resume_confirmation_source_deltas =
+            BTreeMap::from([("history_based".to_string(), 6)]);
+        comparison.dominant_resume_confirmation_pattern_deltas =
+            BTreeMap::from([("history_based|stop".to_string(), -7)]);
+        comparison.stop_aware_outcome_deltas =
+            BTreeMap::from([("history-based-clean-stop".to_string(), 8)]);
+        comparison.path_deltas = BTreeMap::from([("model".to_string(), -9)]);
+        comparison.outcome_deltas = BTreeMap::from([("status_answered".to_string(), 10)]);
+        comparison.grouped_deltas = BTreeMap::from([("path:model".to_string(), -11)]);
+        comparison.time_bucket_deltas = BTreeMap::from([("1000-1059".to_string(), 12)]);
+
+        assert_eq!(
+            aggregate_comparison_lines(&comparison),
+            [
+                "baseline_stats_planner_rounds_consumed_total=0".to_string(),
+                "baseline_stats_consuming_traces=0".to_string(),
+                "baseline_stats_non_consuming_resumed_total=0".to_string(),
+                "baseline_stats_non_consuming_resumed_traces=0".to_string(),
+                "baseline_stats_status_answer_total=0".to_string(),
+                "baseline_stats_status_answer_traces=0".to_string(),
+                "baseline_stats_resumed_append_total=0".to_string(),
+                "baseline_stats_resumed_append_traces=0".to_string(),
+                "baseline_stats_resumed_append_state_multiple=2".to_string(),
+                "baseline_stats_resume_provenance_history_based_status_follow_up_confirmation=3"
+                    .to_string(),
+                "baseline_stats_plan_control_kind_resumed_resume_confirmation_follow_up=5"
+                    .to_string(),
+                "baseline_stats_resume_stop_reason_history_based_confirmation=7".to_string(),
+                "baseline_stats_dominant_resume_stop_reason_history_based_confirmation=11"
+                    .to_string(),
+                "baseline_stats_resume_confirmation_source_history_based=13".to_string(),
+                "baseline_stats_dominant_resume_confirmation_pattern_history_based|stop=17"
+                    .to_string(),
+                "baseline_stats_stop_aware_outcome_history-based-clean-stop=19".to_string(),
+                "baseline_stats_path_model=23".to_string(),
+                "baseline_stats_outcome_status_answered=29".to_string(),
+                "baseline_stats_group_path:model=31".to_string(),
+                "baseline_stats_bucket_1000-1059=37".to_string(),
+                "delta_resume_provenance_history_based_status_follow_up_confirmation=-1"
+                    .to_string(),
+                "delta_plan_control_kind_resumed_resume_confirmation_follow_up=2".to_string(),
+                "delta_resume_stop_reason_history_based_confirmation=-3".to_string(),
+                "delta_dominant_resume_stop_reason_history_based_confirmation=4".to_string(),
+                "delta_resumed_append_state_multiple=-5".to_string(),
+                "delta_resume_confirmation_source_history_based=6".to_string(),
+                "delta_dominant_resume_confirmation_pattern_history_based|stop=-7".to_string(),
+                "delta_stop_aware_outcome_history-based-clean-stop=8".to_string(),
+                "delta_path_model=-9".to_string(),
+                "delta_outcome_status_answered=10".to_string(),
+                "delta_group_path:model=-11".to_string(),
+                "delta_bucket_1000-1059=12".to_string(),
+            ]
+        );
+    }
+
     fn empty_trace_summary() -> PlanningTraceSummary {
         PlanningTraceSummary {
             trace_id: PlanningTraceId("trace-1".to_string()),
