@@ -1265,6 +1265,9 @@ impl FileSessionStore {
         if events_dir.exists() {
             let mut dir = fs::read_dir(&events_dir).await?;
             while let Some(entry) = dir.next_entry().await? {
+                if !entry.file_type().await?.is_file() {
+                    continue;
+                }
                 let path = entry.path();
                 if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
                     continue;
@@ -1283,6 +1286,9 @@ impl FileSessionStore {
         if summaries_dir.exists() {
             let mut dir = fs::read_dir(&summaries_dir).await?;
             while let Some(entry) = dir.next_entry().await? {
+                if !entry.file_type().await?.is_file() {
+                    continue;
+                }
                 let path = entry.path();
                 if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                     continue;
@@ -1473,6 +1479,9 @@ impl SessionStore for FileSessionStore {
             let mut dir = fs::read_dir(&snapshot_dir).await?;
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
+                if !entry.file_type().await?.is_file() {
+                    continue;
+                }
                 let path = entry.path();
                 if !Self::is_numbered_state_file(&path) {
                     continue;
@@ -1500,6 +1509,9 @@ impl SessionStore for FileSessionStore {
             let mut dir = fs::read_dir(&compaction_dir).await?;
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
+                if !entry.file_type().await?.is_file() {
+                    continue;
+                }
                 let path = entry.path();
                 if !Self::is_numbered_state_file(&path) {
                     continue;
@@ -2493,9 +2505,15 @@ mod tests {
         fs::write(events_dir.join("bad$name.jsonl"), "")
             .await
             .expect("invalid events");
+        fs::create_dir(events_dir.join("directory-session.jsonl"))
+            .await
+            .expect("events sidecar dir");
         fs::write(summaries_dir.join("also$bad.json"), "[]")
             .await
             .expect("invalid summaries");
+        fs::create_dir(summaries_dir.join("another-directory-session.json"))
+            .await
+            .expect("summaries sidecar dir");
 
         assert_eq!(
             store.list_session_ids().await.expect("session ids"),
@@ -2552,6 +2570,14 @@ mod tests {
         )
         .await
         .expect("write snapshot sidecar");
+        fs::create_dir(
+            store
+                .snapshots_dir(&session_id)
+                .expect("snapshot dir")
+                .join("99999999999999999998.json"),
+        )
+        .await
+        .expect("snapshot sidecar dir");
         fs::write(
             store
                 .compactions_dir(&session_id)
@@ -2570,6 +2596,14 @@ mod tests {
         )
         .await
         .expect("write compaction sidecar");
+        fs::create_dir(
+            store
+                .compactions_dir(&session_id)
+                .expect("compaction dir")
+                .join("99999999999999999998.json"),
+        )
+        .await
+        .expect("compaction sidecar dir");
 
         let resumed = store.resume(&session_id).await.expect("resume");
         assert_eq!(
