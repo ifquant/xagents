@@ -1179,6 +1179,31 @@ impl FileSessionStore {
                 })
     }
 
+    async fn latest_numbered_state_path(dir: &Path) -> Result<Option<PathBuf>> {
+        if !dir.exists() {
+            return Ok(None);
+        }
+
+        let mut entries = fs::read_dir(dir).await?;
+        let mut latest: Option<PathBuf> = None;
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !Self::is_numbered_state_file(&path) {
+                continue;
+            }
+            if latest
+                .as_ref()
+                .is_none_or(|current| path.file_name() > current.file_name())
+            {
+                latest = Some(path);
+            }
+        }
+        Ok(latest)
+    }
+
     async fn load_trace_summary_index(
         &self,
         session_id: &SessionId,
@@ -1475,66 +1500,24 @@ impl SessionStore for FileSessionStore {
         }
 
         let snapshot_dir = self.snapshots_dir(session_id)?;
-        let latest_snapshot = if snapshot_dir.exists() {
-            let mut dir = fs::read_dir(&snapshot_dir).await?;
-            let mut latest: Option<PathBuf> = None;
-            while let Some(entry) = dir.next_entry().await? {
-                if !entry.file_type().await?.is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                if !Self::is_numbered_state_file(&path) {
-                    continue;
-                }
-                if latest
-                    .as_ref()
-                    .is_none_or(|current| path.file_name() > current.file_name())
-                {
-                    latest = Some(path);
-                }
+        let latest_snapshot = match Self::latest_numbered_state_path(&snapshot_dir).await? {
+            Some(path) => {
+                let data = fs::read_to_string(path).await?;
+                Some(serde_json::from_str(&data).context("invalid snapshot")?)
             }
-            match latest {
-                Some(path) => {
-                    let data = fs::read_to_string(path).await?;
-                    Some(serde_json::from_str(&data).context("invalid snapshot")?)
-                }
-                None => None,
-            }
-        } else {
-            None
+            None => None,
         };
 
         let compaction_dir = self.compactions_dir(session_id)?;
-        let latest_compaction = if compaction_dir.exists() {
-            let mut dir = fs::read_dir(&compaction_dir).await?;
-            let mut latest: Option<PathBuf> = None;
-            while let Some(entry) = dir.next_entry().await? {
-                if !entry.file_type().await?.is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                if !Self::is_numbered_state_file(&path) {
-                    continue;
-                }
-                if latest
-                    .as_ref()
-                    .is_none_or(|current| path.file_name() > current.file_name())
-                {
-                    latest = Some(path);
-                }
+        let latest_compaction = match Self::latest_numbered_state_path(&compaction_dir).await? {
+            Some(path) => {
+                let data = fs::read_to_string(path).await?;
+                Some(
+                    serde_json::from_str::<SessionCompaction>(&data)
+                        .context("invalid compaction")?,
+                )
             }
-            match latest {
-                Some(path) => {
-                    let data = fs::read_to_string(path).await?;
-                    Some(
-                        serde_json::from_str::<SessionCompaction>(&data)
-                            .context("invalid compaction")?,
-                    )
-                }
-                None => None,
-            }
-        } else {
-            None
+            None => None,
         };
 
         let active_events = if let Some(compaction) = &latest_compaction {
