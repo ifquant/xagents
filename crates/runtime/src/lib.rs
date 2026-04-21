@@ -6020,6 +6020,20 @@ mod tests {
                 ))
             } else if matches!(
                 observation,
+                Some(PlannerObservation::ToolFailure(obs)) if {
+                    obs.failure_kind == "tool"
+                        && obs.tool_name.as_deref() == Some("shell")
+                        && obs.error_kind == Some(ToolErrorKind::Validation)
+                        && obs.originating_request == "shell:"
+                }
+            ) {
+                Some(test_artifact(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'validation recovery\\n'".to_string()),
+                    "test validation failure replanning route",
+                ))
+            } else if matches!(
+                observation,
                 Some(PlannerObservation::ReviewRequest(obs)) if {
                     obs.originating_request == "shell:printf 'review me\\n'"
                         && obs.review_reason.contains("review successful worker turn")
@@ -10266,6 +10280,43 @@ mod tests {
                             PlannerObservation::ToolFailure(ToolFailureObservation {
                                 tool_name: Some(ref tool_name),
                                 error_kind: Some(ToolErrorKind::ExecutionFailed),
+                                ..
+                            }) if tool_name == "shell"
+                        )
+                    })
+        )));
+    }
+
+    #[tokio::test]
+    async fn tool_validation_failure_preserves_typed_error_kind_in_replanning() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = shell_auto_approved_profile();
+        profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
+
+        let handle = runtime
+            .start_task("shell:".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "validation recovery");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::PlannerDecisionRecorded { request, .. }
+                if serde_json::from_str::<PlannerContextPacket>(request)
+                    .ok()
+                    .is_some_and(|packet| {
+                        matches!(
+                            packet.observation,
+                            PlannerObservation::ToolFailure(ToolFailureObservation {
+                                tool_name: Some(ref tool_name),
+                                error_kind: Some(ToolErrorKind::Validation),
                                 ..
                             }) if tool_name == "shell"
                         )
