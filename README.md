@@ -851,7 +851,7 @@ trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把�
 
 这样 CLI trace detail 至少已经能把控制面预算变化显式露出来，不必再靠人去反推 profile 配置和 runtime 内部计数。
 
-这一步又补了一层更保守的停止策略：
+runtime 还保留了一层更保守的停止策略：
 
 - worker 会同时保留 `prompt` 和 `source_request`
 - 初始/恢复路由时，`source_request` 代表上层用户请求
