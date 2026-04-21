@@ -767,7 +767,15 @@ impl AgentRuntime {
         CapabilityRegistry::with_builtins()
     }
 
-    fn validate_execution_profile(profile: &AgentProfile) -> Result<()> {
+    fn validate_execution_profile(&self, profile: &AgentProfile) -> Result<()> {
+        let available_tools = self.tool_executor.specs();
+        for tool in &profile.tool_allowlist {
+            if !available_tools.iter().any(|spec| spec.name == *tool) {
+                return Err(anyhow!(
+                    "tool allowlist contains unknown tool `{tool}` for this runtime"
+                ));
+            }
+        }
         for tool in &profile.permission_policy.allowlist {
             if !profile.tool_allowlist.contains(tool) {
                 return Err(anyhow!(
@@ -3883,7 +3891,7 @@ impl AgentRuntime {
 
     #[instrument(skip(self, profile))]
     pub async fn start_task(&self, input: String, profile: AgentProfile) -> Result<SessionHandle> {
-        Self::validate_execution_profile(&profile)?;
+        self.validate_execution_profile(&profile)?;
         let session_id = SessionId::new();
         let task_id = TaskId::new();
         self.run_session(session_id, task_id, input, profile, Vec::new(), None, 0)
@@ -3897,7 +3905,7 @@ impl AgentRuntime {
         input: String,
         profile: AgentProfile,
     ) -> Result<SessionHandle> {
-        Self::validate_execution_profile(&profile)?;
+        self.validate_execution_profile(&profile)?;
         let record = self.session_store.resume(&session_id).await?;
         let context = record.resumed_context();
         let task_id = record
@@ -6273,6 +6281,51 @@ mod tests {
         assert!(error.to_string().contains(
             "permission allowlist contains tool `shell` that is not enabled in tool_allowlist"
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_rejects_unknown_tool_allowlist_before_start() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = AgentProfile::coding_default();
+        profile.tool_allowlist.push("unknown-tool".to_string());
+
+        let error = runtime
+            .start_task("search:needle:.".to_string(), profile)
+            .await
+            .expect_err("runtime should reject unknown tools before execution");
+
+        assert!(
+            error
+                .to_string()
+                .contains("tool allowlist contains unknown tool `unknown-tool`")
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_rejects_unknown_tool_allowlist_before_continue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let initial = runtime
+            .start_task(
+                "search:needle:.".to_string(),
+                AgentProfile::coding_default(),
+            )
+            .await
+            .expect("start task");
+        let mut profile = AgentProfile::coding_default();
+        profile.tool_allowlist.push("unknown-tool".to_string());
+
+        let error = runtime
+            .continue_session(initial.session_id, "what next".to_string(), profile)
+            .await
+            .expect_err("runtime should reject unknown tools before resume");
+
+        assert!(
+            error
+                .to_string()
+                .contains("tool allowlist contains unknown tool `unknown-tool`")
+        );
     }
 
     #[tokio::test]
