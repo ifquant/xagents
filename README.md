@@ -77,6 +77,16 @@ xagents/
 cargo test
 ```
 
+提交或开 PR 前建议跑完整 workspace 质量门，这和 CI 保持一致：
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+cargo doc --no-deps --all-features
+cargo package --workspace --locked
+```
+
 查看 CLI 帮助：
 
 ```bash
