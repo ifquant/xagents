@@ -1212,15 +1212,20 @@ impl FileSessionStore {
         }
     }
 
+    async fn is_regular_file(path: &Path) -> Result<bool> {
+        match fs::metadata(path).await {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn load_trace_summary_index(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<Vec<PlanningTraceSummary>>> {
         let path = self.trace_summaries_path(session_id)?;
-        if !path.exists() {
-            return Ok(None);
-        }
-        if !fs::metadata(&path).await?.is_file() {
+        if !Self::is_regular_file(&path).await? {
             return Ok(None);
         }
 
