@@ -433,7 +433,7 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 - `result_schema`
 - `permission_policy`
 
-这一步的目的，是把“agent 如何装配”从代码硬编码提升成外部配置入口，为后续领域 agent 扩展做准备。
+这些 profile 字段把“agent 如何装配”从代码硬编码提升成外部配置入口，为后续领域 agent 扩展做准备。
 
 `sub_agent_policy` 当前控制：
 
