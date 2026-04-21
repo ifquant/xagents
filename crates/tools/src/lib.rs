@@ -80,7 +80,11 @@ impl BasicToolExecutor {
         Ok(root)
     }
 
-    async fn resolve_workspace_path(&self, path: &str, working_dir: &Path) -> Result<PathBuf> {
+    async fn resolve_workspace_path(
+        &self,
+        path: &str,
+        working_dir: &Path,
+    ) -> Result<std::result::Result<PathBuf, ToolResult>> {
         let requested = Path::new(path);
         if requested.components().any(|component| {
             matches!(
@@ -88,7 +92,9 @@ impl BasicToolExecutor {
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         }) {
-            bail!("tool path must stay within the working directory: {path}");
+            return Ok(Err(Self::validation_error(format!(
+                "tool path must stay within the working directory: {path}"
+            ))));
         }
 
         let root = self.canonical_workspace_root(working_dir).await?;
@@ -97,9 +103,11 @@ impl BasicToolExecutor {
             .await
             .with_context(|| format!("canonicalize tool path: {path}"))?;
         if !canonical.starts_with(&root) {
-            bail!("tool path must stay within the working directory: {path}");
+            return Ok(Err(Self::validation_error(format!(
+                "tool path must stay within the working directory: {path}"
+            ))));
         }
-        Ok(canonical)
+        Ok(Ok(canonical))
     }
 
     async fn run_shell(&self, command: &str, working_dir: &Path) -> Result<ToolResult> {
@@ -156,7 +164,10 @@ impl BasicToolExecutor {
             Ok(path) => path,
             Err(error) => return Ok(error),
         };
-        let full_path = self.resolve_workspace_path(path, working_dir).await?;
+        let full_path = match self.resolve_workspace_path(path, working_dir).await? {
+            Ok(full_path) => full_path,
+            Err(error) => return Ok(error),
+        };
         match action {
             "read" => {
                 let content = tokio::fs::read_to_string(&full_path).await?;
@@ -193,7 +204,10 @@ impl BasicToolExecutor {
             Ok(path) => path,
             Err(error) => return Ok(error),
         };
-        let full_path = self.resolve_workspace_path(path, working_dir).await?;
+        let full_path = match self.resolve_workspace_path(path, working_dir).await? {
+            Ok(full_path) => full_path,
+            Err(error) => return Ok(error),
+        };
         let root = self.canonical_workspace_root(working_dir).await?;
         let relative_path = full_path.strip_prefix(&root).unwrap_or(&full_path);
         let search_path = if relative_path.as_os_str().is_empty() {
@@ -713,7 +727,11 @@ mod tests {
             )
             .await;
 
-        assert!(result.is_err());
+        let result = result.expect("execute");
+        assert!(!result.success);
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("must stay within"));
     }
 
     #[cfg(unix)]
@@ -744,7 +762,11 @@ mod tests {
             )
             .await;
 
-        assert!(result.is_err());
+        let result = result.expect("execute");
+        assert!(!result.success);
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("must stay within"));
     }
 
     #[tokio::test]
@@ -772,7 +794,11 @@ mod tests {
             )
             .await;
 
-        assert!(result.is_err());
+        let result = result.expect("execute");
+        assert!(!result.success);
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("must stay within"));
     }
 
     #[tokio::test]
