@@ -48,8 +48,8 @@
 
 当前还没有做的部分：
 
-- 真正的 sub-agent 扩张策略
-- 真正的 summarize / context compaction 策略
+- 独立 child session 生命周期和更完整的多 agent 调度策略
+- 真实模型驱动的 summarize / context compaction 策略
 - 真实 model / knowledge / action brain adapters
 - daemon / RPC
 - 完整 TUI / Claude Code 风格命令兼容
@@ -719,7 +719,7 @@ xagents-cli trace-search \
 
 1. 继续把 coordinator/worker 回合闭环往 Claude Code 风格收紧，例如多步 replan、停止条件和恢复策略
 2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
-3. 把 `BrainRegistry` 从最小 factory 继续升级成真实 provider registry，并开始区分 model / knowledge / action 的实例生命周期
+3. 接入真实 model / knowledge / action adapters，并继续区分 provider 实例生命周期
 4. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 5. 之后再考虑把分析查询能力挂到单独 endpoint，而不是继续占 runtime 主线
 
