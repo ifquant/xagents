@@ -152,7 +152,7 @@ impl BasicToolExecutor {
             .arg("--")
             .arg(pattern)
             .arg(search_path)
-            .current_dir(working_dir)
+            .current_dir(&root)
             .output()
             .await
         {
@@ -164,7 +164,7 @@ impl BasicToolExecutor {
                     .arg("--")
                     .arg(pattern)
                     .arg(search_path)
-                    .current_dir(working_dir)
+                    .current_dir(&root)
                     .output()
                     .await?
             }
@@ -537,5 +537,46 @@ mod tests {
         let stdout = result.output["stdout"].as_str().expect("stdout");
         assert!(stdout.contains("content/sample.txt"));
         assert!(!stdout.contains(dir.path().to_string_lossy().as_ref()));
+    }
+
+    #[tokio::test]
+    async fn search_runs_from_canonical_working_directory() {
+        let dir = tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let link = dir.path().join("workspace-link");
+        let content_dir = workspace.join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("content dir");
+        tokio::fs::write(content_dir.join("sample.txt"), "needle value\n")
+            .await
+            .expect("write file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&workspace, &link).expect("workspace symlink");
+
+        let working_dir = if cfg!(unix) { &link } else { &workspace };
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "search".to_string(),
+            arguments: json!({ "pattern": "needle", "path": "content" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: working_dir.to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(result.success);
+        let stdout = result.output["stdout"].as_str().expect("stdout");
+        assert!(stdout.contains("content/sample.txt"));
+        assert!(!stdout.contains(workspace.to_string_lossy().as_ref()));
+        assert!(!stdout.contains(link.to_string_lossy().as_ref()));
     }
 }
