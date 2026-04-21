@@ -33,7 +33,7 @@ Scope: `/Users/dev/workspace2/agents_research/xagents`
 - 记录研究、解包、对比和架构决策流程
 - 在明确目标 crate / 文档目录后，再开展代码分析或改动
 
-不要把当前目录误判为“只有归档、没有产品目标”的临时目录。当前仓库已经有可运行的 Rust workspace、CLI、session/runtime/brains/tools/core/protocol 分层和 CI 质量门；但它仍处于平台骨架与策略快速演进阶段，真实 model / knowledge / action adapters、daemon/RPC、完整 TUI 等还不是成熟完成态。
+不要把当前目录误判为“只有归档、没有产品目标”的临时目录。当前仓库已经有可运行的 Rust workspace、CLI、session/runtime/brains/tools/core/protocol 分层和 CI 质量门；但它仍处于平台底座与策略快速演进阶段，真实 model / knowledge / action adapters、daemon/RPC、完整 TUI 等还不是成熟完成态。
 
 ## 适用范围
 
@@ -62,7 +62,7 @@ Scope: `/Users/dev/workspace2/agents_research/xagents`
 - `crates/runtime`: coordinator / worker / planner routing / execution orchestration
 - `crates/brains`: model / knowledge / action provider traits and built-in planner policy
 - `crates/session`: JSONL event log、snapshot、planning trace query/replay
-- `crates/tools`: tool protocol and built-in shell/filesystem/search tools
+- `crates/tools`: tool protocol, built-in shell/filesystem/search tools, and a reserved web stub
 - `crates/protocol`: schema export bundle
 - `crates/cli`: `xagents-cli`
 
