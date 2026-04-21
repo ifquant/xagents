@@ -18,7 +18,7 @@ use xagents_session::{
 use xagents_tools::BasicToolExecutor;
 
 #[derive(Parser)]
-#[command(name = "xagents")]
+#[command(name = "xagents-cli")]
 #[command(about = "Minimal Rust multi-agent runtime CLI")]
 struct Cli {
     #[arg(long, default_value = ".xagents-state")]
@@ -50,7 +50,7 @@ enum Commands {
     Resume { session_id: String },
     /// List trace summaries for a session, or print one trace detail when TRACE_ID is present.
     #[command(
-        after_help = "Modes:\n  xagents trace <session-id>             List/query trace summaries.\n  xagents trace <session-id> <trace-id>  Print one trace detail.\n\nTRACE_ID detail mode rejects query filters, grouping, sorting, pagination, and time-window options."
+        after_help = "Modes:\n  xagents-cli trace <session-id>             List/query trace summaries.\n  xagents-cli trace <session-id> <trace-id>  Print one trace detail.\n\nTRACE_ID detail mode rejects query filters, grouping, sorting, pagination, and time-window options."
     )]
     Trace {
         session_id: String,
@@ -1194,6 +1194,7 @@ impl From<CliPlanControlKind> for PlanControlKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[allow(clippy::too_many_arguments)]
     fn query_options_present_with(
@@ -1404,5 +1405,15 @@ mod tests {
                 .to_string()
                 .contains("--compare-updated-after-ns")
         );
+    }
+
+    #[test]
+    fn cli_help_uses_real_binary_name() {
+        let mut help = Vec::new();
+        Cli::command().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("Usage: xagents-cli"));
+        assert!(!help.contains("Usage: xagents "));
     }
 }
