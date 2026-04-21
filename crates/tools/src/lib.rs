@@ -125,13 +125,14 @@ impl BasicToolExecutor {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
-        self.resolve_workspace_path(path, working_dir).await?;
+        let full_path = self.resolve_workspace_path(path, working_dir).await?;
         let output = match Command::new("rg")
             .arg("--line-number")
             .arg("--color")
             .arg("never")
+            .arg("--")
             .arg(pattern)
-            .arg(path)
+            .arg(&full_path)
             .current_dir(working_dir)
             .output()
             .await
@@ -141,8 +142,9 @@ impl BasicToolExecutor {
                 Command::new("grep")
                     .arg("-R")
                     .arg("-n")
+                    .arg("--")
                     .arg(pattern)
-                    .arg(path)
+                    .arg(&full_path)
                     .current_dir(working_dir)
                     .output()
                     .await?
@@ -383,5 +385,40 @@ mod tests {
             .await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn search_treats_dash_prefixed_pattern_as_data() {
+        let dir = tempdir().expect("tempdir");
+        let file = dir.path().join("note.txt");
+        tokio::fs::write(&file, "-needle\n")
+            .await
+            .expect("write file");
+
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "search".to_string(),
+            arguments: json!({ "pattern": "-needle", "path": "note.txt" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(result.success);
+        assert!(
+            result.output["stdout"]
+                .as_str()
+                .expect("stdout")
+                .contains("-needle")
+        );
     }
 }
