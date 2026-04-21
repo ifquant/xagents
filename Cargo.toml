@@ -21,3 +21,9 @@ tokio = { version = "1.48.0", features = ["fs", "io-util", "macros", "process", 
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 uuid = { version = "1.18.1", features = ["serde", "v7"] }
+xagents-brains = { path = "crates/brains", version = "0.1.0" }
+xagents-core = { path = "crates/core", version = "0.1.0" }
+xagents-protocol = { path = "crates/protocol", version = "0.1.0" }
+xagents-runtime = { path = "crates/runtime", version = "0.1.0" }
+xagents-session = { path = "crates/session", version = "0.1.0" }
+xagents-tools = { path = "crates/tools", version = "0.1.0" }

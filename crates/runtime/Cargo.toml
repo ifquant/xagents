@@ -8,10 +8,10 @@ authors.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-xagents-brains = { path = "../brains" }
-xagents-core = { path = "../core" }
-xagents-session = { path = "../session" }
-xagents-tools = { path = "../tools" }
+xagents-brains.workspace = true
+xagents-core.workspace = true
+xagents-session.workspace = true
+xagents-tools.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
