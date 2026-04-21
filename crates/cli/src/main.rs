@@ -741,13 +741,9 @@ fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
         println!("{line}");
     }
     for node in nodes {
-        println!(
-            "node[{}].kind={}",
-            node.index,
-            format_trace_node_kind(node.kind)
-        );
-        println!("node[{}].event={}", node.index, node.event_name);
-        println!("node[{}].summary={}", node.index, node.summary);
+        for line in raw_trace_node_lines(node.index, node.kind, node.event_name, &node.summary) {
+            println!("{line}");
+        }
     }
     Ok(())
 }
@@ -1415,6 +1411,19 @@ fn raw_trace_header_lines(trace: &PlanningTraceRecord, node_count: usize) -> [St
         format!("trace_id={}", trace.trace_id.0),
         format!("events={}", trace.events.len()),
         format!("nodes={node_count}"),
+    ]
+}
+
+fn raw_trace_node_lines(
+    index: usize,
+    kind: PlanningTraceNodeKind,
+    event_name: &str,
+    summary: &str,
+) -> [String; 3] {
+    [
+        format!("node[{index}].kind={}", format_trace_node_kind(kind)),
+        format!("node[{index}].event={event_name}"),
+        format!("node[{index}].summary={summary}"),
     ]
 }
 
@@ -2705,6 +2714,23 @@ mod tests {
                 "trace_id=raw-trace-1".to_string(),
                 "events=0".to_string(),
                 "nodes=4".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_trace_node_output_lines_are_stable() {
+        assert_eq!(
+            raw_trace_node_lines(
+                2,
+                PlanningTraceNodeKind::Plan,
+                "PlannerDecisionRecorded",
+                "planner selected resumed confirmation"
+            ),
+            [
+                "node[2].kind=plan".to_string(),
+                "node[2].event=PlannerDecisionRecorded".to_string(),
+                "node[2].summary=planner selected resumed confirmation".to_string(),
             ]
         );
     }
