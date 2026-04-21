@@ -384,7 +384,7 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 如果不显式设置，它们会回退到普通 `brain_bindings` 里解析出来的 worker model；如果显式设置了非 model binding，profile 校验会直接失败。
 
-再下一轮里，这组控制面装配继续进入独立 policy 层：
+这组控制面装配也已经进入独立 policy 层：
 
 - `control_plane_policy.planner_timeout_secs`
 - `control_plane_policy.critic_timeout_secs`
@@ -393,7 +393,7 @@ runtime 现在会优先走这两个专用入口；只有 provider 还没实现�
 
 也就是说，planner/critic 现在不只可以独立选 binding，还可以独立选 timeout 和最小 budget 语义，而不再完全继承 worker path 的 `timeout_secs` / `budget.max_steps`。
 
-再往前一轮，这组控制面预算也已经进入显式协议，而不再只是 runtime 内部计数器：
+这组控制面预算也已经进入显式协议，而不再只是 runtime 内部计数器：
 
 - `PlannerContextPacket.control_plane_budget`
 - `CoordinatorObservationRecorded.control_plane_budget`
