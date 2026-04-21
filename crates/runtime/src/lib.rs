@@ -408,6 +408,17 @@ impl HistoryWindowCompactionHook {
             retain_recent_events,
         }
     }
+
+    fn preview_final_output(final_output: &str) -> String {
+        let preview = final_output.lines().next().unwrap_or_default().trim();
+        let mut chars = preview.chars();
+        let truncated: String = chars.by_ref().take(80).collect();
+        if chars.next().is_some() {
+            format!("{truncated}...")
+        } else {
+            truncated
+        }
+    }
 }
 
 #[async_trait]
@@ -435,12 +446,7 @@ impl CompactionHook for HistoryWindowCompactionHook {
             .iter()
             .filter(|event| matches!(event, ExecutionEvent::MessageMerged { .. }))
             .count();
-        let preview = final_output.lines().next().unwrap_or_default().trim();
-        let preview = if preview.len() > 80 {
-            format!("{}...", &preview[..80])
-        } else {
-            preview.to_string()
-        };
+        let preview = Self::preview_final_output(final_output);
         let memory_packet = AgentRuntime::session_memory_packet(events, final_output);
         Ok(Some(CompactionPlan {
             active_events_from_seq: split_index as u64 + 1,
@@ -5569,6 +5575,32 @@ mod tests {
             arguments: serde_json::json!({}),
             requested_by: AgentId::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn history_window_compaction_preview_truncates_utf8_safely() {
+        let hook = HistoryWindowCompactionHook::new(1, 1);
+        let events = vec![
+            ExecutionEvent::SessionStarted {
+                session_id: SessionId::new(),
+                task_id: TaskId::new(),
+                input: "first".to_string(),
+            },
+            ExecutionEvent::SessionStarted {
+                session_id: SessionId::new(),
+                task_id: TaskId::new(),
+                input: "second".to_string(),
+            },
+        ];
+        let final_output = format!("{}\nsecond line", "界".repeat(81));
+
+        let plan = hook
+            .compact(&events, 1, &final_output)
+            .await
+            .expect("compact")
+            .expect("compaction plan");
+
+        assert!(plan.summary.contains(&format!("{}...", "界".repeat(80))));
     }
 
     #[tokio::test]
