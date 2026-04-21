@@ -2629,6 +2629,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_accepts_legacy_compaction_without_memory_packet() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "continue old state".to_string(),
+                },
+            )
+            .await
+            .expect("append");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id,
+                seq: 1,
+                turns_completed: 1,
+                last_compaction_seq: Some(1),
+                state: ExecutionState::Running,
+                final_output: None,
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
+
+        let compaction_dir = store.compactions_dir(&session_id).expect("compaction dir");
+        FileSessionStore::ensure_directory(&compaction_dir)
+            .await
+            .expect("compaction dir");
+        fs::write(
+            compaction_dir.join("00000000000000000001.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "session_id": session_id,
+                "seq": 1,
+                "source_event_count": 1,
+                "active_events_from_seq": 1,
+                "turns_compacted": 1,
+                "summary": "legacy summary"
+            }))
+            .expect("legacy compaction json"),
+        )
+        .await
+        .expect("write legacy compaction");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        let compaction = resumed.latest_compaction.as_ref().expect("compaction");
+        assert_eq!(compaction.summary, "legacy summary");
+        assert_eq!(compaction.memory_packet, None);
+        assert_eq!(
+            resumed.resumed_context().summary.as_deref(),
+            Some("legacy summary")
+        );
+    }
+
+    #[tokio::test]
     async fn file_session_store_rejects_path_traversal_session_ids() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
