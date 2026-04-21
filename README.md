@@ -633,7 +633,7 @@ xagents-cli trace-search --path knowledge --outcome message_merged --sort recent
 
 CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定是否展开具体 trace。`plan_control_kind` 现在也已经进入 summary/query/aggregate 主路径，所以像 `FrontloadedFollowUp`、`DelegationStep`、`ResumedStatusFollowUp` 这类控制语义，不必再打开 trace detail 才能看见。
 
-对于前一轮刚进入 trace detail 的 `resume-append-plan`，summary/query 现在也有了正式计数位：`trace_resumed_appends`、`--resumed-append-min`、`--resumed-append-max`，以及 `resumed-append-plans` 排序。也就是说，`Append` 型 resumed confirmation 不再只能靠点开节点细看，而是已经能直接按“这条 trace 命中过几次 resumed append”来筛选和排序。
+对于 trace detail 中的 `resume-append-plan`，summary/query 现在也有了正式计数位：`trace_resumed_appends`、`--resumed-append-min`、`--resumed-append-max`，以及 `resumed-append-plans` 排序。也就是说，`Append` 型 resumed confirmation 不再只能靠点开节点细看，而是已经能直接按“这条 trace 命中过几次 resumed append”来筛选和排序。
 
 如果你想继续看分布而不是只看计数，`trace-search` 现在还可以把 resumed append 压成离散状态：
 
