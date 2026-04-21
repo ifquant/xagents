@@ -42,7 +42,7 @@
 - session-level planning trace replay API and CLI view
 - planning trace summaries for fast listing
 - `JSONL event log + snapshot` 持久化
-- `shell`、`filesystem`、`search` 三个基础工具
+- `shell`、`filesystem`、`search` 三个可执行基础工具，以及预留的 `web` stub
 - `BrainProvider` 三层接口占位
 - event / tool / snapshot schema 导出
 
@@ -229,7 +229,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `shell`
 - `filesystem`
 - `search`
-- `web` stub
+- `web` stub：已注册 tool spec，但当前会返回 `NotImplemented`，作为后续网络工具入口预留
 
 ### `session`
 
