@@ -6362,6 +6362,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_shell_tool_call_preserves_empty_command() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let call = runtime
+            .parse_tool_call("shell:", AgentId::new())
+            .expect("parse shell call");
+
+        assert_eq!(call.tool_name, "shell");
+        assert_eq!(call.arguments["command"], "");
+    }
+
     #[tokio::test]
     async fn budget_exhaustion_is_reported() {
         let dir = tempdir().expect("tempdir");
