@@ -5519,6 +5519,76 @@ mod tests {
         profile
     }
 
+    fn test_tool_call(tool_name: &str) -> ToolCall {
+        ToolCall {
+            id: ToolCallId::new(),
+            tool_name: tool_name.to_string(),
+            arguments: serde_json::json!({}),
+            requested_by: AgentId::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn static_permission_gate_requires_tool_allowlist_membership() {
+        let gate = StaticPermissionGate;
+        let mut profile = shell_auto_approved_profile();
+        profile.tool_allowlist.retain(|tool| tool != "shell");
+
+        let decision = gate.evaluate(&test_tool_call("shell"), &profile).await;
+
+        assert_eq!(
+            decision,
+            ApprovalDecision::Deny {
+                reason: "tool shell is not auto-approved".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn static_permission_gate_requires_permission_allowlist_membership() {
+        let gate = StaticPermissionGate;
+        let mut profile = shell_auto_approved_profile();
+        profile
+            .permission_policy
+            .allowlist
+            .retain(|tool| tool != "shell");
+
+        let decision = gate.evaluate(&test_tool_call("shell"), &profile).await;
+
+        assert_eq!(
+            decision,
+            ApprovalDecision::Deny {
+                reason: "tool shell is not auto-approved".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn static_permission_gate_requires_global_auto_allow() {
+        let gate = StaticPermissionGate;
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let decision = gate.evaluate(&test_tool_call("shell"), &profile).await;
+
+        assert_eq!(
+            decision,
+            ApprovalDecision::Deny {
+                reason: "tool shell is not auto-approved".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn static_permission_gate_allows_only_when_all_policy_layers_match() {
+        let gate = StaticPermissionGate;
+        let profile = shell_auto_approved_profile();
+
+        let decision = gate.evaluate(&test_tool_call("shell"), &profile).await;
+
+        assert_eq!(decision, ApprovalDecision::Allow);
+    }
+
     fn test_artifact(
         path: PlannedExecutionPath,
         instruction: Option<String>,
