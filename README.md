@@ -718,7 +718,7 @@ xagents-cli trace-search \
 当前最合理的后续工作是：
 
 1. 继续把 coordinator/worker 回合闭环往 Claude Code 风格收紧，例如多步 replan、停止条件和恢复策略
-2. 把当前 placeholder `model-backed` planner 替换成真实模型驱动的 planner 输出协议
+2. 给 `model-backed` planner 接入真实 model provider，让 `planner_model.plan(...)` 或 typed `PlannerArtifact` 输出替换当前默认的 `model.stub`
 3. 接入真实 model / knowledge / action adapters，并继续区分 provider 实例生命周期
 4. 再把当前规则驱动 compaction 升级为更真实的 summarize / history trimming 策略
 5. 之后再考虑把分析查询能力挂到单独 endpoint，而不是继续占 runtime 主线
