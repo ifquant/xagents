@@ -755,185 +755,152 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
 }
 
 fn print_trace_query_result(result: &PlanningTraceQueryResult) {
-    println!("total={}", result.total);
-    println!("offset={}", result.offset);
-    println!("returned={}", result.returned);
+    for line in trace_query_result_lines(result) {
+        println!("{line}");
+    }
 }
 
 fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
-    println!("sessions={}", result.total_sessions);
-    println!("matched_sessions={}", result.matched_sessions);
-    println!("total={}", result.total);
-    println!("offset={}", result.offset);
-    println!("returned={}", result.returned);
-    for line in planner_consumption_lines(&result.stats) {
+    for line in global_trace_query_result_lines(result) {
         println!("{line}");
     }
-    for line in non_consuming_resumed_lines(&result.stats) {
-        println!("{line}");
-    }
-    for line in status_answer_lines(&result.stats) {
-        println!("{line}");
-    }
-    for line in resumed_append_lines(&result.stats) {
-        println!("{line}");
-    }
-    for line in resumed_append_state_count_lines(&result.stats.resumed_append_state_counts) {
-        println!("{line}");
-    }
-    for line in resume_provenance_count_lines(&result.stats.resume_provenance_counts) {
-        println!("{line}");
-    }
-    for line in plan_control_kind_count_lines(&result.stats.plan_control_kind_counts) {
-        println!("{line}");
-    }
-    for line in resume_stop_reason_count_lines(&result.stats.resume_stop_reason_counts) {
-        println!("{line}");
-    }
-    for line in
-        dominant_resume_stop_reason_count_lines(&result.stats.dominant_resume_stop_reason_counts)
-    {
-        println!("{line}");
-    }
-    for line in
-        resume_confirmation_source_count_lines(&result.stats.resume_confirmation_source_counts)
-    {
-        println!("{line}");
-    }
-    for line in dominant_resume_confirmation_pattern_count_lines(
-        &result.stats.dominant_resume_confirmation_pattern_counts,
-    ) {
-        println!("{line}");
-    }
-    for line in stop_aware_outcome_count_lines(&result.stats.stop_aware_outcome_counts) {
-        println!("{line}");
-    }
-    for line in aggregate_option_lines(&result.stats) {
-        println!("{line}");
-    }
-    for line in path_count_lines(&result.stats.path_counts) {
-        println!("{line}");
-    }
-    for line in outcome_count_lines(&result.stats.outcome_counts) {
-        println!("{line}");
-    }
-    for line in grouped_count_lines(&result.stats.grouped_counts) {
-        println!("{line}");
-    }
-    for line in time_bucket_count_lines(&result.stats.time_buckets) {
-        println!("{line}");
-    }
+}
+
+fn trace_query_result_lines(result: &PlanningTraceQueryResult) -> [String; 3] {
+    [
+        format!("total={}", result.total),
+        format!("offset={}", result.offset),
+        format!("returned={}", result.returned),
+    ]
+}
+
+fn global_trace_query_result_lines(result: &GlobalPlanningTraceQueryResult) -> Vec<String> {
+    let mut lines = vec![
+        format!("sessions={}", result.total_sessions),
+        format!("matched_sessions={}", result.matched_sessions),
+        format!("total={}", result.total),
+        format!("offset={}", result.offset),
+        format!("returned={}", result.returned),
+    ];
+    lines.extend(aggregate_stats_lines(&result.stats));
     if let Some(comparison) = &result.comparison {
-        println!("comparison=true");
-        for line in baseline_planner_consumption_lines(comparison) {
-            println!("{line}");
-        }
-        for line in baseline_non_consuming_resumed_lines(comparison) {
-            println!("{line}");
-        }
-        for line in baseline_status_answer_lines(comparison) {
-            println!("{line}");
-        }
-        for line in baseline_resumed_append_lines(comparison) {
-            println!("{line}");
-        }
-        for line in baseline_resumed_append_state_count_lines(
-            &comparison.baseline_stats.resumed_append_state_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in baseline_resume_provenance_count_lines(
-            &comparison.baseline_stats.resume_provenance_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in baseline_plan_control_kind_count_lines(
-            &comparison.baseline_stats.plan_control_kind_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in baseline_resume_stop_reason_count_lines(
-            &comparison.baseline_stats.resume_stop_reason_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in dominant_resume_stop_reason_baseline_count_lines(
-            &comparison.baseline_stats.dominant_resume_stop_reason_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in resume_confirmation_source_baseline_count_lines(
-            &comparison.baseline_stats.resume_confirmation_source_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in dominant_resume_confirmation_pattern_baseline_count_lines(
-            &comparison
-                .baseline_stats
-                .dominant_resume_confirmation_pattern_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in stop_aware_outcome_baseline_count_lines(
-            &comparison.baseline_stats.stop_aware_outcome_counts,
-        ) {
-            println!("{line}");
-        }
-        for line in path_baseline_count_lines(&comparison.baseline_stats.path_counts) {
-            println!("{line}");
-        }
-        for line in outcome_baseline_count_lines(&comparison.baseline_stats.outcome_counts) {
-            println!("{line}");
-        }
-        for line in grouped_baseline_count_lines(&comparison.baseline_stats.grouped_counts) {
-            println!("{line}");
-        }
-        for line in time_bucket_baseline_count_lines(&comparison.baseline_stats.time_buckets) {
-            println!("{line}");
-        }
-        for line in resume_provenance_delta_lines(&comparison.resume_provenance_deltas) {
-            println!("{line}");
-        }
-        for line in plan_control_kind_delta_lines(&comparison.plan_control_kind_deltas) {
-            println!("{line}");
-        }
-        for line in resume_stop_reason_delta_lines(&comparison.resume_stop_reason_deltas) {
-            println!("{line}");
-        }
-        for line in
-            dominant_resume_stop_reason_delta_lines(&comparison.dominant_resume_stop_reason_deltas)
-        {
-            println!("{line}");
-        }
-        for line in resumed_append_state_delta_lines(&comparison.resumed_append_state_deltas) {
-            println!("{line}");
-        }
-        for line in
-            resume_confirmation_source_delta_lines(&comparison.resume_confirmation_source_deltas)
-        {
-            println!("{line}");
-        }
-        for line in dominant_resume_confirmation_pattern_delta_lines(
-            &comparison.dominant_resume_confirmation_pattern_deltas,
-        ) {
-            println!("{line}");
-        }
-        for line in stop_aware_outcome_delta_lines(&comparison.stop_aware_outcome_deltas) {
-            println!("{line}");
-        }
-        for line in path_delta_lines(&comparison.path_deltas) {
-            println!("{line}");
-        }
-        for line in outcome_delta_lines(&comparison.outcome_deltas) {
-            println!("{line}");
-        }
-        for line in grouped_delta_lines(&comparison.grouped_deltas) {
-            println!("{line}");
-        }
-        for line in time_bucket_delta_lines(&comparison.time_bucket_deltas) {
-            println!("{line}");
-        }
+        lines.push("comparison=true".to_string());
+        lines.extend(aggregate_comparison_lines(comparison));
     }
+    lines
+}
+
+fn aggregate_stats_lines(stats: &PlanningTraceAggregateStats) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.extend(planner_consumption_lines(stats));
+    lines.extend(non_consuming_resumed_lines(stats));
+    lines.extend(status_answer_lines(stats));
+    lines.extend(resumed_append_lines(stats));
+    lines.extend(resumed_append_state_count_lines(
+        &stats.resumed_append_state_counts,
+    ));
+    lines.extend(resume_provenance_count_lines(
+        &stats.resume_provenance_counts,
+    ));
+    lines.extend(plan_control_kind_count_lines(
+        &stats.plan_control_kind_counts,
+    ));
+    lines.extend(resume_stop_reason_count_lines(
+        &stats.resume_stop_reason_counts,
+    ));
+    lines.extend(dominant_resume_stop_reason_count_lines(
+        &stats.dominant_resume_stop_reason_counts,
+    ));
+    lines.extend(resume_confirmation_source_count_lines(
+        &stats.resume_confirmation_source_counts,
+    ));
+    lines.extend(dominant_resume_confirmation_pattern_count_lines(
+        &stats.dominant_resume_confirmation_pattern_counts,
+    ));
+    lines.extend(stop_aware_outcome_count_lines(
+        &stats.stop_aware_outcome_counts,
+    ));
+    lines.extend(aggregate_option_lines(stats));
+    lines.extend(path_count_lines(&stats.path_counts));
+    lines.extend(outcome_count_lines(&stats.outcome_counts));
+    lines.extend(grouped_count_lines(&stats.grouped_counts));
+    lines.extend(time_bucket_count_lines(&stats.time_buckets));
+    lines
+}
+
+fn aggregate_comparison_lines(comparison: &PlanningTraceAggregateComparison) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.extend(baseline_planner_consumption_lines(comparison));
+    lines.extend(baseline_non_consuming_resumed_lines(comparison));
+    lines.extend(baseline_status_answer_lines(comparison));
+    lines.extend(baseline_resumed_append_lines(comparison));
+    lines.extend(baseline_resumed_append_state_count_lines(
+        &comparison.baseline_stats.resumed_append_state_counts,
+    ));
+    lines.extend(baseline_resume_provenance_count_lines(
+        &comparison.baseline_stats.resume_provenance_counts,
+    ));
+    lines.extend(baseline_plan_control_kind_count_lines(
+        &comparison.baseline_stats.plan_control_kind_counts,
+    ));
+    lines.extend(baseline_resume_stop_reason_count_lines(
+        &comparison.baseline_stats.resume_stop_reason_counts,
+    ));
+    lines.extend(dominant_resume_stop_reason_baseline_count_lines(
+        &comparison.baseline_stats.dominant_resume_stop_reason_counts,
+    ));
+    lines.extend(resume_confirmation_source_baseline_count_lines(
+        &comparison.baseline_stats.resume_confirmation_source_counts,
+    ));
+    lines.extend(dominant_resume_confirmation_pattern_baseline_count_lines(
+        &comparison
+            .baseline_stats
+            .dominant_resume_confirmation_pattern_counts,
+    ));
+    lines.extend(stop_aware_outcome_baseline_count_lines(
+        &comparison.baseline_stats.stop_aware_outcome_counts,
+    ));
+    lines.extend(path_baseline_count_lines(
+        &comparison.baseline_stats.path_counts,
+    ));
+    lines.extend(outcome_baseline_count_lines(
+        &comparison.baseline_stats.outcome_counts,
+    ));
+    lines.extend(grouped_baseline_count_lines(
+        &comparison.baseline_stats.grouped_counts,
+    ));
+    lines.extend(time_bucket_baseline_count_lines(
+        &comparison.baseline_stats.time_buckets,
+    ));
+    lines.extend(resume_provenance_delta_lines(
+        &comparison.resume_provenance_deltas,
+    ));
+    lines.extend(plan_control_kind_delta_lines(
+        &comparison.plan_control_kind_deltas,
+    ));
+    lines.extend(resume_stop_reason_delta_lines(
+        &comparison.resume_stop_reason_deltas,
+    ));
+    lines.extend(dominant_resume_stop_reason_delta_lines(
+        &comparison.dominant_resume_stop_reason_deltas,
+    ));
+    lines.extend(resumed_append_state_delta_lines(
+        &comparison.resumed_append_state_deltas,
+    ));
+    lines.extend(resume_confirmation_source_delta_lines(
+        &comparison.resume_confirmation_source_deltas,
+    ));
+    lines.extend(dominant_resume_confirmation_pattern_delta_lines(
+        &comparison.dominant_resume_confirmation_pattern_deltas,
+    ));
+    lines.extend(stop_aware_outcome_delta_lines(
+        &comparison.stop_aware_outcome_deltas,
+    ));
+    lines.extend(path_delta_lines(&comparison.path_deltas));
+    lines.extend(outcome_delta_lines(&comparison.outcome_deltas));
+    lines.extend(grouped_delta_lines(&comparison.grouped_deltas));
+    lines.extend(time_bucket_delta_lines(&comparison.time_bucket_deltas));
+    lines
 }
 
 fn baseline_status_answer_lines(comparison: &PlanningTraceAggregateComparison) -> [String; 2] {
@@ -1657,6 +1624,24 @@ mod tests {
             outcome_counts: BTreeMap::new(),
             grouped_counts: BTreeMap::new(),
             time_buckets: BTreeMap::new(),
+        }
+    }
+
+    fn empty_aggregate_comparison() -> PlanningTraceAggregateComparison {
+        PlanningTraceAggregateComparison {
+            plan_control_kind_deltas: BTreeMap::new(),
+            baseline_stats: empty_aggregate_stats(),
+            resumed_append_state_deltas: BTreeMap::new(),
+            resume_provenance_deltas: BTreeMap::new(),
+            resume_confirmation_source_deltas: BTreeMap::new(),
+            resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_confirmation_pattern_deltas: BTreeMap::new(),
+            stop_aware_outcome_deltas: BTreeMap::new(),
+            path_deltas: BTreeMap::new(),
+            outcome_deltas: BTreeMap::new(),
+            grouped_deltas: BTreeMap::new(),
+            time_bucket_deltas: BTreeMap::new(),
         }
     }
 
@@ -2551,6 +2536,100 @@ mod tests {
         let stats = empty_aggregate_stats();
 
         assert!(aggregate_option_lines(&stats).is_empty());
+    }
+
+    #[test]
+    fn trace_query_result_output_lines_are_stable() {
+        let result = PlanningTraceQueryResult {
+            total: 13,
+            offset: 5,
+            returned: 8,
+            traces: Vec::new(),
+        };
+
+        assert_eq!(
+            trace_query_result_lines(&result),
+            [
+                "total=13".to_string(),
+                "offset=5".to_string(),
+                "returned=8".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn global_trace_query_result_output_lines_are_stable() {
+        let result = GlobalPlanningTraceQueryResult {
+            total_sessions: 3,
+            matched_sessions: 2,
+            total: 13,
+            offset: 5,
+            returned: 8,
+            stats: empty_aggregate_stats(),
+            comparison: None,
+            traces: Vec::new(),
+        };
+
+        assert_eq!(
+            global_trace_query_result_lines(&result),
+            [
+                "sessions=3".to_string(),
+                "matched_sessions=2".to_string(),
+                "total=13".to_string(),
+                "offset=5".to_string(),
+                "returned=8".to_string(),
+                "stats_planner_rounds_consumed_total=0".to_string(),
+                "stats_consuming_traces=0".to_string(),
+                "stats_non_consuming_resumed_total=0".to_string(),
+                "stats_non_consuming_resumed_traces=0".to_string(),
+                "stats_status_answer_total=0".to_string(),
+                "stats_status_answer_traces=0".to_string(),
+                "stats_resumed_append_total=0".to_string(),
+                "stats_resumed_append_traces=0".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn global_trace_query_result_output_lines_include_comparison() {
+        let result = GlobalPlanningTraceQueryResult {
+            total_sessions: 1,
+            matched_sessions: 1,
+            total: 2,
+            offset: 0,
+            returned: 2,
+            stats: empty_aggregate_stats(),
+            comparison: Some(empty_aggregate_comparison()),
+            traces: Vec::new(),
+        };
+
+        assert_eq!(
+            global_trace_query_result_lines(&result),
+            [
+                "sessions=1".to_string(),
+                "matched_sessions=1".to_string(),
+                "total=2".to_string(),
+                "offset=0".to_string(),
+                "returned=2".to_string(),
+                "stats_planner_rounds_consumed_total=0".to_string(),
+                "stats_consuming_traces=0".to_string(),
+                "stats_non_consuming_resumed_total=0".to_string(),
+                "stats_non_consuming_resumed_traces=0".to_string(),
+                "stats_status_answer_total=0".to_string(),
+                "stats_status_answer_traces=0".to_string(),
+                "stats_resumed_append_total=0".to_string(),
+                "stats_resumed_append_traces=0".to_string(),
+                "comparison=true".to_string(),
+                "baseline_stats_planner_rounds_consumed_total=0".to_string(),
+                "baseline_stats_consuming_traces=0".to_string(),
+                "baseline_stats_non_consuming_resumed_total=0".to_string(),
+                "baseline_stats_non_consuming_resumed_traces=0".to_string(),
+                "baseline_stats_status_answer_total=0".to_string(),
+                "baseline_stats_status_answer_traces=0".to_string(),
+                "baseline_stats_resumed_append_total=0".to_string(),
+                "baseline_stats_resumed_append_traces=0".to_string(),
+            ]
+        );
     }
 
     fn empty_trace_summary() -> PlanningTraceSummary {
