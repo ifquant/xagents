@@ -535,14 +535,13 @@ impl PlanningTraceSummary {
                 if *non_consuming_resumed {
                     self.non_consuming_resumed_count += 1;
                 }
-                if self.dominant_resume_stop_reason.is_none() {
-                    if let PlannerObservation::ResumedInput {
+                if self.dominant_resume_stop_reason.is_none()
+                    && let PlannerObservation::ResumedInput {
                         dominant_resume_stop_reason,
                         ..
                     } = observation
-                    {
-                        self.dominant_resume_stop_reason = dominant_resume_stop_reason.clone();
-                    }
+                {
+                    self.dominant_resume_stop_reason = dominant_resume_stop_reason.clone();
                 }
             }
             ExecutionEvent::TaskQueueRecorded {
