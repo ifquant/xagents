@@ -71,6 +71,7 @@ impl BasicToolExecutor {
         let output = Command::new("sh")
             .arg("-lc")
             .arg(command)
+            .kill_on_drop(true)
             .current_dir(root)
             .output()
             .await?;
@@ -287,6 +288,7 @@ impl ToolExecutor for BasicToolExecutor {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use tokio::time::{Duration, timeout};
     use xagents_core::{AgentId, ToolCall, ToolCallId};
 
     #[test]
@@ -413,6 +415,37 @@ mod tests {
         let error = result.error.expect("validation error");
         assert_eq!(error.kind, ToolErrorKind::Validation);
         assert!(error.message.contains("requires a string `command`"));
+    }
+
+    #[tokio::test]
+    async fn shell_process_is_killed_when_execution_future_is_dropped() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("marker");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": "sleep 1; printf done > marker" }),
+            requested_by: AgentId::new(),
+        };
+
+        timeout(
+            Duration::from_millis(50),
+            executor.execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            ),
+        )
+        .await
+        .expect_err("execution future should be dropped by timeout");
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "timed-out shell command should not keep running after future drop"
+        );
     }
 
     #[tokio::test]
