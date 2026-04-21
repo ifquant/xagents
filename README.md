@@ -531,25 +531,32 @@ xagents trace <session-id> --sort stop-aware-outcome
 xagents trace-search --path knowledge --outcome message_merged --sort recent --limit 20
 ```
 
-当前 `trace` / `trace-search` 都支持：
+当前 `trace` / `trace-search` 都支持同一套 summary query 参数。可以按用途理解：
 
-- `--offset`
-- `--limit`
-- `--plan-control-kind`
-- `--resume-provenance`
-- `--resume-confirmation-source`
-- `--resume-stop-reason`
-- `--dominant-resume-stop-reason`
-- `--planner-rounds-consumed-min`
-- `--planner-rounds-consumed-max`
-- `--non-consuming-resumed-min`
-- `--non-consuming-resumed-max`
-- `--updated-after-ns`
-- `--updated-before-ns`
-- `--group-by path|outcome|plan-control-kind|resume-stop-reason|dominant-resume-stop-reason|path-outcome|path-plan-control-kind|outcome-plan-control-kind|path-outcome-plan-control-kind`
-- `--group-by stop-aware-outcome`
-- `--bucket-size-ns`
-- `--top-groups-limit`
+- 基础筛选：`--path`、`--outcome`、`--plan-control-kind`
+- resume 语义筛选：`--resume-provenance`、`--resume-confirmation-source`、`--resume-stop-reason`
+- dominant resume 语义筛选：`--dominant-resume-stop-reason`、`--dominant-resume-confirmation-source`、`--dominant-resume-confirmation-control-kind`
+- 计数区间筛选：`--planner-rounds-consumed-min/max`、`--non-consuming-resumed-min/max`、`--status-answer-min/max`、`--resumed-append-min/max`
+- 时间窗口筛选：`--updated-after-ns`、`--updated-before-ns`
+- 分页排序：`--offset`、`--limit`、`--sort`
+- 聚合输出：`--group-by`、`--bucket-size-ns`、`--top-groups-limit`
+
+其中 `--group-by` 支持单维和复合分析轴，例如：
+
+- `path`
+- `outcome`
+- `stop-aware-outcome`
+- `plan-control-kind`
+- `resume-stop-reason`
+- `dominant-resume-stop-reason`
+- `dominant-resume-confirmation-pattern`
+- `resumed-append-state`
+- `path-outcome`
+- `path-plan-control-kind`
+- `outcome-plan-control-kind`
+- `path-outcome-plan-control-kind`
+- `path-outcome-dominant-resume-confirmation-pattern`
+- `path-outcome-resumed-append-state`
 
 其中 `trace-search` 额外支持一组 baseline 时间窗口参数，用于趋势比较：
 
@@ -569,11 +576,14 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `stats.resume_confirmation_source_counts`
 - `stats.resume_stop_reason_counts`
 - `stats.dominant_resume_stop_reason_counts`
+- `stats.dominant_resume_confirmation_pattern_counts`
 - `stats.stop_aware_outcome_counts`
 - `stats.resumed_append_total`
 - `stats.resumed_append_traces`
+- `stats.resumed_append_state_counts`
 - `stats.path_counts`
 - `stats.outcome_counts`
+- `stats.time_buckets`
 
 CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定是否展开具体 trace。`plan_control_kind` 现在也已经进入 summary/query/aggregate 主路径，所以像 `FrontloadedFollowUp`、`DelegationStep`、`ResumedStatusFollowUp` 这类控制语义，不必再打开 trace detail 才能看见。
 
@@ -611,9 +621,13 @@ xagents trace-search --group-by path --group-by outcome
 xagents trace-search --group-by plan-control-kind
 xagents trace-search --group-by stop-aware-outcome
 xagents trace-search --group-by dominant-resume-stop-reason
+xagents trace-search --group-by dominant-resume-confirmation-pattern
+xagents trace-search --group-by resumed-append-state
 xagents trace-search --group-by path-plan-control-kind
 xagents trace-search --group-by outcome-plan-control-kind
 xagents trace-search --group-by path-outcome-plan-control-kind
+xagents trace-search --group-by path-outcome-dominant-resume-confirmation-pattern
+xagents trace-search --group-by path-outcome-resumed-append-state
 xagents trace-search --group-by path-outcome
 ```
 
@@ -625,10 +639,14 @@ xagents trace-search --group-by path-outcome
 - `stop_aware_outcome:<name>`
 - `resume_stop_reason:<name>`
 - `dominant_resume_stop_reason:<name>`
+- `dominant_resume_confirmation_pattern:<name>`
+- `resumed_append_state:<state>`
 - `path:<name>|outcome:<name>`
 - `path:<name>|plan_control_kind:<name>`
 - `outcome:<name>|plan_control_kind:<name>`
 - `path:<name>|outcome:<name>|plan_control_kind:<name>`
+- `path:<name>|outcome:<name>|dominant_resume_confirmation_pattern:<name>`
+- `path:<name>|outcome:<name>|resumed_append_state:<state>`
 
 如果你要做长期分析，可以进一步打开时间分桶和 top-N 聚合：
 
@@ -661,6 +679,8 @@ xagents trace-search \
 - `delta_stop_aware_outcome_*`
 - `delta_resume_stop_reason_*`
 - `delta_dominant_resume_stop_reason_*`
+- `delta_dominant_resume_confirmation_pattern_*`
+- `delta_resumed_append_state_*`
 - `delta_group_*`
 - `delta_bucket_*`
 
