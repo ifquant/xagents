@@ -967,6 +967,7 @@ pub struct SessionCompaction {
     pub active_events_from_seq: u64,
     pub turns_compacted: u32,
     pub summary: String,
+    #[serde(default)]
     pub memory_packet: Option<SessionMemoryPacket>,
 }
 
@@ -1426,6 +1427,27 @@ mod tests {
         assert_eq!(packet.dominant_resume_stop_reason, None);
         assert_eq!(packet.resumed_append_state, ResumedAppendState::None);
         assert!(packet.delegation_history.is_empty());
+    }
+
+    #[test]
+    fn legacy_session_compaction_defaults_memory_packet() {
+        let compaction: SessionCompaction = serde_json::from_value(serde_json::json!({
+            "session_id": "session-1",
+            "seq": 7,
+            "source_event_count": 12,
+            "active_events_from_seq": 5,
+            "turns_compacted": 3,
+            "summary": "compacted old session state"
+        }))
+        .expect("deserialize legacy session compaction");
+
+        assert_eq!(compaction.session_id, SessionId("session-1".to_string()));
+        assert_eq!(compaction.seq, 7);
+        assert_eq!(compaction.source_event_count, 12);
+        assert_eq!(compaction.active_events_from_seq, 5);
+        assert_eq!(compaction.turns_compacted, 3);
+        assert_eq!(compaction.summary, "compacted old session state");
+        assert_eq!(compaction.memory_packet, None);
     }
 
     #[test]
