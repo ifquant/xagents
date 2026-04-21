@@ -1205,7 +1205,7 @@ impl FileSessionStore {
     }
 
     async fn is_directory(path: &Path) -> Result<bool> {
-        match fs::metadata(path).await {
+        match fs::symlink_metadata(path).await {
             Ok(metadata) => Ok(metadata.is_dir()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
@@ -1213,9 +1213,27 @@ impl FileSessionStore {
     }
 
     async fn is_regular_file(path: &Path) -> Result<bool> {
-        match fs::metadata(path).await {
+        match fs::symlink_metadata(path).await {
             Ok(metadata) => Ok(metadata.is_file()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn ensure_regular_file_or_missing(path: &Path) -> Result<()> {
+        match fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.is_file() => Ok(()),
+            Ok(_) => bail!("state path is not a regular file: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn ensure_directory(path: &Path) -> Result<()> {
+        fs::create_dir_all(path).await?;
+        match fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.is_dir() => Ok(()),
+            Ok(_) => bail!("state path is not a directory: {}", path.display()),
             Err(error) => Err(error.into()),
         }
     }
@@ -1287,6 +1305,7 @@ impl FileSessionStore {
         }
 
         Self::ensure_parent(&path).await?;
+        Self::ensure_regular_file_or_missing(&path).await?;
         let data = serde_json::to_vec_pretty(&summaries)?;
         fs::write(path, data).await?;
         Ok(())
@@ -1294,7 +1313,7 @@ impl FileSessionStore {
 
     async fn ensure_parent(path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await?;
+            Self::ensure_directory(parent).await?;
         }
         Ok(())
     }
@@ -1475,6 +1494,7 @@ impl SessionStore for FileSessionStore {
     async fn append(&self, session_id: &SessionId, event: &ExecutionEvent) -> Result<()> {
         let path = self.events_path(session_id)?;
         Self::ensure_parent(&path).await?;
+        Self::ensure_regular_file_or_missing(&path).await?;
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1489,18 +1509,20 @@ impl SessionStore for FileSessionStore {
 
     async fn snapshot(&self, snapshot: &SessionSnapshot) -> Result<()> {
         let dir = self.snapshots_dir(&snapshot.session_id)?;
-        fs::create_dir_all(&dir).await?;
+        Self::ensure_directory(&dir).await?;
         let path = dir.join(format!("{:020}.json", snapshot.seq));
         let data = serde_json::to_vec_pretty(snapshot)?;
+        Self::ensure_regular_file_or_missing(&path).await?;
         fs::write(path, data).await?;
         Ok(())
     }
 
     async fn write_compaction(&self, compaction: &SessionCompaction) -> Result<()> {
         let dir = self.compactions_dir(&compaction.session_id)?;
-        fs::create_dir_all(&dir).await?;
+        Self::ensure_directory(&dir).await?;
         let path = dir.join(format!("{:020}.json", compaction.seq));
         let data = serde_json::to_vec_pretty(compaction)?;
+        Self::ensure_regular_file_or_missing(&path).await?;
         fs::write(path, data).await?;
         Ok(())
     }
@@ -2320,7 +2342,7 @@ fn current_timestamp_ns() -> Result<u128> {
 }
 
 async fn file_modified_at_ns(path: &Path) -> Result<u128> {
-    let metadata = fs::metadata(path).await?;
+    let metadata = fs::symlink_metadata(path).await?;
     Ok(metadata
         .modified()
         .context("missing modified timestamp")?
@@ -2528,6 +2550,116 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.path().join("escape.jsonl").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_session_store_rejects_symlink_state_files() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId("safe-session".to_string());
+        let outside_file = outside.path().join("outside.txt");
+        fs::write(&outside_file, "outside")
+            .await
+            .expect("outside file");
+
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        std::os::unix::fs::symlink(&outside_file, &events_path).expect("events symlink");
+        let event = ExecutionEvent::SessionStarted {
+            session_id: session_id.clone(),
+            task_id: TaskId::new(),
+            input: "test".to_string(),
+        };
+        assert!(store.append(&session_id, &event).await.is_err());
+        assert!(
+            store
+                .resume(&session_id)
+                .await
+                .expect("resume")
+                .events
+                .is_empty()
+        );
+
+        let snapshot_dir = store.snapshots_dir(&session_id).expect("snapshot dir");
+        FileSessionStore::ensure_directory(&snapshot_dir)
+            .await
+            .expect("snapshot dir");
+        std::os::unix::fs::symlink(
+            &outside_file,
+            snapshot_dir.join("00000000000000000001.json"),
+        )
+        .expect("snapshot symlink");
+        assert!(
+            store
+                .snapshot(&SessionSnapshot {
+                    session_id: session_id.clone(),
+                    task_id: TaskId::new(),
+                    seq: 1,
+                    turns_completed: 0,
+                    last_compaction_seq: None,
+                    state: ExecutionState::Idle,
+                    final_output: None,
+                    events_written: 0,
+                })
+                .await
+                .is_err()
+        );
+
+        let compaction_dir = store.compactions_dir(&session_id).expect("compaction dir");
+        FileSessionStore::ensure_directory(&compaction_dir)
+            .await
+            .expect("compaction dir");
+        std::os::unix::fs::symlink(
+            &outside_file,
+            compaction_dir.join("00000000000000000001.json"),
+        )
+        .expect("compaction symlink");
+        assert!(
+            store
+                .write_compaction(&SessionCompaction {
+                    session_id: session_id.clone(),
+                    seq: 1,
+                    source_event_count: 0,
+                    active_events_from_seq: 1,
+                    turns_compacted: 0,
+                    summary: String::new(),
+                    memory_packet: None,
+                })
+                .await
+                .is_err()
+        );
+
+        let trace_summaries_path = store
+            .trace_summaries_path(&session_id)
+            .expect("trace summaries path");
+        FileSessionStore::ensure_parent(&trace_summaries_path)
+            .await
+            .expect("trace summaries parent");
+        std::os::unix::fs::symlink(&outside_file, &trace_summaries_path)
+            .expect("trace summaries symlink");
+        assert!(
+            store
+                .update_trace_summary_index(
+                    &session_id,
+                    &ExecutionEvent::MessageMerged {
+                        trace_id: Some(PlanningTraceId::new()),
+                        task_step_id: None,
+                        content: "merged".to_string(),
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(outside_file)
+                .await
+                .expect("outside file"),
+            "outside"
+        );
     }
 
     #[tokio::test]
