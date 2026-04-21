@@ -509,14 +509,27 @@ worker 当前对 profile binding 的消费方式是：
 
 - `trace-summaries/<session-id>.json`
 
-这个索引目前只保存最小浏览信息：
+这个索引保存的是 summary/query 所需的轻量字段，而不是完整事件链：
 
 - `trace_id`
 - `request`
 - `path`
+- `plan_control_kind`
 - `instruction`
 - `outcome`
+- `observation_count`
+- `resume_count`
+- `resume_provenance`
+- `resume_confirmation_source`
+- `resume_stop_reason`
+- `dominant_resume_stop_reason`
+- `dominant_resume_confirmation_pattern`
+- `planner_rounds_consumed`
+- `non_consuming_resumed_count`
+- `status_answer_count`
+- `resumed_append_count`
 - `event_count`
+- `last_updated_at_ns`
 
 这样 `xagents-cli trace <session-id>` 不需要每次都先全量扫描事件流才能列出有用摘要；如果旧 session 还没有这个索引文件，`session` crate 仍然会回退到事件流重建 summary，保持兼容。
 
