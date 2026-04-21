@@ -2724,6 +2724,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_session_store_treats_missing_state_root_as_empty_on_read() {
+        let dir = tempdir().expect("tempdir");
+        let state_dir = dir.path().join("missing-state");
+        let store = FileSessionStore::new(&state_dir);
+        let session_id = SessionId("empty-session".to_string());
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+
+        assert!(!state_dir.exists());
+        assert!(resumed.events.is_empty());
+        assert!(resumed.active_events.is_empty());
+        assert!(resumed.latest_snapshot.is_none());
+        assert!(resumed.latest_compaction.is_none());
+        assert!(
+            store
+                .list_session_ids()
+                .await
+                .expect("session ids")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn file_session_store_creates_missing_state_root_on_write() {
+        let dir = tempdir().expect("tempdir");
+        let state_dir = dir.path().join("missing-state");
+        let store = FileSessionStore::new(&state_dir);
+        let session_id = SessionId("new-session".to_string());
+        let event = ExecutionEvent::SessionStarted {
+            session_id: session_id.clone(),
+            task_id: TaskId::new(),
+            input: "test".to_string(),
+        };
+
+        store.append(&session_id, &event).await.expect("append");
+
+        assert!(
+            FileSessionStore::is_directory(&state_dir)
+                .await
+                .expect("state dir metadata")
+        );
+        assert_eq!(
+            store.list_session_ids().await.expect("session ids"),
+            vec![session_id]
+        );
+    }
+
+    #[tokio::test]
     async fn file_session_store_ignores_invalid_session_ids_from_indexes() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
