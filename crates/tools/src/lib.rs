@@ -20,6 +20,19 @@ pub trait ToolExecutor: Send + Sync {
 pub struct BasicToolExecutor;
 
 impl BasicToolExecutor {
+    async fn canonical_workspace_root(&self, working_dir: &Path) -> Result<PathBuf> {
+        let root = tokio::fs::canonicalize(working_dir)
+            .await
+            .context("canonicalize tool working directory")?;
+        if !root.is_dir() {
+            bail!(
+                "tool working directory is not a directory: {}",
+                root.display()
+            );
+        }
+        Ok(root)
+    }
+
     async fn resolve_workspace_path(&self, path: &str, working_dir: &Path) -> Result<PathBuf> {
         let requested = Path::new(path);
         if requested.components().any(|component| {
@@ -31,9 +44,7 @@ impl BasicToolExecutor {
             bail!("tool path must stay within the working directory: {path}");
         }
 
-        let root = tokio::fs::canonicalize(working_dir)
-            .await
-            .context("canonicalize tool working directory")?;
+        let root = self.canonical_workspace_root(working_dir).await?;
         let full_path = root.join(requested);
         let canonical = tokio::fs::canonicalize(&full_path)
             .await
@@ -45,10 +56,11 @@ impl BasicToolExecutor {
     }
 
     async fn run_shell(&self, command: &str, working_dir: &Path) -> Result<ToolResult> {
+        let root = self.canonical_workspace_root(working_dir).await?;
         let output = Command::new("sh")
             .arg("-lc")
             .arg(command)
-            .current_dir(working_dir)
+            .current_dir(root)
             .output()
             .await?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -126,9 +138,7 @@ impl BasicToolExecutor {
             .unwrap_or_default();
         let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
         let full_path = self.resolve_workspace_path(path, working_dir).await?;
-        let root = tokio::fs::canonicalize(working_dir)
-            .await
-            .context("canonicalize tool working directory")?;
+        let root = self.canonical_workspace_root(working_dir).await?;
         let relative_path = full_path.strip_prefix(&root).unwrap_or(&full_path);
         let search_path = if relative_path.as_os_str().is_empty() {
             Path::new(".")
@@ -279,6 +289,69 @@ mod tests {
 
         assert_eq!(shell.permission, ToolPermissionLevel::Execute);
         assert!(!shell.auto_allowed);
+    }
+
+    #[tokio::test]
+    async fn shell_runs_from_canonical_working_directory() {
+        let dir = tempdir().expect("tempdir");
+        let link = dir.path().join("workspace-link");
+        let workspace = dir.path().join("workspace");
+        tokio::fs::create_dir(&workspace)
+            .await
+            .expect("workspace dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&workspace, &link).expect("workspace symlink");
+
+        let working_dir = if cfg!(unix) { &link } else { &workspace };
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": "pwd" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: working_dir.to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(result.success);
+        assert_eq!(
+            result.output["stdout"].as_str().expect("stdout").trim(),
+            tokio::fs::canonicalize(&workspace)
+                .await
+                .expect("canonical workspace")
+                .to_string_lossy()
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_rejects_file_working_directory() {
+        let dir = tempdir().expect("tempdir");
+        let file = dir.path().join("not-dir");
+        tokio::fs::write(&file, "not a directory")
+            .await
+            .expect("write file");
+
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": "pwd" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(&call, &ToolContext { working_dir: file })
+            .await;
+
+        assert!(result.is_err());
     }
 
     #[tokio::test]

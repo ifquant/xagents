@@ -254,6 +254,8 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 `filesystem` / `search` 只接受工作目录内路径。`search` 在调用 `rg` / `grep` 前会先 canonicalize 校验路径，再转回 workspace-relative path 交给底层命令，并用 `--` 分隔搜索词，避免以 `-` 开头的 pattern 被当作选项解析，同时保持后续 follow-up read 能继续消费相对路径。
 
+即使 shell 已被 profile 显式 opt-in，执行前也会先 canonicalize 工作目录，并拒绝非目录 working dir；这样 shell 子进程看到的是稳定的真实 workspace root，而不是未经确认的调用方路径。
+
 ### `session`
 
 当前恢复模型：
