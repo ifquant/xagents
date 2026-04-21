@@ -860,8 +860,10 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     {
         println!("{line}");
     }
-    for (pattern, count) in &result.stats.dominant_resume_confirmation_pattern_counts {
-        println!("stats_dominant_resume_confirmation_pattern_{pattern}={count}");
+    for line in dominant_resume_confirmation_pattern_count_lines(
+        &result.stats.dominant_resume_confirmation_pattern_counts,
+    ) {
+        println!("{line}");
     }
     for (outcome, count) in &result.stats.stop_aware_outcome_counts {
         println!("stats_stop_aware_outcome_{outcome}={count}");
@@ -928,11 +930,12 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         ) {
             println!("{line}");
         }
-        for (pattern, count) in &comparison
-            .baseline_stats
-            .dominant_resume_confirmation_pattern_counts
-        {
-            println!("baseline_stats_dominant_resume_confirmation_pattern_{pattern}={count}");
+        for line in dominant_resume_confirmation_pattern_baseline_count_lines(
+            &comparison
+                .baseline_stats
+                .dominant_resume_confirmation_pattern_counts,
+        ) {
+            println!("{line}");
         }
         for (outcome, count) in &comparison.baseline_stats.stop_aware_outcome_counts {
             println!("baseline_stats_stop_aware_outcome_{outcome}={count}");
@@ -971,8 +974,10 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         {
             println!("{line}");
         }
-        for (pattern, delta) in &comparison.dominant_resume_confirmation_pattern_deltas {
-            println!("delta_dominant_resume_confirmation_pattern_{pattern}={delta}");
+        for line in dominant_resume_confirmation_pattern_delta_lines(
+            &comparison.dominant_resume_confirmation_pattern_deltas,
+        ) {
+            println!("{line}");
         }
         for (outcome, delta) in &comparison.stop_aware_outcome_deltas {
             println!("delta_stop_aware_outcome_{outcome}={delta}");
@@ -1219,6 +1224,39 @@ fn resume_confirmation_source_delta_lines(deltas: &BTreeMap<String, isize>) -> V
     deltas
         .iter()
         .map(|(source, delta)| format!("delta_resume_confirmation_source_{source}={delta}"))
+        .collect()
+}
+
+fn dominant_resume_confirmation_pattern_count_lines(
+    counts: &BTreeMap<String, usize>,
+) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(pattern, count)| {
+            format!("stats_dominant_resume_confirmation_pattern_{pattern}={count}")
+        })
+        .collect()
+}
+
+fn dominant_resume_confirmation_pattern_baseline_count_lines(
+    counts: &BTreeMap<String, usize>,
+) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(pattern, count)| {
+            format!("baseline_stats_dominant_resume_confirmation_pattern_{pattern}={count}")
+        })
+        .collect()
+}
+
+fn dominant_resume_confirmation_pattern_delta_lines(
+    deltas: &BTreeMap<String, isize>,
+) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(pattern, delta)| {
+            format!("delta_dominant_resume_confirmation_pattern_{pattern}={delta}")
+        })
         .collect()
 }
 
@@ -2080,6 +2118,57 @@ mod tests {
             [
                 "delta_resume_confirmation_source_HistoryBased=-5".to_string(),
                 "delta_resume_confirmation_source_LowBudget=8".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dominant_resume_confirmation_pattern_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([
+            (
+                "source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp".to_string(),
+                3,
+            ),
+            (
+                "source:LowBudget|control_kind:ResumedResumeConfirmationFollowUp".to_string(),
+                10,
+            ),
+        ]);
+
+        assert_eq!(
+            dominant_resume_confirmation_pattern_count_lines(&counts),
+            [
+                "stats_dominant_resume_confirmation_pattern_source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp=3".to_string(),
+                "stats_dominant_resume_confirmation_pattern_source:LowBudget|control_kind:ResumedResumeConfirmationFollowUp=10".to_string(),
+            ]
+        );
+        assert_eq!(
+            dominant_resume_confirmation_pattern_baseline_count_lines(&counts),
+            [
+                "baseline_stats_dominant_resume_confirmation_pattern_source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp=3".to_string(),
+                "baseline_stats_dominant_resume_confirmation_pattern_source:LowBudget|control_kind:ResumedResumeConfirmationFollowUp=10".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dominant_resume_confirmation_pattern_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([
+            (
+                "source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp".to_string(),
+                -3,
+            ),
+            (
+                "source:LowBudget|control_kind:ResumedResumeConfirmationFollowUp".to_string(),
+                6,
+            ),
+        ]);
+
+        assert_eq!(
+            dominant_resume_confirmation_pattern_delta_lines(&deltas),
+            [
+                "delta_dominant_resume_confirmation_pattern_source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp=-3".to_string(),
+                "delta_dominant_resume_confirmation_pattern_source:LowBudget|control_kind:ResumedResumeConfirmationFollowUp=6".to_string(),
             ]
         );
     }
