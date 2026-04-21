@@ -1062,6 +1062,21 @@ mod tests {
     }
 
     #[test]
+    fn checked_in_coding_profile_does_not_auto_approve_shell() {
+        let profile: AgentProfile =
+            serde_json::from_str(include_str!("../../../profiles/coding-default.json"))
+                .expect("load checked-in coding profile");
+
+        assert!(profile.tool_allowlist.contains(&"shell".to_string()));
+        assert!(
+            !profile
+                .permission_policy
+                .allowlist
+                .contains(&"shell".to_string())
+        );
+    }
+
+    #[test]
     fn model_follow_up_directive_round_trips() {
         let directive = ModelFollowUpDirective {
             action: QueueUpdateAction::Replace,

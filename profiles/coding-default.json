@@ -36,7 +36,6 @@
   "result_schema": "text/plain",
   "permission_policy": {
     "allowlist": [
-      "shell",
       "filesystem",
       "search"
     ],

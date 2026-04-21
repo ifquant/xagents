@@ -111,16 +111,16 @@ cargo package --workspace --locked
 cargo run -p xagents-cli -- --help
 ```
 
-跑一个最小 shell 闭环：
+跑一个默认安全 profile 下的只读工具闭环：
 
 ```bash
-cargo run -p xagents-cli -- run "shell:printf 'hello xagents\n'"
+cargo run -p xagents-cli -- run "search:needle:."
 ```
 
 用显式 profile 跑任务：
 
 ```bash
-cargo run -p xagents-cli -- run --profile coding-default "shell:printf 'hello xagents\n'"
+cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 ```
 
 跑一个最小多轮示例：
@@ -169,7 +169,7 @@ cargo run -p xagents-cli -- trace <session-id> <trace-id>
 基于已有 session 继续执行：
 
 ```bash
-cargo run -p xagents-cli -- continue <session-id> "shell:printf 'next turn\n'"
+cargo run -p xagents-cli -- continue <session-id> "继续"
 ```
 
 把 schema bundle 以 pretty JSON 打印到 stdout：
@@ -237,6 +237,8 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `filesystem`
 - `search`
 - `web` stub：已注册 tool spec，但当前会返回 `NotImplemented`，作为后续网络工具入口预留
+
+随仓发布的 `coding-default` profile 会注册 `shell`，但不会把它放进 `permission_policy.allowlist` 的自动批准集合。需要执行 shell 的实验 profile 应显式 opt-in，而不是复用默认 profile 的自动权限。
 
 ### `session`
 

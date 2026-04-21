@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1124,31 +1124,50 @@ impl FileSessionStore {
         }
     }
 
-    fn events_path(&self, session_id: &SessionId) -> PathBuf {
-        self.base_dir
-            .join("events")
-            .join(format!("{}.jsonl", session_id.0))
+    fn session_storage_key(session_id: &SessionId) -> Result<&str> {
+        let key = session_id.0.as_str();
+        if key.is_empty()
+            || matches!(key, "." | "..")
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            bail!(
+                "invalid session id for file-backed storage: {}",
+                session_id.0
+            );
+        }
+        Ok(key)
     }
 
-    fn snapshots_dir(&self, session_id: &SessionId) -> PathBuf {
-        self.base_dir.join("snapshots").join(&session_id.0)
+    fn events_path(&self, session_id: &SessionId) -> Result<PathBuf> {
+        let key = Self::session_storage_key(session_id)?;
+        Ok(self.base_dir.join("events").join(format!("{key}.jsonl")))
     }
 
-    fn compactions_dir(&self, session_id: &SessionId) -> PathBuf {
-        self.base_dir.join("compactions").join(&session_id.0)
+    fn snapshots_dir(&self, session_id: &SessionId) -> Result<PathBuf> {
+        let key = Self::session_storage_key(session_id)?;
+        Ok(self.base_dir.join("snapshots").join(key))
     }
 
-    fn trace_summaries_path(&self, session_id: &SessionId) -> PathBuf {
-        self.base_dir
+    fn compactions_dir(&self, session_id: &SessionId) -> Result<PathBuf> {
+        let key = Self::session_storage_key(session_id)?;
+        Ok(self.base_dir.join("compactions").join(key))
+    }
+
+    fn trace_summaries_path(&self, session_id: &SessionId) -> Result<PathBuf> {
+        let key = Self::session_storage_key(session_id)?;
+        Ok(self
+            .base_dir
             .join("trace-summaries")
-            .join(format!("{}.json", session_id.0))
+            .join(format!("{key}.json")))
     }
 
     async fn load_trace_summary_index(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<Vec<PlanningTraceSummary>>> {
-        let path = self.trace_summaries_path(session_id);
+        let path = self.trace_summaries_path(session_id)?;
         if !path.exists() {
             return Ok(None);
         }
@@ -1167,7 +1186,7 @@ impl FileSessionStore {
             return Ok(());
         };
 
-        let path = self.trace_summaries_path(session_id);
+        let path = self.trace_summaries_path(session_id)?;
         let mut summaries = self
             .load_trace_summary_index(session_id)
             .await?
@@ -1380,7 +1399,7 @@ impl FileSessionStore {
 #[async_trait]
 impl SessionStore for FileSessionStore {
     async fn append(&self, session_id: &SessionId, event: &ExecutionEvent) -> Result<()> {
-        let path = self.events_path(session_id);
+        let path = self.events_path(session_id)?;
         Self::ensure_parent(&path).await?;
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -1395,7 +1414,7 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn snapshot(&self, snapshot: &SessionSnapshot) -> Result<()> {
-        let dir = self.snapshots_dir(&snapshot.session_id);
+        let dir = self.snapshots_dir(&snapshot.session_id)?;
         fs::create_dir_all(&dir).await?;
         let path = dir.join(format!("{:020}.json", snapshot.seq));
         let data = serde_json::to_vec_pretty(snapshot)?;
@@ -1404,7 +1423,7 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn write_compaction(&self, compaction: &SessionCompaction) -> Result<()> {
-        let dir = self.compactions_dir(&compaction.session_id);
+        let dir = self.compactions_dir(&compaction.session_id)?;
         fs::create_dir_all(&dir).await?;
         let path = dir.join(format!("{:020}.json", compaction.seq));
         let data = serde_json::to_vec_pretty(compaction)?;
@@ -1413,7 +1432,7 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn resume(&self, session_id: &SessionId) -> Result<SessionRecord> {
-        let events_path = self.events_path(session_id);
+        let events_path = self.events_path(session_id)?;
         let mut events = Vec::new();
         if events_path.exists() {
             let content = fs::read_to_string(&events_path).await?;
@@ -1422,7 +1441,7 @@ impl SessionStore for FileSessionStore {
             }
         }
 
-        let snapshot_dir = self.snapshots_dir(session_id);
+        let snapshot_dir = self.snapshots_dir(session_id)?;
         let latest_snapshot = if snapshot_dir.exists() {
             let mut dir = fs::read_dir(&snapshot_dir).await?;
             let mut latest: Option<PathBuf> = None;
@@ -1446,7 +1465,7 @@ impl SessionStore for FileSessionStore {
             None
         };
 
-        let compaction_dir = self.compactions_dir(session_id);
+        let compaction_dir = self.compactions_dir(session_id)?;
         let latest_compaction = if compaction_dir.exists() {
             let mut dir = fs::read_dir(&compaction_dir).await?;
             let mut latest: Option<PathBuf> = None;
@@ -2378,6 +2397,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn file_session_store_rejects_path_traversal_session_ids() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let malicious_session_id = SessionId("../escape".to_string());
+        let event = ExecutionEvent::SessionStarted {
+            session_id: malicious_session_id.clone(),
+            task_id: TaskId::new(),
+            input: "test".to_string(),
+        };
+
+        assert!(store.append(&malicious_session_id, &event).await.is_err());
+        assert!(store.resume(&malicious_session_id).await.is_err());
+        assert!(
+            store
+                .snapshot(&SessionSnapshot {
+                    session_id: malicious_session_id.clone(),
+                    task_id: TaskId::new(),
+                    seq: 1,
+                    turns_completed: 0,
+                    last_compaction_seq: None,
+                    state: ExecutionState::Idle,
+                    final_output: None,
+                    events_written: 0,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .write_compaction(&SessionCompaction {
+                    session_id: malicious_session_id,
+                    seq: 1,
+                    source_event_count: 0,
+                    active_events_from_seq: 1,
+                    turns_compacted: 0,
+                    summary: String::new(),
+                    memory_packet: None,
+                })
+                .await
+                .is_err()
+        );
+        assert!(!dir.path().join("escape.jsonl").exists());
+    }
+
     #[test]
     fn session_record_groups_events_by_planning_trace() {
         let trace_id = PlanningTraceId::new();
@@ -3243,7 +3307,7 @@ mod tests {
             planning_trace_summaries: Vec::new(),
         };
 
-        let events_path = store.events_path(&session_id);
+        let events_path = store.events_path(&session_id).expect("events path");
         FileSessionStore::ensure_parent(&events_path)
             .await
             .expect("ensure parent");
@@ -6517,7 +6581,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history".to_string()),
@@ -6639,7 +6705,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history".to_string()),
@@ -7215,7 +7283,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history".to_string()),
@@ -7637,7 +7707,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&low),
+            store
+                .trace_summaries_path(&low)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![PlanningTraceSummary {
                 trace_id: PlanningTraceId("trace-low".to_string()),
                 request: Some("low".to_string()),
@@ -7665,7 +7737,9 @@ mod tests {
         .expect("write low summary");
 
         fs::write(
-            store.trace_summaries_path(&high),
+            store
+                .trace_summaries_path(&high)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![PlanningTraceSummary {
                 trace_id: PlanningTraceId("trace-high".to_string()),
                 request: Some("high".to_string()),
@@ -7755,7 +7829,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&baseline),
+            store
+                .trace_summaries_path(&baseline)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![PlanningTraceSummary {
                 trace_id: PlanningTraceId("trace-stop-baseline".to_string()),
                 request: Some("baseline".to_string()),
@@ -7783,7 +7859,9 @@ mod tests {
         .expect("write baseline summary");
 
         fs::write(
-            store.trace_summaries_path(&current),
+            store
+                .trace_summaries_path(&current)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-stop-history".to_string()),
@@ -7918,7 +7996,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history-stop".to_string()),
@@ -8064,7 +8144,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-none".to_string()),
@@ -8203,7 +8285,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history-none".to_string()),
@@ -8345,7 +8429,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history-none".to_string()),
@@ -8489,7 +8575,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history-none".to_string()),
@@ -8632,7 +8720,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-history-none".to_string()),
@@ -8775,7 +8865,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-model-single".to_string()),
@@ -8917,7 +9009,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-model-single".to_string()),
@@ -9059,7 +9153,9 @@ mod tests {
             .expect("trace summaries dir");
 
         fs::write(
-            store.trace_summaries_path(&session_id),
+            store
+                .trace_summaries_path(&session_id)
+                .expect("trace summaries path"),
             serde_json::to_vec_pretty(&vec![
                 PlanningTraceSummary {
                     trace_id: PlanningTraceId("trace-message-single".to_string()),
