@@ -216,7 +216,7 @@ impl ToolExecutor for BasicToolExecutor {
                 input_schema: json!({ "type": "object", "required": ["command"] }),
                 output_schema: json!({ "type": "object", "properties": { "stdout": { "type": "string" } } }),
                 permission: ToolPermissionLevel::Execute,
-                auto_allowed: true,
+                auto_allowed: false,
                 streaming: true,
                 error_kinds: vec![ToolErrorKind::ExecutionFailed, ToolErrorKind::Timeout],
             },
@@ -256,6 +256,19 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use xagents_core::{AgentId, ToolCall, ToolCallId};
+
+    #[test]
+    fn shell_tool_spec_is_not_auto_allowed() {
+        let executor = BasicToolExecutor;
+        let specs = executor.specs();
+        let shell = specs
+            .iter()
+            .find(|spec| spec.name == "shell")
+            .expect("shell spec");
+
+        assert_eq!(shell.permission, ToolPermissionLevel::Execute);
+        assert!(!shell.auto_allowed);
+    }
 
     #[tokio::test]
     async fn filesystem_read_returns_file_content() {

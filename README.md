@@ -250,7 +250,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - `search`
 - `web` stub：已注册 tool spec，但当前会返回 `NotImplemented`，作为后续网络工具入口预留
 
-随仓发布的 `coding-default` profile 会注册 `shell`，但不会把它放进 `permission_policy.allowlist` 的自动批准集合。需要执行 shell 的实验 profile 应显式 opt-in，而不是复用默认 profile 的自动权限。
+随仓发布的 `coding-default` profile 会注册 `shell`，但不会把它放进 `permission_policy.allowlist` 的自动批准集合。`shell` 的 tool spec 也不会把自己声明成 `auto_allowed`；需要执行 shell 的实验 profile 应显式 opt-in，而不是复用默认 profile 的自动权限。
 
 ### `session`
 
