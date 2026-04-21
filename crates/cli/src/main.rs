@@ -753,9 +753,8 @@ fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
 }
 
 fn print_trace_summary(trace: &PlanningTraceSummary) {
-    println!("trace_id={}", trace.trace_id.0);
-    if let Some(request) = &trace.request {
-        println!("trace_request={request}");
+    for line in trace_identity_lines(trace) {
+        println!("{line}");
     }
     if let Some(path) = &trace.path {
         println!("trace_path={path:?}");
@@ -1371,6 +1370,14 @@ fn aggregate_option_lines(stats: &PlanningTraceAggregateStats) -> Vec<String> {
     }
     if let Some(top_groups_limit) = stats.top_groups_limit {
         lines.push(format!("stats_top_groups_limit={top_groups_limit}"));
+    }
+    lines
+}
+
+fn trace_identity_lines(trace: &PlanningTraceSummary) -> Vec<String> {
+    let mut lines = vec![format!("trace_id={}", trace.trace_id.0)];
+    if let Some(request) = &trace.request {
+        lines.push(format!("trace_request={request}"));
     }
     lines
 }
@@ -2492,5 +2499,52 @@ mod tests {
         let stats = empty_aggregate_stats();
 
         assert!(aggregate_option_lines(&stats).is_empty());
+    }
+
+    fn trace_summary_with_request(request: Option<&str>) -> PlanningTraceSummary {
+        PlanningTraceSummary {
+            trace_id: PlanningTraceId("trace-1".to_string()),
+            request: request.map(str::to_string),
+            path: None,
+            plan_control_kind: None,
+            instruction: None,
+            outcome: None,
+            observation_count: 0,
+            resume_count: 0,
+            resume_provenance: None,
+            resume_confirmation_source: None,
+            resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
+            dominant_resume_confirmation_pattern: None,
+            planner_rounds_consumed: 0,
+            non_consuming_resumed_count: 0,
+            status_answer_count: 0,
+            resumed_append_count: 0,
+            event_count: 0,
+            last_updated_at_ns: 0,
+        }
+    }
+
+    #[test]
+    fn trace_identity_output_lines_are_stable() {
+        let trace = trace_summary_with_request(Some("继续"));
+
+        assert_eq!(
+            trace_identity_lines(&trace),
+            [
+                "trace_id=trace-1".to_string(),
+                "trace_request=继续".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_identity_output_lines_skip_absent_request() {
+        let trace = trace_summary_with_request(None);
+
+        assert_eq!(
+            trace_identity_lines(&trace),
+            ["trace_id=trace-1".to_string()]
+        );
     }
 }
