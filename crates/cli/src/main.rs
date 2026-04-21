@@ -914,6 +914,14 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
             comparison.baseline_stats.non_consuming_resumed_traces
         );
         println!(
+            "baseline_stats_status_answer_total={}",
+            comparison.baseline_stats.status_answer_total
+        );
+        println!(
+            "baseline_stats_status_answer_traces={}",
+            comparison.baseline_stats.status_answer_traces
+        );
+        println!(
             "baseline_stats_resumed_append_total={}",
             comparison.baseline_stats.resumed_append_total
         );
