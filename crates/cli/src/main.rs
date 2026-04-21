@@ -830,14 +830,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         result.stats.planner_rounds_consumed_total
     );
     println!("stats_consuming_traces={}", result.stats.consuming_traces);
-    println!(
-        "stats_non_consuming_resumed_total={}",
-        result.stats.non_consuming_resumed_total
-    );
-    println!(
-        "stats_non_consuming_resumed_traces={}",
-        result.stats.non_consuming_resumed_traces
-    );
+    for line in non_consuming_resumed_lines(&result.stats) {
+        println!("{line}");
+    }
     for line in status_answer_lines(&result.stats) {
         println!("{line}");
     }
@@ -901,14 +896,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
             "baseline_stats_consuming_traces={}",
             comparison.baseline_stats.consuming_traces
         );
-        println!(
-            "baseline_stats_non_consuming_resumed_total={}",
-            comparison.baseline_stats.non_consuming_resumed_total
-        );
-        println!(
-            "baseline_stats_non_consuming_resumed_traces={}",
-            comparison.baseline_stats.non_consuming_resumed_traces
-        );
+        for line in baseline_non_consuming_resumed_lines(comparison) {
+            println!("{line}");
+        }
         for line in baseline_status_answer_lines(comparison) {
             println!("{line}");
         }
@@ -1011,10 +1001,38 @@ fn baseline_status_answer_lines(comparison: &PlanningTraceAggregateComparison) -
     ]
 }
 
+fn baseline_non_consuming_resumed_lines(
+    comparison: &PlanningTraceAggregateComparison,
+) -> [String; 2] {
+    [
+        format!(
+            "baseline_stats_non_consuming_resumed_total={}",
+            comparison.baseline_stats.non_consuming_resumed_total
+        ),
+        format!(
+            "baseline_stats_non_consuming_resumed_traces={}",
+            comparison.baseline_stats.non_consuming_resumed_traces
+        ),
+    ]
+}
+
 fn status_answer_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
     [
         format!("stats_status_answer_total={}", stats.status_answer_total),
         format!("stats_status_answer_traces={}", stats.status_answer_traces),
+    ]
+}
+
+fn non_consuming_resumed_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
+    [
+        format!(
+            "stats_non_consuming_resumed_total={}",
+            stats.non_consuming_resumed_total
+        ),
+        format!(
+            "stats_non_consuming_resumed_traces={}",
+            stats.non_consuming_resumed_traces
+        ),
     ]
 }
 
@@ -1509,6 +1527,51 @@ mod tests {
             [
                 "stats_status_answer_total=11".to_string(),
                 "stats_status_answer_traces=5".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn baseline_non_consuming_resumed_output_lines_are_stable() {
+        let mut baseline_stats = empty_aggregate_stats();
+        baseline_stats.non_consuming_resumed_total = 13;
+        baseline_stats.non_consuming_resumed_traces = 6;
+        let comparison = PlanningTraceAggregateComparison {
+            plan_control_kind_deltas: BTreeMap::new(),
+            baseline_stats,
+            resumed_append_state_deltas: BTreeMap::new(),
+            resume_provenance_deltas: BTreeMap::new(),
+            resume_confirmation_source_deltas: BTreeMap::new(),
+            resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_confirmation_pattern_deltas: BTreeMap::new(),
+            stop_aware_outcome_deltas: BTreeMap::new(),
+            path_deltas: BTreeMap::new(),
+            outcome_deltas: BTreeMap::new(),
+            grouped_deltas: BTreeMap::new(),
+            time_bucket_deltas: BTreeMap::new(),
+        };
+
+        assert_eq!(
+            baseline_non_consuming_resumed_lines(&comparison),
+            [
+                "baseline_stats_non_consuming_resumed_total=13".to_string(),
+                "baseline_stats_non_consuming_resumed_traces=6".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn current_non_consuming_resumed_output_lines_are_stable() {
+        let mut stats = empty_aggregate_stats();
+        stats.non_consuming_resumed_total = 17;
+        stats.non_consuming_resumed_traces = 8;
+
+        assert_eq!(
+            non_consuming_resumed_lines(&stats),
+            [
+                "stats_non_consuming_resumed_total=17".to_string(),
+                "stats_non_consuming_resumed_traces=8".to_string(),
             ]
         );
     }
