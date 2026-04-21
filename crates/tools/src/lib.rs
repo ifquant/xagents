@@ -37,6 +37,21 @@ impl BasicToolExecutor {
         }
     }
 
+    fn required_string_argument<'a>(
+        arguments: &'a Value,
+        tool_name: &str,
+        argument_name: &str,
+    ) -> Result<&'a str, ToolResult> {
+        arguments
+            .get(argument_name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Self::validation_error(format!(
+                    "{tool_name} tool requires a string `{argument_name}` argument"
+                ))
+            })
+    }
+
     async fn canonical_workspace_root(&self, working_dir: &Path) -> Result<PathBuf> {
         let root = tokio::fs::canonicalize(working_dir)
             .await
@@ -108,11 +123,14 @@ impl BasicToolExecutor {
     }
 
     async fn run_filesystem(&self, arguments: &Value, working_dir: &Path) -> Result<ToolResult> {
-        let action = arguments
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("read");
-        let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+        let action = match Self::required_string_argument(arguments, "filesystem", "action") {
+            Ok(action) => action,
+            Err(error) => return Ok(error),
+        };
+        let path = match Self::required_string_argument(arguments, "filesystem", "path") {
+            Ok(path) => path,
+            Err(error) => return Ok(error),
+        };
         let full_path = self.resolve_workspace_path(path, working_dir).await?;
         match action {
             "read" => {
@@ -148,11 +166,19 @@ impl BasicToolExecutor {
     }
 
     async fn run_search(&self, arguments: &Value, working_dir: &Path) -> Result<ToolResult> {
-        let pattern = arguments
-            .get("pattern")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
+        let pattern = match Self::required_string_argument(arguments, "search", "pattern") {
+            Ok(pattern) => pattern,
+            Err(error) => return Ok(error),
+        };
+        if pattern.is_empty() {
+            return Ok(Self::validation_error(
+                "search tool requires a non-empty `pattern` argument",
+            ));
+        }
+        let path = match Self::required_string_argument(arguments, "search", "path") {
+            Ok(path) => path,
+            Err(error) => return Ok(error),
+        };
         let full_path = self.resolve_workspace_path(path, working_dir).await?;
         let root = self.canonical_workspace_root(working_dir).await?;
         let relative_path = full_path.strip_prefix(&root).unwrap_or(&full_path);
@@ -480,6 +506,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filesystem_rejects_missing_required_arguments() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "filesystem".to_string(),
+            arguments: json!({ "action": "list" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(!result.success);
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("requires a string `path`"));
+    }
+
+    #[tokio::test]
     async fn filesystem_rejects_paths_outside_working_dir() {
         let dir = tempdir().expect("tempdir");
         let outside = tempdir().expect("outside tempdir");
@@ -600,6 +653,40 @@ mod tests {
                 .expect("stdout")
                 .contains("-needle")
         );
+    }
+
+    #[tokio::test]
+    async fn search_rejects_missing_or_empty_pattern_argument() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+
+        for arguments in [
+            json!({ "path": "." }),
+            json!({ "pattern": "", "path": "." }),
+        ] {
+            let call = ToolCall {
+                id: ToolCallId::new(),
+                tool_name: "search".to_string(),
+                arguments,
+                requested_by: AgentId::new(),
+            };
+
+            let result = executor
+                .execute(
+                    &call,
+                    &ToolContext {
+                        working_dir: dir.path().to_path_buf(),
+                    },
+                )
+                .await
+                .expect("execute");
+
+            assert!(!result.success);
+            assert_eq!(
+                result.error.expect("validation error").kind,
+                ToolErrorKind::Validation
+            );
+        }
     }
 
     #[tokio::test]
