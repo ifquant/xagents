@@ -1508,7 +1508,7 @@ impl SessionStore for FileSessionStore {
     async fn resume(&self, session_id: &SessionId) -> Result<SessionRecord> {
         let events_path = self.events_path(session_id)?;
         let mut events = Vec::new();
-        if events_path.exists() {
+        if Self::is_regular_file(&events_path).await? {
             let content = fs::read_to_string(&events_path).await?;
             for line in content.lines().filter(|line| !line.trim().is_empty()) {
                 events.push(serde_json::from_str::<ExecutionEvent>(line)?);
@@ -2583,6 +2583,27 @@ mod tests {
                 .expect("session ids")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn resume_treats_event_file_placeholder_as_empty() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let events_path = store.events_path(&session_id).expect("events path");
+
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        fs::create_dir(&events_path)
+            .await
+            .expect("events sidecar dir");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert!(resumed.events.is_empty());
+        assert!(resumed.active_events.is_empty());
+        assert!(resumed.latest_snapshot.is_none());
+        assert!(resumed.latest_compaction.is_none());
     }
 
     #[tokio::test]

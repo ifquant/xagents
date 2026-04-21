@@ -203,7 +203,7 @@ cargo run -p xagents-cli -- schema
 
 如果 `events/`、`trace-summaries/`、`snapshots/<session-id>` 或 `compactions/<session-id>` 这些本应是目录的路径被普通文件占用，读取侧会把它们当成空目录处理，而不是让全局 `trace-search` 或 `resume` 直接失败。
 
-`trace-summaries/<session-id>.json` 是可重建的派生缓存。如果这个文件缺失、是旧格式、JSON 损坏，或者该路径不是普通文件，`resume` / `trace-search` 会回退到 events JSONL 重建 trace summary。相比之下，events、snapshot、compaction 是恢复语义的一部分；合法状态文件本身损坏时仍会暴露错误。
+`events/<session-id>.jsonl` 如果缺失或该路径不是普通文件，`resume` 会按空事件流处理；这让目录占位这类不完整本地状态不会阻断一次空恢复。`trace-summaries/<session-id>.json` 是可重建的派生缓存。如果这个文件缺失、是旧格式、JSON 损坏，或者该路径不是普通文件，`resume` / `trace-search` 会回退到 events JSONL 重建 trace summary。相比之下，snapshot、compaction 是恢复语义的一部分；合法状态文件本身损坏时仍会暴露错误。
 
 `profiles/` 默认相对于当前工作目录解析。如果你在仓库外运行 CLI，需要显式传入：
 
