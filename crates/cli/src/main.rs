@@ -761,28 +761,8 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     }
     println!("trace_observations={}", trace.observation_count);
     println!("trace_resumes={}", trace.resume_count);
-    if let Some(resume_provenance) = &trace.resume_provenance {
-        println!("trace_resume_provenance={resume_provenance:?}");
-    }
-    if let Some(resume_confirmation_source) = &trace.resume_confirmation_source {
-        println!("trace_resume_confirmation_source={resume_confirmation_source:?}");
-    }
-    if let Some(resume_stop_reason) = &trace.resume_stop_reason {
-        println!("trace_resume_stop_reason={resume_stop_reason:?}");
-    }
-    if let Some(dominant_resume_stop_reason) = &trace.dominant_resume_stop_reason {
-        println!("trace_dominant_resume_stop_reason={dominant_resume_stop_reason:?}");
-    }
-    if let Some(dominant_resume_confirmation_pattern) = &trace.dominant_resume_confirmation_pattern
-    {
-        println!(
-            "trace_dominant_resume_confirmation_source={:?}",
-            dominant_resume_confirmation_pattern.source
-        );
-        println!(
-            "trace_dominant_resume_confirmation_control_kind={:?}",
-            dominant_resume_confirmation_pattern.control_kind
-        );
+    for line in trace_resume_signal_lines(trace) {
+        println!("{line}");
     }
     println!(
         "trace_planner_rounds_consumed={}",
@@ -1390,6 +1370,38 @@ fn trace_context_lines(trace: &PlanningTraceSummary) -> Vec<String> {
     lines
 }
 
+fn trace_resume_signal_lines(trace: &PlanningTraceSummary) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(resume_provenance) = &trace.resume_provenance {
+        lines.push(format!("trace_resume_provenance={resume_provenance:?}"));
+    }
+    if let Some(resume_confirmation_source) = &trace.resume_confirmation_source {
+        lines.push(format!(
+            "trace_resume_confirmation_source={resume_confirmation_source:?}"
+        ));
+    }
+    if let Some(resume_stop_reason) = &trace.resume_stop_reason {
+        lines.push(format!("trace_resume_stop_reason={resume_stop_reason:?}"));
+    }
+    if let Some(dominant_resume_stop_reason) = &trace.dominant_resume_stop_reason {
+        lines.push(format!(
+            "trace_dominant_resume_stop_reason={dominant_resume_stop_reason:?}"
+        ));
+    }
+    if let Some(dominant_resume_confirmation_pattern) = &trace.dominant_resume_confirmation_pattern
+    {
+        lines.push(format!(
+            "trace_dominant_resume_confirmation_source={:?}",
+            dominant_resume_confirmation_pattern.source
+        ));
+        lines.push(format!(
+            "trace_dominant_resume_confirmation_control_kind={:?}",
+            dominant_resume_confirmation_pattern.control_kind
+        ));
+    }
+    lines
+}
+
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
     println!("session_id={}", trace.session_id.0);
     print_trace_summary(&trace.trace);
@@ -1586,6 +1598,7 @@ impl From<CliPlanControlKind> for PlanControlKind {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use xagents_core::ResumeConfirmationPattern;
     use xagents_session::PlanningTraceAggregateStats;
 
     fn empty_aggregate_stats() -> PlanningTraceAggregateStats {
@@ -2598,5 +2611,43 @@ mod tests {
                 "trace_stop_aware_outcome=history-based-clean-stop".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn trace_resume_signal_output_lines_are_stable() {
+        let trace = PlanningTraceSummary {
+            resume_provenance: Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation),
+            resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+            resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+            dominant_resume_stop_reason: Some(
+                ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+            ),
+            dominant_resume_confirmation_pattern: Some(ResumeConfirmationPattern {
+                source: ResumeConfirmationSource::LowBudget,
+                control_kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+            }),
+            ..empty_trace_summary()
+        };
+
+        assert_eq!(
+            trace_resume_signal_lines(&trace),
+            [
+                "trace_resume_provenance=HistoryBasedStatusFollowUpConfirmation".to_string(),
+                "trace_resume_confirmation_source=HistoryBased".to_string(),
+                "trace_resume_stop_reason=HistoryBasedConfirmation".to_string(),
+                "trace_dominant_resume_stop_reason=RepeatedContinuationPreservingConfirmation"
+                    .to_string(),
+                "trace_dominant_resume_confirmation_source=LowBudget".to_string(),
+                "trace_dominant_resume_confirmation_control_kind=ResumedResumeConfirmationFollowUp"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_resume_signal_output_lines_skip_absent_signals() {
+        let trace = empty_trace_summary();
+
+        assert!(trace_resume_signal_lines(&trace).is_empty());
     }
 }
