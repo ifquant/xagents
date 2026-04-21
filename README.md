@@ -178,6 +178,13 @@ cargo run -p xagents-cli -- continue <session-id> "shell:printf 'next turn\n'"
 cargo run -p xagents-cli -- schema
 ```
 
+当前 bundle 顶层包含：
+
+- `execution_event`
+- `tool_call`
+- `tool_result`
+- `session_snapshot`
+
 默认状态目录是：
 
 ```text
