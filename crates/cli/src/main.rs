@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -711,8 +711,22 @@ fn build_runtime_for_profile(state_dir: &PathBuf, profile: &AgentProfile) -> Res
 }
 
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {
+    validate_profile_name(profile_name)?;
     let path = AgentProfile::path_in(profiles_dir, profile_name);
     AgentProfile::load_from_path(path)
+}
+
+fn validate_profile_name(profile_name: &str) -> Result<()> {
+    if profile_name.is_empty() || matches!(profile_name, "." | "..") {
+        bail!("profile name must be a simple profile id: {profile_name}");
+    }
+    if !profile_name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        bail!("profile name must be a simple profile id: {profile_name}");
+    }
+    Ok(())
 }
 
 fn schema_bundle_pretty_json(bundle: &SchemaBundle) -> Result<String> {
@@ -1733,6 +1747,30 @@ mod tests {
             offset,
             &limit,
         )
+    }
+
+    #[test]
+    fn profile_name_accepts_simple_ids() {
+        for name in ["coding-default", "domain_blank", "profile.v1", "abc123"] {
+            validate_profile_name(name).expect("profile name should be accepted");
+        }
+    }
+
+    #[test]
+    fn profile_name_rejects_path_like_ids() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "nested/profile",
+            "/absolute",
+            "has space",
+        ] {
+            let error =
+                validate_profile_name(name).expect_err("profile name should reject path syntax");
+            assert!(error.to_string().contains("simple profile id"));
+        }
     }
 
     #[test]

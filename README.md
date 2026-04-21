@@ -213,6 +213,8 @@ state store 不会把符号链接当作普通 state 文件或目录处理；如�
 cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles run --profile coding-default "search:needle:."
 ```
 
+CLI 的 `--profile` 只接受简单 profile id，例如 `coding-default`、`domain_blank` 或 `profile.v1`。它不会接受 `../escape`、`nested/profile` 或绝对路径；如果要切换 profile 根目录，应使用 `--profiles-dir`，而不是把路径塞进 profile 名。
+
 ## 当前实现边界
 
 ### `core`
