@@ -44,7 +44,7 @@
 - `JSONL event log + snapshot` 持久化
 - `shell`、`filesystem`、`search` 三个可执行基础工具，以及预留的 `web` stub
 - `ModelProvider` / `KnowledgeProvider` / `ActionProvider` 三类 provider trait、`BrainRegistry` binding registry，以及 planner / critic model binding 装配
-- event / tool / snapshot schema 导出
+- event / tool call / tool result / snapshot schema 导出
 
 当前还没有做的部分：
 
