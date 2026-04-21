@@ -604,16 +604,16 @@ impl PlannerRouter for HeuristicPlannerRouter {
         ) && let Some(last_output) = planner_prompt
             .and_then(|prompt| AgentRuntime::planner_prompt_line(prompt, "last final output:"))
         {
-            let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
+            let command = AgentRuntime::shell_printf_line_command(last_output);
             return Some(AgentRuntime::planning_artifact(
                 normalized,
                 PlannedExecutionPath::Tool,
-                Some(format!("shell:printf '{escaped}\\n'")),
+                Some(format!("shell:{command}")),
                 "heuristic planner selected shell replay",
                 0.93,
                 json!({
                     "tool_name": "shell",
-                    "command": format!("printf '{escaped}\\n'")
+                    "command": command,
                 }),
                 "repeat last output",
             ));
@@ -1915,6 +1915,11 @@ impl AgentRuntime {
 
     fn shell_escape_single_quoted(input: &str) -> String {
         input.replace('\'', "'\"'\"'")
+    }
+
+    fn shell_printf_line_command(input: &str) -> String {
+        let escaped = Self::shell_escape_single_quoted(input);
+        format!("printf '%s\\n' '{escaped}'")
     }
 
     fn planner_prompt_line<'a>(planner_prompt: &'a str, prefix: &str) -> Option<&'a str> {
@@ -3423,13 +3428,11 @@ impl AgentRuntime {
         resumed_active_event_count: Option<usize>,
     ) -> ToolCall {
         let command = if let Some(planner_prompt) = resumed_planner_prompt {
-            let escaped_planner_prompt = Self::shell_escape_single_quoted(planner_prompt);
-            let escaped_input = Self::shell_escape_single_quoted(input);
             let active_events = resumed_active_event_count.unwrap_or(0);
-            format!(
-                "printf 'planner prompt: {}\\nactive events: {}\\nrequest: {}\\n'",
-                escaped_planner_prompt, active_events, escaped_input
-            )
+            let content = format!(
+                "planner prompt: {planner_prompt}\nactive events: {active_events}\nrequest: {input}"
+            );
+            Self::shell_printf_line_command(&content)
         } else {
             "printf 'runtime placeholder task executed\\n'".to_string()
         };
@@ -9900,7 +9903,46 @@ mod tests {
             .expect("resume");
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction.starts_with("shell:printf 'first run")
+            ExecutionEvent::CoordinatorPlanned { instruction, .. } if instruction.starts_with("shell:printf '%s\\n' 'first run")
+        )));
+    }
+
+    #[tokio::test]
+    async fn resumed_last_output_replay_treats_output_as_printf_data() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let initial = runtime
+            .start_task(
+                "shell:printf '%s\\n' 'percent %s \\c keep'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        let continued = runtime
+            .continue_session(
+                initial.session_id.clone(),
+                "repeat last output".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("continue task");
+
+        assert!(
+            continued
+                .final_output
+                .contains("\"result_summary\":\"percent %s \\\\c keep\"")
+        );
+
+        let resumed = runtime
+            .resume_session(&initial.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf '%s\\n' 'percent %s \\c keep'"
         )));
     }
 
