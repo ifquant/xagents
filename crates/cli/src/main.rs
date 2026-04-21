@@ -756,23 +756,8 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     for line in trace_identity_lines(trace) {
         println!("{line}");
     }
-    if let Some(path) = &trace.path {
-        println!("trace_path={path:?}");
-    }
-    if let Some(plan_control_kind) = &trace.plan_control_kind {
-        println!("trace_plan_control_kind={plan_control_kind:?}");
-    }
-    if let Some(instruction) = &trace.instruction {
-        println!("trace_instruction={instruction}");
-    }
-    if let Some(outcome) = &trace.outcome {
-        println!("trace_outcome={outcome}");
-        if matches!(
-            outcome.as_str(),
-            "history-based-clean-stop" | "repeated-continuation-preserving-stop"
-        ) {
-            println!("trace_stop_aware_outcome={outcome}");
-        }
+    for line in trace_context_lines(trace) {
+        println!("{line}");
     }
     println!("trace_observations={}", trace.observation_count);
     println!("trace_resumes={}", trace.resume_count);
@@ -1378,6 +1363,29 @@ fn trace_identity_lines(trace: &PlanningTraceSummary) -> Vec<String> {
     let mut lines = vec![format!("trace_id={}", trace.trace_id.0)];
     if let Some(request) = &trace.request {
         lines.push(format!("trace_request={request}"));
+    }
+    lines
+}
+
+fn trace_context_lines(trace: &PlanningTraceSummary) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(path) = &trace.path {
+        lines.push(format!("trace_path={path:?}"));
+    }
+    if let Some(plan_control_kind) = &trace.plan_control_kind {
+        lines.push(format!("trace_plan_control_kind={plan_control_kind:?}"));
+    }
+    if let Some(instruction) = &trace.instruction {
+        lines.push(format!("trace_instruction={instruction}"));
+    }
+    if let Some(outcome) = &trace.outcome {
+        lines.push(format!("trace_outcome={outcome}"));
+        if matches!(
+            outcome.as_str(),
+            "history-based-clean-stop" | "repeated-continuation-preserving-stop"
+        ) {
+            lines.push(format!("trace_stop_aware_outcome={outcome}"));
+        }
     }
     lines
 }
@@ -2501,10 +2509,10 @@ mod tests {
         assert!(aggregate_option_lines(&stats).is_empty());
     }
 
-    fn trace_summary_with_request(request: Option<&str>) -> PlanningTraceSummary {
+    fn empty_trace_summary() -> PlanningTraceSummary {
         PlanningTraceSummary {
             trace_id: PlanningTraceId("trace-1".to_string()),
-            request: request.map(str::to_string),
+            request: None,
             path: None,
             plan_control_kind: None,
             instruction: None,
@@ -2522,6 +2530,13 @@ mod tests {
             resumed_append_count: 0,
             event_count: 0,
             last_updated_at_ns: 0,
+        }
+    }
+
+    fn trace_summary_with_request(request: Option<&str>) -> PlanningTraceSummary {
+        PlanningTraceSummary {
+            request: request.map(str::to_string),
+            ..empty_trace_summary()
         }
     }
 
@@ -2545,6 +2560,43 @@ mod tests {
         assert_eq!(
             trace_identity_lines(&trace),
             ["trace_id=trace-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn trace_context_output_lines_are_stable() {
+        let trace = PlanningTraceSummary {
+            path: Some(PlannedExecutionPath::Model),
+            plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+            instruction: Some("continue safely".to_string()),
+            outcome: Some("message_merged".to_string()),
+            ..empty_trace_summary()
+        };
+
+        assert_eq!(
+            trace_context_lines(&trace),
+            [
+                "trace_path=Model".to_string(),
+                "trace_plan_control_kind=ResumedResumeConfirmationFollowUp".to_string(),
+                "trace_instruction=continue safely".to_string(),
+                "trace_outcome=message_merged".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_context_output_lines_include_stop_aware_outcome() {
+        let trace = PlanningTraceSummary {
+            outcome: Some("history-based-clean-stop".to_string()),
+            ..empty_trace_summary()
+        };
+
+        assert_eq!(
+            trace_context_lines(&trace),
+            [
+                "trace_outcome=history-based-clean-stop".to_string(),
+                "trace_stop_aware_outcome=history-based-clean-stop".to_string(),
+            ]
         );
     }
 }
