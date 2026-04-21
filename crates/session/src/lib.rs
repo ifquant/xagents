@@ -1229,6 +1229,43 @@ impl FileSessionStore {
         }
     }
 
+    async fn write_regular_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
+        Self::ensure_parent(path).await?;
+        Self::ensure_regular_file_or_missing(path).await?;
+        let parent = path
+            .parent()
+            .context("state file path has no parent directory")?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("state file path has no valid file name")?;
+        let temp_path = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            current_timestamp_ns()?
+        ));
+
+        let write_result = async {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .await?;
+            file.write_all(data).await?;
+            file.flush().await?;
+            drop(file);
+            Self::ensure_regular_file_or_missing(&temp_path).await?;
+            fs::rename(&temp_path, path).await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_path).await;
+        }
+        write_result
+    }
+
     async fn ensure_directory(path: &Path) -> Result<()> {
         fs::create_dir_all(path).await?;
         match fs::symlink_metadata(path).await {
@@ -1317,10 +1354,8 @@ impl FileSessionStore {
             summaries.push(summary);
         }
 
-        Self::ensure_parent(&path).await?;
-        Self::ensure_regular_file_or_missing(&path).await?;
         let data = serde_json::to_vec_pretty(&summaries)?;
-        fs::write(path, data).await?;
+        Self::write_regular_file_atomically(&path, &data).await?;
         Ok(())
     }
 
@@ -1531,8 +1566,7 @@ impl SessionStore for FileSessionStore {
         Self::ensure_directory(&dir).await?;
         let path = dir.join(format!("{:020}.json", snapshot.seq));
         let data = serde_json::to_vec_pretty(snapshot)?;
-        Self::ensure_regular_file_or_missing(&path).await?;
-        fs::write(path, data).await?;
+        Self::write_regular_file_atomically(&path, &data).await?;
         Ok(())
     }
 
@@ -1542,8 +1576,7 @@ impl SessionStore for FileSessionStore {
         Self::ensure_directory(&dir).await?;
         let path = dir.join(format!("{:020}.json", compaction.seq));
         let data = serde_json::to_vec_pretty(compaction)?;
-        Self::ensure_regular_file_or_missing(&path).await?;
-        fs::write(path, data).await?;
+        Self::write_regular_file_atomically(&path, &data).await?;
         Ok(())
     }
 
@@ -2769,6 +2802,48 @@ mod tests {
             store.list_session_ids().await.expect("session ids"),
             vec![session_id]
         );
+    }
+
+    #[tokio::test]
+    async fn file_session_store_rewrites_snapshot_without_temp_sidecar() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId("rewrite-session".to_string());
+        let task_id = TaskId::new();
+        let mut snapshot = SessionSnapshot {
+            session_id: session_id.clone(),
+            task_id,
+            seq: 1,
+            turns_completed: 1,
+            last_compaction_seq: None,
+            state: ExecutionState::Running,
+            final_output: None,
+            events_written: 1,
+        };
+
+        store.snapshot(&snapshot).await.expect("initial snapshot");
+        snapshot.turns_completed = 2;
+        snapshot.state = ExecutionState::Completed;
+        snapshot.final_output = Some("done".to_string());
+        store.snapshot(&snapshot).await.expect("rewrite snapshot");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(
+            resumed
+                .latest_snapshot
+                .expect("latest snapshot")
+                .turns_completed,
+            2
+        );
+
+        let snapshot_dir = store.snapshots_dir(&session_id).expect("snapshot dir");
+        let mut entries = fs::read_dir(snapshot_dir).await.expect("snapshot dir");
+        let mut file_names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.expect("snapshot entry") {
+            file_names.push(entry.file_name().to_string_lossy().to_string());
+        }
+        file_names.sort();
+        assert_eq!(file_names, vec!["00000000000000000001.json"]);
     }
 
     #[tokio::test]
