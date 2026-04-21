@@ -604,6 +604,12 @@ xagents-cli trace-search --path knowledge --outcome message_merged --sort recent
 `trace-search` 结果现在还会直接附带最小聚合统计：
 
 - `matched_sessions`
+- `stats.planner_rounds_consumed_total`
+- `stats.consuming_traces`
+- `stats.non_consuming_resumed_total`
+- `stats.non_consuming_resumed_traces`
+- `stats.status_answer_total`
+- `stats.status_answer_traces`
 - `stats.plan_control_kind_counts`
 - `stats.resume_provenance_counts`
 - `stats.resume_confirmation_source_counts`
@@ -616,6 +622,7 @@ xagents-cli trace-search --path knowledge --outcome message_merged --sort recent
 - `stats.resumed_append_state_counts`
 - `stats.path_counts`
 - `stats.outcome_counts`
+- `stats.grouped_counts`
 - `stats.time_buckets`
 
 CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定是否展开具体 trace。`plan_control_kind` 现在也已经进入 summary/query/aggregate 主路径，所以像 `FrontloadedFollowUp`、`DelegationStep`、`ResumedStatusFollowUp` 这类控制语义，不必再打开 trace detail 才能看见。
