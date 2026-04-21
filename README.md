@@ -117,7 +117,7 @@ cargo run -p xagents-cli -- run --profile coding-default "shell:printf 'hello xa
 cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 ```
 
-读取某个 session：
+只读回放某个 session，并打印恢复后的 snapshot / context（不会继续执行任务）：
 
 ```bash
 cargo run -p xagents-cli -- resume <session-id>
@@ -134,6 +134,8 @@ cargo run -p xagents-cli -- trace <session-id>
 ```bash
 cargo run -p xagents-cli -- trace <session-id> <trace-id>
 ```
+
+`trace` 有两个互斥模式：不带 `trace-id` 时是 summary query，可以使用 `--path`、`--outcome`、`--sort`、`--group-by` 等筛选 / 聚合参数；带 `trace-id` 时是 detail replay，只打印这条 trace 的完整事件链，不能再混用 query 参数。
 
 注意：显式工具前缀任务（例如 `shell:` 或 `search:`）可能直接走工具执行路径，不一定生成 planning trace。因此 `trace <session-id>` 对这类 session 返回 `total=0` 是正常结果；如果要观察 planner 的 trace，请使用自然语言任务或让 profile 决定 route，再从 trace 列表中复制返回的 `trace_id` 查看详情。
 
@@ -158,7 +160,7 @@ cargo run -p xagents-cli -- trace <session-id> <trace-id>
 cargo run -p xagents-cli -- continue <session-id> "shell:printf 'next turn\n'"
 ```
 
-导出 schema：
+把 schema bundle 以 pretty JSON 打印到 stdout：
 
 ```bash
 cargo run -p xagents-cli -- schema

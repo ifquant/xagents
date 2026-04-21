@@ -33,20 +33,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run a new task.
     Run {
         #[arg(long, default_value = "coding-default")]
         profile: String,
         input: String,
     },
+    /// Continue an existing session with new input.
     Continue {
         session_id: String,
         #[arg(long, default_value = "coding-default")]
         profile: String,
         input: String,
     },
-    Resume {
-        session_id: String,
-    },
+    /// Replay a session and print its reconstructed resume context without continuing it.
+    Resume { session_id: String },
+    /// List trace summaries for a session, or print one trace detail when TRACE_ID is present.
+    #[command(
+        after_help = "Modes:\n  xagents trace <session-id>             List/query trace summaries.\n  xagents trace <session-id> <trace-id>  Print one trace detail.\n\nTRACE_ID detail mode rejects query filters, grouping, sorting, pagination, and time-window options."
+    )]
     Trace {
         session_id: String,
         trace_id: Option<String>,
@@ -101,6 +106,7 @@ enum Commands {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Search trace summaries across all known sessions.
     TraceSearch {
         #[arg(long)]
         path: Option<TracePathFilter>,
@@ -157,6 +163,7 @@ enum Commands {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Print the JSON schema bundle to stdout.
     Schema,
 }
 
@@ -248,6 +255,61 @@ enum CliPlanControlKind {
     ResumedResumeConfirmationFollowUp,
     ResumedHistoryConfirmationFollowUp,
     ResumedLowBudgetConfirmationFollowUp,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_detail_query_options_present(
+    path: &Option<TracePathFilter>,
+    plan_control_kind: &Option<CliPlanControlKind>,
+    outcome: &Option<String>,
+    resume_provenance: &Option<CliResumeProvenance>,
+    resume_confirmation_source: &Option<CliResumeConfirmationSource>,
+    resume_stop_reason: &Option<CliResumeStopReason>,
+    dominant_resume_stop_reason: &Option<CliResumeStopReason>,
+    dominant_resume_confirmation_source: &Option<CliResumeConfirmationSource>,
+    dominant_resume_confirmation_control_kind: &Option<CliPlanControlKind>,
+    planner_rounds_consumed_min: &Option<usize>,
+    planner_rounds_consumed_max: &Option<usize>,
+    non_consuming_resumed_min: &Option<usize>,
+    non_consuming_resumed_max: &Option<usize>,
+    status_answer_min: &Option<usize>,
+    status_answer_max: &Option<usize>,
+    resumed_append_min: &Option<usize>,
+    resumed_append_max: &Option<usize>,
+    updated_after_ns: &Option<u128>,
+    updated_before_ns: &Option<u128>,
+    group_by: &[CliTraceGroupBy],
+    bucket_size_ns: &Option<u128>,
+    top_groups_limit: &Option<usize>,
+    sort: CliTraceSort,
+    offset: usize,
+    limit: &Option<usize>,
+) -> bool {
+    path.is_some()
+        || plan_control_kind.is_some()
+        || outcome.is_some()
+        || resume_provenance.is_some()
+        || resume_confirmation_source.is_some()
+        || resume_stop_reason.is_some()
+        || dominant_resume_stop_reason.is_some()
+        || dominant_resume_confirmation_source.is_some()
+        || dominant_resume_confirmation_control_kind.is_some()
+        || planner_rounds_consumed_min.is_some()
+        || planner_rounds_consumed_max.is_some()
+        || non_consuming_resumed_min.is_some()
+        || non_consuming_resumed_max.is_some()
+        || status_answer_min.is_some()
+        || status_answer_max.is_some()
+        || resumed_append_min.is_some()
+        || resumed_append_max.is_some()
+        || updated_after_ns.is_some()
+        || updated_before_ns.is_some()
+        || !group_by.is_empty()
+        || bucket_size_ns.is_some()
+        || top_groups_limit.is_some()
+        || sort != CliTraceSort::Recent
+        || offset != 0
+        || limit.is_some()
 }
 
 #[tokio::main]
@@ -351,6 +413,37 @@ async fn main() -> Result<()> {
             let session_id = SessionId(session_id);
             let record = runtime.resume_session(&session_id).await?;
             if let Some(trace_id) = trace_id {
+                if trace_detail_query_options_present(
+                    &path,
+                    &plan_control_kind,
+                    &outcome,
+                    &resume_provenance,
+                    &resume_confirmation_source,
+                    &resume_stop_reason,
+                    &dominant_resume_stop_reason,
+                    &dominant_resume_confirmation_source,
+                    &dominant_resume_confirmation_control_kind,
+                    &planner_rounds_consumed_min,
+                    &planner_rounds_consumed_max,
+                    &non_consuming_resumed_min,
+                    &non_consuming_resumed_max,
+                    &status_answer_min,
+                    &status_answer_max,
+                    &resumed_append_min,
+                    &resumed_append_max,
+                    &updated_after_ns,
+                    &updated_before_ns,
+                    &group_by,
+                    &bucket_size_ns,
+                    &top_groups_limit,
+                    sort,
+                    offset,
+                    &limit,
+                ) {
+                    anyhow::bail!(
+                        "trace detail mode accepts only <session-id> <trace-id>; remove query filters, grouping, sorting, pagination, and time-window options"
+                    );
+                }
                 let trace_id = PlanningTraceId(trace_id);
                 let trace = record
                     .planning_trace(&trace_id)
@@ -949,5 +1042,133 @@ impl From<CliPlanControlKind> for PlanControlKind {
                 PlanControlKind::ResumedLowBudgetConfirmationFollowUp
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_options_present_with(
+        path: Option<TracePathFilter>,
+        plan_control_kind: Option<CliPlanControlKind>,
+        outcome: Option<String>,
+        group_by: Vec<CliTraceGroupBy>,
+        sort: CliTraceSort,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> bool {
+        trace_detail_query_options_present(
+            &path,
+            &plan_control_kind,
+            &outcome,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+            &group_by,
+            &None,
+            &None,
+            sort,
+            offset,
+            &limit,
+        )
+    }
+
+    #[test]
+    fn trace_detail_default_options_are_not_query_options() {
+        assert!(!query_options_present_with(
+            None,
+            None,
+            None,
+            Vec::new(),
+            CliTraceSort::Recent,
+            0,
+            None,
+        ));
+    }
+
+    #[test]
+    fn trace_detail_rejects_query_filters() {
+        assert!(query_options_present_with(
+            Some(TracePathFilter::Model),
+            None,
+            None,
+            Vec::new(),
+            CliTraceSort::Recent,
+            0,
+            None,
+        ));
+        assert!(query_options_present_with(
+            None,
+            Some(CliPlanControlKind::FrontloadedFollowUp),
+            None,
+            Vec::new(),
+            CliTraceSort::Recent,
+            0,
+            None,
+        ));
+        assert!(query_options_present_with(
+            None,
+            None,
+            Some("message_merged".to_string()),
+            Vec::new(),
+            CliTraceSort::Recent,
+            0,
+            None,
+        ));
+    }
+
+    #[test]
+    fn trace_detail_rejects_query_presentation_options() {
+        assert!(query_options_present_with(
+            None,
+            None,
+            None,
+            vec![CliTraceGroupBy::Path],
+            CliTraceSort::Recent,
+            0,
+            None,
+        ));
+        assert!(query_options_present_with(
+            None,
+            None,
+            None,
+            Vec::new(),
+            CliTraceSort::Events,
+            0,
+            None,
+        ));
+        assert!(query_options_present_with(
+            None,
+            None,
+            None,
+            Vec::new(),
+            CliTraceSort::Recent,
+            10,
+            None,
+        ));
+        assert!(query_options_present_with(
+            None,
+            None,
+            None,
+            Vec::new(),
+            CliTraceSort::Recent,
+            0,
+            Some(5),
+        ));
     }
 }
