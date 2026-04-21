@@ -844,8 +844,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in resume_provenance_count_lines(&result.stats.resume_provenance_counts) {
         println!("{line}");
     }
-    for (kind, count) in &result.stats.plan_control_kind_counts {
-        println!("stats_plan_control_kind_{kind}={count}");
+    for line in plan_control_kind_count_lines(&result.stats.plan_control_kind_counts) {
+        println!("{line}");
     }
     for (reason, count) in &result.stats.resume_stop_reason_counts {
         println!("stats_resume_stop_reason_{reason}={count}");
@@ -904,8 +904,10 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         ) {
             println!("{line}");
         }
-        for (kind, count) in &comparison.baseline_stats.plan_control_kind_counts {
-            println!("baseline_stats_plan_control_kind_{kind}={count}");
+        for line in baseline_plan_control_kind_count_lines(
+            &comparison.baseline_stats.plan_control_kind_counts,
+        ) {
+            println!("{line}");
         }
         for (reason, count) in &comparison.baseline_stats.resume_stop_reason_counts {
             println!("baseline_stats_resume_stop_reason_{reason}={count}");
@@ -940,8 +942,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in resume_provenance_delta_lines(&comparison.resume_provenance_deltas) {
             println!("{line}");
         }
-        for (kind, delta) in &comparison.plan_control_kind_deltas {
-            println!("delta_plan_control_kind_{kind}={delta}");
+        for line in plan_control_kind_delta_lines(&comparison.plan_control_kind_deltas) {
+            println!("{line}");
         }
         for (reason, delta) in &comparison.resume_stop_reason_deltas {
             println!("delta_resume_stop_reason_{reason}={delta}");
@@ -1111,6 +1113,27 @@ fn resume_provenance_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String
     deltas
         .iter()
         .map(|(provenance, delta)| format!("delta_resume_provenance_{provenance}={delta}"))
+        .collect()
+}
+
+fn plan_control_kind_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(kind, count)| format!("stats_plan_control_kind_{kind}={count}"))
+        .collect()
+}
+
+fn baseline_plan_control_kind_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(kind, count)| format!("baseline_stats_plan_control_kind_{kind}={count}"))
+        .collect()
+}
+
+fn plan_control_kind_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(kind, delta)| format!("delta_plan_control_kind_{kind}={delta}"))
         .collect()
 }
 
@@ -1811,6 +1834,45 @@ mod tests {
             [
                 "delta_resume_provenance_explicit_continue=-1".to_string(),
                 "delta_resume_provenance_low_budget_preplanned_wrap_up=4".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_control_kind_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([
+            ("ResumedHistoryConfirmationFollowUp".to_string(), 3),
+            ("ResumedResumeConfirmationFollowUp".to_string(), 8),
+        ]);
+
+        assert_eq!(
+            plan_control_kind_count_lines(&counts),
+            [
+                "stats_plan_control_kind_ResumedHistoryConfirmationFollowUp=3".to_string(),
+                "stats_plan_control_kind_ResumedResumeConfirmationFollowUp=8".to_string(),
+            ]
+        );
+        assert_eq!(
+            baseline_plan_control_kind_count_lines(&counts),
+            [
+                "baseline_stats_plan_control_kind_ResumedHistoryConfirmationFollowUp=3".to_string(),
+                "baseline_stats_plan_control_kind_ResumedResumeConfirmationFollowUp=8".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_control_kind_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([
+            ("ResumedHistoryConfirmationFollowUp".to_string(), -3),
+            ("ResumedResumeConfirmationFollowUp".to_string(), 6),
+        ]);
+
+        assert_eq!(
+            plan_control_kind_delta_lines(&deltas),
+            [
+                "delta_plan_control_kind_ResumedHistoryConfirmationFollowUp=-3".to_string(),
+                "delta_plan_control_kind_ResumedResumeConfirmationFollowUp=6".to_string(),
             ]
         );
     }
