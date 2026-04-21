@@ -1179,7 +1179,10 @@ impl FileSessionStore {
         }
 
         let data = fs::read_to_string(&path).await?;
-        let summaries = serde_json::from_str(&data).context("invalid trace summary index")?;
+        let summaries = match serde_json::from_str(&data) {
+            Ok(summaries) => summaries,
+            Err(_) => return Ok(None),
+        };
         Ok(Some(summaries))
     }
 
@@ -3363,6 +3366,85 @@ mod tests {
         fs::write(&events_path, format!("{lines}\n"))
             .await
             .expect("write events");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        let summaries = resumed.planning_trace_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].trace_id, trace_id);
+        assert_eq!(summaries[0].event_count, 2);
+        assert_eq!(summaries[0].outcome.as_deref(), Some("message_merged"));
+        assert!(summaries[0].last_updated_at_ns > 0);
+    }
+
+    #[tokio::test]
+    async fn resume_falls_back_when_trace_summary_index_is_invalid() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let trace_id = PlanningTraceId::new();
+        let record = SessionRecord {
+            session_id: session_id.clone(),
+            events: vec![
+                ExecutionEvent::PlannerDecisionRecorded {
+                    trace_id: trace_id.clone(),
+                    turn_index: 1,
+                    preplanned: false,
+                    consumed_planner_round: true,
+                    non_consuming_resumed: false,
+                    request: "look up docs".to_string(),
+                    decision: PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        control: None,
+                        payload: serde_json::json!({}),
+                    },
+                    planning_artifact: test_planning_artifact(&PlanDecision {
+                        path: PlannedExecutionPath::Knowledge,
+                        instruction: Some("knowledge:docs".to_string()),
+                        reason: "test".to_string(),
+                        confidence: 0.9,
+                        control: None,
+                        payload: serde_json::json!({}),
+                    }),
+                    control_plane_budget: test_control_plane_budget(),
+                },
+                ExecutionEvent::MessageMerged {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    content: "knowledge placeholder".to_string(),
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("ensure parent");
+        let lines = record
+            .events
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("serialize events")
+            .join("\n");
+        fs::write(&events_path, format!("{lines}\n"))
+            .await
+            .expect("write events");
+        let summaries_path = store
+            .trace_summaries_path(&session_id)
+            .expect("trace summaries path");
+        FileSessionStore::ensure_parent(&summaries_path)
+            .await
+            .expect("ensure summaries parent");
+        fs::write(&summaries_path, b"not json")
+            .await
+            .expect("write invalid summaries");
 
         let resumed = store.resume(&session_id).await.expect("resume");
         let summaries = resumed.planning_trace_summaries();
