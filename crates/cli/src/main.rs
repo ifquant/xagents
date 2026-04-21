@@ -19,7 +19,7 @@ use xagents_tools::BasicToolExecutor;
 
 #[derive(Parser)]
 #[command(name = "xagents-cli")]
-#[command(about = "Minimal Rust multi-agent runtime CLI")]
+#[command(about = "Rust multi-agent runtime CLI")]
 struct Cli {
     #[arg(long, default_value = ".xagents-state")]
     state_dir: PathBuf,
@@ -1413,6 +1413,8 @@ mod tests {
         Cli::command().write_long_help(&mut help).unwrap();
         let help = String::from_utf8(help).unwrap();
 
+        assert!(help.contains("Rust multi-agent runtime CLI"));
+        assert!(!help.contains("Minimal Rust multi-agent runtime CLI"));
         assert!(help.contains("Usage: xagents-cli"));
         assert!(!help.contains("Usage: xagents "));
     }
