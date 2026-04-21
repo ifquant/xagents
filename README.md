@@ -58,6 +58,9 @@
 
 ```text
 xagents/
+├── .github/workflows/ci.yml
+├── Cargo.toml
+├── Cargo.lock
 ├── crates/
 │   ├── core/        # IDs、events、states、profiles、tool/result types
 │   ├── runtime/     # 调度、状态机、permission gate、最小执行链路
@@ -67,6 +70,7 @@ xagents/
 │   ├── protocol/    # schema 导出
 │   └── cli/         # xagents-cli
 ├── notes/           # 研究拆解、架构文档、Rust 复刻计划
+├── profiles/        # 默认 agent profile 配置
 ├── tutorials/commit/
 └── claude-code-tangtao.tar.gz
 ```
