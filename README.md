@@ -711,6 +711,9 @@ xagents-cli trace-search \
 - `baseline_stats.*`
 - `delta_path_*`
 - `delta_outcome_*`
+- `delta_plan_control_kind_*`
+- `delta_resume_provenance_*`
+- `delta_resume_confirmation_source_*`
 - `delta_stop_aware_outcome_*`
 - `delta_resume_stop_reason_*`
 - `delta_dominant_resume_stop_reason_*`
