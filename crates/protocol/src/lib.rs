@@ -26,8 +26,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_bundle_contains_execution_event() {
+    fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
         assert!(bundle.execution_event.is_object());
+        assert!(bundle.tool_call.is_object());
+        assert!(bundle.tool_result.is_object());
+        assert!(bundle.session_snapshot.is_object());
     }
 }
