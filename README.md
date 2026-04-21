@@ -77,6 +77,18 @@ xagents/
 
 ## 快速开始
 
+如果你只是在源码树内试用，直接用 `cargo run -p xagents-cli -- ...` 即可。若要得到一个可放进 `PATH` 的本地 binary，可以运行：
+
+```bash
+cargo install --path crates/cli --locked
+```
+
+安装后命令名是：
+
+```bash
+xagents-cli --help
+```
+
 运行测试：
 
 ```bash
