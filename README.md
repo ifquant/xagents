@@ -601,7 +601,7 @@ xagents-cli trace-search --path knowledge --outcome message_merged --sort recent
 
 为了让 `recent` 在跨 session 查询里更稳定，`PlanningTraceSummary` 现在还会持久化一个 `last_updated_at_ns` 字段。新写入的 summary 会在事件追加时更新时间戳；旧 session 如果只有 event log 或旧版 summary 文件，`session` crate 会在恢复时基于文件修改时间和事件顺序补出一个回退时间轴。
 
-`trace-search` 结果现在还会直接附带最小聚合统计：
+`trace-search` 结果现在还会直接附带聚合统计：
 
 - `sessions`
 - `matched_sessions`
