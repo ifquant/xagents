@@ -749,18 +749,7 @@ fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
 }
 
 fn print_trace_summary(trace: &PlanningTraceSummary) {
-    for line in trace_identity_lines(trace) {
-        println!("{line}");
-    }
-    for line in trace_context_lines(trace) {
-        println!("{line}");
-    }
-    println!("trace_observations={}", trace.observation_count);
-    println!("trace_resumes={}", trace.resume_count);
-    for line in trace_resume_signal_lines(trace) {
-        println!("{line}");
-    }
-    for line in trace_counter_lines(trace) {
+    for line in trace_summary_lines(trace) {
         println!("{line}");
     }
 }
@@ -1406,6 +1395,16 @@ fn trace_counter_lines(trace: &PlanningTraceSummary) -> [String; 6] {
     ]
 }
 
+fn trace_summary_lines(trace: &PlanningTraceSummary) -> Vec<String> {
+    let mut lines = trace_identity_lines(trace);
+    lines.extend(trace_context_lines(trace));
+    lines.push(format!("trace_observations={}", trace.observation_count));
+    lines.push(format!("trace_resumes={}", trace.resume_count));
+    lines.extend(trace_resume_signal_lines(trace));
+    lines.extend(trace_counter_lines(trace));
+    lines
+}
+
 fn raw_trace_header_lines(trace: &PlanningTraceRecord, node_count: usize) -> [String; 3] {
     [
         format!("trace_id={}", trace.trace_id.0),
@@ -1428,8 +1427,15 @@ fn raw_trace_node_lines(
 }
 
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
-    println!("session_id={}", trace.session_id.0);
-    print_trace_summary(&trace.trace);
+    for line in session_trace_summary_lines(trace) {
+        println!("{line}");
+    }
+}
+
+fn session_trace_summary_lines(trace: &SessionTraceSummary) -> Vec<String> {
+    let mut lines = vec![format!("session_id={}", trace.session_id.0)];
+    lines.extend(trace_summary_lines(&trace.trace));
+    lines
 }
 
 fn format_trace_node_kind(kind: PlanningTraceNodeKind) -> &'static str {
@@ -2697,6 +2703,87 @@ mod tests {
                 "trace_resumed_appends=7".to_string(),
                 "trace_events=11".to_string(),
                 "trace_last_updated_at_ns=13".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn trace_summary_output_lines_are_stable() {
+        let trace = PlanningTraceSummary {
+            request: Some("继续".to_string()),
+            path: Some(PlannedExecutionPath::Model),
+            plan_control_kind: Some(PlanControlKind::ResumedResumeConfirmationFollowUp),
+            instruction: Some("continue safely".to_string()),
+            outcome: Some("history-based-clean-stop".to_string()),
+            observation_count: 2,
+            resume_count: 3,
+            resume_provenance: Some(ResumeProvenance::HistoryBasedStatusFollowUpConfirmation),
+            resume_confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+            resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+            dominant_resume_stop_reason: Some(ResumeStopReason::HistoryBasedConfirmation),
+            planner_rounds_consumed: 5,
+            non_consuming_resumed_count: 7,
+            status_answer_count: 11,
+            resumed_append_count: 13,
+            event_count: 17,
+            last_updated_at_ns: 19,
+            ..empty_trace_summary()
+        };
+
+        assert_eq!(
+            trace_summary_lines(&trace),
+            [
+                "trace_id=trace-1".to_string(),
+                "trace_request=继续".to_string(),
+                "trace_path=Model".to_string(),
+                "trace_plan_control_kind=ResumedResumeConfirmationFollowUp".to_string(),
+                "trace_instruction=continue safely".to_string(),
+                "trace_outcome=history-based-clean-stop".to_string(),
+                "trace_stop_aware_outcome=history-based-clean-stop".to_string(),
+                "trace_observations=2".to_string(),
+                "trace_resumes=3".to_string(),
+                "trace_resume_provenance=HistoryBasedStatusFollowUpConfirmation".to_string(),
+                "trace_resume_confirmation_source=HistoryBased".to_string(),
+                "trace_resume_stop_reason=HistoryBasedConfirmation".to_string(),
+                "trace_dominant_resume_stop_reason=HistoryBasedConfirmation".to_string(),
+                "trace_planner_rounds_consumed=5".to_string(),
+                "trace_non_consuming_resumed=7".to_string(),
+                "trace_status_answers=11".to_string(),
+                "trace_resumed_appends=13".to_string(),
+                "trace_events=17".to_string(),
+                "trace_last_updated_at_ns=19".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_trace_summary_output_lines_are_stable() {
+        let trace = SessionTraceSummary {
+            session_id: SessionId("session-1".to_string()),
+            trace: PlanningTraceSummary {
+                request: Some("继续".to_string()),
+                observation_count: 1,
+                resume_count: 1,
+                event_count: 3,
+                last_updated_at_ns: 5,
+                ..empty_trace_summary()
+            },
+        };
+
+        assert_eq!(
+            session_trace_summary_lines(&trace),
+            [
+                "session_id=session-1".to_string(),
+                "trace_id=trace-1".to_string(),
+                "trace_request=继续".to_string(),
+                "trace_observations=1".to_string(),
+                "trace_resumes=1".to_string(),
+                "trace_planner_rounds_consumed=0".to_string(),
+                "trace_non_consuming_resumed=0".to_string(),
+                "trace_status_answers=0".to_string(),
+                "trace_resumed_appends=0".to_string(),
+                "trace_events=3".to_string(),
+                "trace_last_updated_at_ns=5".to_string(),
             ]
         );
     }
