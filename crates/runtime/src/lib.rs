@@ -93,6 +93,7 @@ struct CoordinatorTurn {
     observation: CoordinatorObservation,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 enum CoordinatorObservation {
     InitialInput,
@@ -593,24 +594,22 @@ impl PlannerRouter for HeuristicPlannerRouter {
         if matches!(
             lower.as_str(),
             "repeat last output" | "show last output" | "what was the last output"
-        ) {
-            if let Some(last_output) = planner_prompt
-                .and_then(|prompt| AgentRuntime::planner_prompt_line(prompt, "last final output:"))
-            {
-                let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
-                return Some(AgentRuntime::planning_artifact(
-                    normalized,
-                    PlannedExecutionPath::Tool,
-                    Some(format!("shell:printf '{escaped}\\n'")),
-                    "heuristic planner selected shell replay",
-                    0.93,
-                    json!({
-                        "tool_name": "shell",
-                        "command": format!("printf '{escaped}\\n'")
-                    }),
-                    "repeat last output",
-                ));
-            }
+        ) && let Some(last_output) = planner_prompt
+            .and_then(|prompt| AgentRuntime::planner_prompt_line(prompt, "last final output:"))
+        {
+            let escaped = AgentRuntime::shell_escape_single_quoted(last_output);
+            return Some(AgentRuntime::planning_artifact(
+                normalized,
+                PlannedExecutionPath::Tool,
+                Some(format!("shell:printf '{escaped}\\n'")),
+                "heuristic planner selected shell replay",
+                0.93,
+                json!({
+                    "tool_name": "shell",
+                    "command": format!("printf '{escaped}\\n'")
+                }),
+                "repeat last output",
+            ));
         }
 
         None
@@ -667,7 +666,7 @@ impl PlannerRouter for ModelBackedPlannerRouter {
         ];
         let completion = model_provider.complete(&messages, profile).await.ok()?;
         match completion.kind {
-            ModelResponseKind::PlannerArtifact(artifact) => Some(artifact),
+            ModelResponseKind::PlannerArtifact(artifact) => Some(*artifact),
             _ => serde_json::from_str::<PlanningArtifact>(&completion.content)
                 .ok()
                 .or_else(|| {
@@ -749,7 +748,6 @@ impl AgentRuntime {
         self
     }
 
-    #[must_use]
     pub fn planner_router_for_profile(
         profile: &AgentProfile,
         registry: &PlannerRouterRegistry,
@@ -887,6 +885,7 @@ impl AgentRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn plan_next_turn(
         &self,
         turn: &CoordinatorTurn,
@@ -2744,19 +2743,16 @@ impl AgentRuntime {
     fn resume_confirmation_source_from_plan_control(
         control: &PlanControlMetadata,
     ) -> Option<ResumeConfirmationSource> {
-        control
-            .confirmation_source
-            .clone()
-            .or_else(|| match control.kind {
-                PlanControlKind::ResumedHistoryConfirmationFollowUp => {
-                    Some(ResumeConfirmationSource::HistoryBased)
-                }
-                PlanControlKind::ResumedLowBudgetConfirmationFollowUp
-                | PlanControlKind::ResumedResumeConfirmationFollowUp => {
-                    Some(ResumeConfirmationSource::LowBudget)
-                }
-                _ => None,
-            })
+        control.confirmation_source.clone().or(match control.kind {
+            PlanControlKind::ResumedHistoryConfirmationFollowUp => {
+                Some(ResumeConfirmationSource::HistoryBased)
+            }
+            PlanControlKind::ResumedLowBudgetConfirmationFollowUp
+            | PlanControlKind::ResumedResumeConfirmationFollowUp => {
+                Some(ResumeConfirmationSource::LowBudget)
+            }
+            _ => None,
+        })
     }
 
     fn resume_confirmation_source_history_entries(
@@ -3035,6 +3031,7 @@ impl AgentRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn planner_context_packet(
         request: &str,
         originating_request: Option<&str>,
@@ -3373,15 +3370,13 @@ impl AgentRuntime {
                 arguments: json!({ "action": "list", "path": path }),
                 requested_by: worker_id,
             })
-        } else if let Some(command) = input.strip_prefix("shell:") {
-            Some(ToolCall {
+        } else {
+            input.strip_prefix("shell:").map(|command| ToolCall {
                 id: ToolCallId::new(),
                 tool_name: "shell".to_string(),
                 arguments: json!({ "command": command }),
                 requested_by: worker_id,
             })
-        } else {
-            None
         }
     }
 
@@ -3663,6 +3658,7 @@ impl AgentRuntime {
         routed
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn preplan_coordinator_turn(
         &self,
         coordinator: CoordinatorTurn,
@@ -3690,6 +3686,7 @@ impl AgentRuntime {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn persist_coordinator_decision(
         &self,
         session_id: &SessionId,
@@ -3899,6 +3896,7 @@ impl AgentRuntime {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_session(
         &self,
         session_id: SessionId,
@@ -4469,7 +4467,7 @@ impl AgentRuntime {
             if suppress_active_queue_follow_up
                 && let Some(planner_prompt) = resumed_planner_prompt
                 && let parsed_memory_packet =
-                    Self::parsed_memory_packet_from_planner_prompt(&planner_prompt)
+                    Self::parsed_memory_packet_from_planner_prompt(planner_prompt)
                 && Self::request_prefers_resumed_status_check(
                     &worker_prompt,
                     parsed_memory_packet
@@ -4478,7 +4476,7 @@ impl AgentRuntime {
                 )
                 && let Some(status_reply) = Self::resumed_status_reply_from_memory(
                     active_queue.as_ref(),
-                    &planner_prompt,
+                    planner_prompt,
                     parsed_memory_packet.as_ref(),
                 )
             {
@@ -5071,20 +5069,19 @@ impl AgentRuntime {
                         .output
                         .get("stdout")
                         .and_then(|value| value.as_str())
+                        && !stdout.trim().is_empty()
                     {
-                        if !stdout.trim().is_empty() {
-                            self.persist_event(
-                                &session_id,
-                                &mut events,
-                                ExecutionEvent::ToolCallStdoutChunk {
-                                    trace_id: planning_trace_id.clone(),
-                                    task_step_id: current_task_step_id.clone(),
-                                    call_id: tool_call.id.clone(),
-                                    chunk: stdout.to_string(),
-                                },
-                            )
-                            .await?;
-                        }
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallStdoutChunk {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
+                                call_id: tool_call.id.clone(),
+                                chunk: stdout.to_string(),
+                            },
+                        )
+                        .await?;
                     }
 
                     self.persist_event(
