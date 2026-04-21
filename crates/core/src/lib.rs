@@ -1077,6 +1077,15 @@ mod tests {
     }
 
     #[test]
+    fn checked_in_coding_profile_matches_constructor() {
+        let profile: AgentProfile =
+            serde_json::from_str(include_str!("../../../profiles/coding-default.json"))
+                .expect("load checked-in coding profile");
+
+        assert_eq!(profile, AgentProfile::coding_default());
+    }
+
+    #[test]
     fn coding_default_constructor_does_not_auto_approve_shell() {
         let profile = AgentProfile::coding_default();
 
@@ -1087,6 +1096,15 @@ mod tests {
                 .allowlist
                 .contains(&"shell".to_string())
         );
+    }
+
+    #[test]
+    fn checked_in_domain_blank_profile_matches_constructor() {
+        let profile: AgentProfile =
+            serde_json::from_str(include_str!("../../../profiles/domain-blank.json"))
+                .expect("load checked-in domain profile");
+
+        assert_eq!(profile, AgentProfile::blank_domain("domain-blank"));
     }
 
     #[test]
