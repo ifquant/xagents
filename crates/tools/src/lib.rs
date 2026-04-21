@@ -20,6 +20,17 @@ pub trait ToolExecutor: Send + Sync {
 pub struct BasicToolExecutor;
 
 impl BasicToolExecutor {
+    fn validation_error(message: impl Into<String>) -> ToolResult {
+        ToolResult {
+            success: false,
+            output: json!({}),
+            error: Some(ToolError {
+                kind: ToolErrorKind::Validation,
+                message: message.into(),
+            }),
+        }
+    }
+
     async fn canonical_workspace_root(&self, working_dir: &Path) -> Result<PathBuf> {
         let root = tokio::fs::canonicalize(working_dir)
             .await
@@ -206,11 +217,11 @@ impl ToolExecutor for BasicToolExecutor {
     async fn execute(&self, call: &ToolCall, context: &ToolContext) -> Result<ToolResult> {
         match call.tool_name.as_str() {
             "shell" => {
-                let command = call
-                    .arguments
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("printf 'placeholder\n'");
+                let Some(command) = call.arguments.get("command").and_then(Value::as_str) else {
+                    return Ok(Self::validation_error(
+                        "shell tool requires a string `command` argument",
+                    ));
+                };
                 self.run_shell(command, &context.working_dir).await
             }
             "filesystem" => {
@@ -375,6 +386,33 @@ mod tests {
             .await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn shell_rejects_missing_command_argument() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({}),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(!result.success);
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("requires a string `command`"));
     }
 
     #[tokio::test]
