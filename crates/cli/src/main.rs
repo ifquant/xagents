@@ -836,14 +836,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in status_answer_lines(&result.stats) {
         println!("{line}");
     }
-    println!(
-        "stats_resumed_append_total={}",
-        result.stats.resumed_append_total
-    );
-    println!(
-        "stats_resumed_append_traces={}",
-        result.stats.resumed_append_traces
-    );
+    for line in resumed_append_lines(&result.stats) {
+        println!("{line}");
+    }
     for (state, count) in &result.stats.resumed_append_state_counts {
         println!("stats_resumed_append_state_{state}={count}");
     }
@@ -902,14 +897,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in baseline_status_answer_lines(comparison) {
             println!("{line}");
         }
-        println!(
-            "baseline_stats_resumed_append_total={}",
-            comparison.baseline_stats.resumed_append_total
-        );
-        println!(
-            "baseline_stats_resumed_append_traces={}",
-            comparison.baseline_stats.resumed_append_traces
-        );
+        for line in baseline_resumed_append_lines(comparison) {
+            println!("{line}");
+        }
         for (state, count) in &comparison.baseline_stats.resumed_append_state_counts {
             println!("baseline_stats_resumed_append_state_{state}={count}");
         }
@@ -1016,6 +1006,19 @@ fn baseline_non_consuming_resumed_lines(
     ]
 }
 
+fn baseline_resumed_append_lines(comparison: &PlanningTraceAggregateComparison) -> [String; 2] {
+    [
+        format!(
+            "baseline_stats_resumed_append_total={}",
+            comparison.baseline_stats.resumed_append_total
+        ),
+        format!(
+            "baseline_stats_resumed_append_traces={}",
+            comparison.baseline_stats.resumed_append_traces
+        ),
+    ]
+}
+
 fn status_answer_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
     [
         format!("stats_status_answer_total={}", stats.status_answer_total),
@@ -1032,6 +1035,16 @@ fn non_consuming_resumed_lines(stats: &PlanningTraceAggregateStats) -> [String; 
         format!(
             "stats_non_consuming_resumed_traces={}",
             stats.non_consuming_resumed_traces
+        ),
+    ]
+}
+
+fn resumed_append_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
+    [
+        format!("stats_resumed_append_total={}", stats.resumed_append_total),
+        format!(
+            "stats_resumed_append_traces={}",
+            stats.resumed_append_traces
         ),
     ]
 }
@@ -1572,6 +1585,51 @@ mod tests {
             [
                 "stats_non_consuming_resumed_total=17".to_string(),
                 "stats_non_consuming_resumed_traces=8".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn baseline_resumed_append_output_lines_are_stable() {
+        let mut baseline_stats = empty_aggregate_stats();
+        baseline_stats.resumed_append_total = 19;
+        baseline_stats.resumed_append_traces = 9;
+        let comparison = PlanningTraceAggregateComparison {
+            plan_control_kind_deltas: BTreeMap::new(),
+            baseline_stats,
+            resumed_append_state_deltas: BTreeMap::new(),
+            resume_provenance_deltas: BTreeMap::new(),
+            resume_confirmation_source_deltas: BTreeMap::new(),
+            resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_confirmation_pattern_deltas: BTreeMap::new(),
+            stop_aware_outcome_deltas: BTreeMap::new(),
+            path_deltas: BTreeMap::new(),
+            outcome_deltas: BTreeMap::new(),
+            grouped_deltas: BTreeMap::new(),
+            time_bucket_deltas: BTreeMap::new(),
+        };
+
+        assert_eq!(
+            baseline_resumed_append_lines(&comparison),
+            [
+                "baseline_stats_resumed_append_total=19".to_string(),
+                "baseline_stats_resumed_append_traces=9".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn current_resumed_append_output_lines_are_stable() {
+        let mut stats = empty_aggregate_stats();
+        stats.resumed_append_total = 23;
+        stats.resumed_append_traces = 10;
+
+        assert_eq!(
+            resumed_append_lines(&stats),
+            [
+                "stats_resumed_append_total=23".to_string(),
+                "stats_resumed_append_traces=10".to_string(),
             ]
         );
     }
