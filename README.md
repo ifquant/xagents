@@ -135,6 +135,8 @@ cargo run -p xagents-cli -- trace <session-id>
 cargo run -p xagents-cli -- trace <session-id> <trace-id>
 ```
 
+注意：显式工具前缀任务（例如 `shell:` 或 `search:`）可能直接走工具执行路径，不一定生成 planning trace。因此 `trace <session-id>` 对这类 session 返回 `total=0` 是正常结果；如果要观察 planner 的 trace，请使用自然语言任务或让 profile 决定 route，再从 trace 列表中复制返回的 `trace_id` 查看详情。
+
 这条 detail 输出现在会优先按 node 展示：
 
 - `observe`
