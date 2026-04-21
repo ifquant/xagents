@@ -764,18 +764,9 @@ fn print_trace_summary(trace: &PlanningTraceSummary) {
     for line in trace_resume_signal_lines(trace) {
         println!("{line}");
     }
-    println!(
-        "trace_planner_rounds_consumed={}",
-        trace.planner_rounds_consumed
-    );
-    println!(
-        "trace_non_consuming_resumed={}",
-        trace.non_consuming_resumed_count
-    );
-    println!("trace_status_answers={}", trace.status_answer_count);
-    println!("trace_resumed_appends={}", trace.resumed_append_count);
-    println!("trace_events={}", trace.event_count);
-    println!("trace_last_updated_at_ns={}", trace.last_updated_at_ns);
+    for line in trace_counter_lines(trace) {
+        println!("{line}");
+    }
 }
 
 fn print_trace_query_result(result: &PlanningTraceQueryResult) {
@@ -1400,6 +1391,23 @@ fn trace_resume_signal_lines(trace: &PlanningTraceSummary) -> Vec<String> {
         ));
     }
     lines
+}
+
+fn trace_counter_lines(trace: &PlanningTraceSummary) -> [String; 6] {
+    [
+        format!(
+            "trace_planner_rounds_consumed={}",
+            trace.planner_rounds_consumed
+        ),
+        format!(
+            "trace_non_consuming_resumed={}",
+            trace.non_consuming_resumed_count
+        ),
+        format!("trace_status_answers={}", trace.status_answer_count),
+        format!("trace_resumed_appends={}", trace.resumed_append_count),
+        format!("trace_events={}", trace.event_count),
+        format!("trace_last_updated_at_ns={}", trace.last_updated_at_ns),
+    ]
 }
 
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
@@ -2649,5 +2657,30 @@ mod tests {
         let trace = empty_trace_summary();
 
         assert!(trace_resume_signal_lines(&trace).is_empty());
+    }
+
+    #[test]
+    fn trace_counter_output_lines_are_stable() {
+        let trace = PlanningTraceSummary {
+            planner_rounds_consumed: 2,
+            non_consuming_resumed_count: 3,
+            status_answer_count: 5,
+            resumed_append_count: 7,
+            event_count: 11,
+            last_updated_at_ns: 13,
+            ..empty_trace_summary()
+        };
+
+        assert_eq!(
+            trace_counter_lines(&trace),
+            [
+                "trace_planner_rounds_consumed=2".to_string(),
+                "trace_non_consuming_resumed=3".to_string(),
+                "trace_status_answers=5".to_string(),
+                "trace_resumed_appends=7".to_string(),
+                "trace_events=11".to_string(),
+                "trace_last_updated_at_ns=13".to_string(),
+            ]
+        );
     }
 }
