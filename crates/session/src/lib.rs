@@ -2454,7 +2454,7 @@ mod tests {
     use xagents_core::{
         AgentId, AgentRole, ExecutionState, PlanControlMetadata, PlanDecision, PlannerObservation,
         QueueUpdateAction, ResumeProvenance, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind,
-        TaskStepStatus, ToolCall, ToolCallId,
+        TaskStepStatus, ToolCall, ToolCallId, ToolErrorKind, ToolFailureObservation,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -2487,6 +2487,24 @@ mod tests {
             done_condition: "queue exhausted".to_string(),
             replan_reason: "test".to_string(),
         }
+    }
+
+    #[test]
+    fn planner_observation_description_includes_typed_tool_failure_fields() {
+        let description = describe_planner_observation(&PlannerObservation::ToolFailure(
+            ToolFailureObservation {
+                originating_request: "shell:false".to_string(),
+                failure_kind: "tool".to_string(),
+                tool_name: Some("shell".to_string()),
+                error_kind: Some(ToolErrorKind::ExecutionFailed),
+                error_message: "tool execution failed: shell command failed".to_string(),
+            },
+        ));
+
+        assert!(description.contains("tool_failure kind=tool"));
+        assert!(description.contains("tool=shell"));
+        assert!(description.contains("error_kind=ExecutionFailed"));
+        assert!(description.contains("request=shell:false"));
     }
 
     fn test_control_plane_budget() -> ControlPlaneBudgetSnapshot {
