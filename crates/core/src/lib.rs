@@ -1391,4 +1391,32 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn legacy_resumed_input_observation_defaults_typed_fields() {
+        let observation: PlannerObservation = serde_json::from_value(serde_json::json!({
+            "ResumedInput": {
+                "memory_present": true,
+                "active_event_count": 2,
+                "prior_turns_completed": 1
+            }
+        }))
+        .expect("deserialize legacy resumed input observation");
+
+        assert_eq!(
+            observation,
+            PlannerObservation::ResumedInput {
+                memory_present: true,
+                active_event_count: 2,
+                prior_turns_completed: 1,
+                status_answer_count: 0,
+                resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
+                dominant_resume_stop_reason: None,
+                resumed_append_state: ResumedAppendState::None,
+            }
+        );
+    }
 }
