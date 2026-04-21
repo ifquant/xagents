@@ -290,16 +290,33 @@ impl ToolExecutor for BasicToolExecutor {
         vec![
             ToolSpec {
                 name: "shell".to_string(),
-                input_schema: json!({ "type": "object", "required": ["command"] }),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string", "minLength": 1 }
+                    }
+                }),
                 output_schema: json!({ "type": "object", "properties": { "stdout": { "type": "string" } } }),
                 permission: ToolPermissionLevel::Execute,
                 auto_allowed: false,
                 streaming: true,
-                error_kinds: vec![ToolErrorKind::ExecutionFailed, ToolErrorKind::Timeout],
+                error_kinds: vec![
+                    ToolErrorKind::Validation,
+                    ToolErrorKind::ExecutionFailed,
+                    ToolErrorKind::Timeout,
+                ],
             },
             ToolSpec {
                 name: "filesystem".to_string(),
-                input_schema: json!({ "type": "object", "required": ["action", "path"] }),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["action", "path"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["read", "list"] },
+                        "path": { "type": "string", "minLength": 1 }
+                    }
+                }),
                 output_schema: json!({ "type": "object" }),
                 permission: ToolPermissionLevel::ReadOnly,
                 auto_allowed: true,
@@ -308,12 +325,19 @@ impl ToolExecutor for BasicToolExecutor {
             },
             ToolSpec {
                 name: "search".to_string(),
-                input_schema: json!({ "type": "object", "required": ["pattern", "path"] }),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["pattern", "path"],
+                    "properties": {
+                        "pattern": { "type": "string", "minLength": 1 },
+                        "path": { "type": "string", "minLength": 1 }
+                    }
+                }),
                 output_schema: json!({ "type": "object" }),
                 permission: ToolPermissionLevel::ReadOnly,
                 auto_allowed: true,
                 streaming: false,
-                error_kinds: vec![ToolErrorKind::ExecutionFailed],
+                error_kinds: vec![ToolErrorKind::Validation, ToolErrorKind::ExecutionFailed],
             },
             ToolSpec {
                 name: "web".to_string(),
@@ -369,6 +393,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tool_specs_express_executor_validation_contracts() {
+        let executor = BasicToolExecutor;
+        let specs = executor.specs();
+        let find_spec = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("{name} spec"))
+        };
+
+        let shell = find_spec("shell");
+        assert_eq!(shell.input_schema["properties"]["command"]["minLength"], 1);
+        assert!(shell.error_kinds.contains(&ToolErrorKind::Validation));
+
+        let filesystem = find_spec("filesystem");
+        assert_eq!(
+            filesystem.input_schema["properties"]["path"]["minLength"],
+            1
+        );
+        assert_eq!(
+            filesystem.input_schema["properties"]["action"]["enum"],
+            json!(["read", "list"])
+        );
+        assert!(filesystem.error_kinds.contains(&ToolErrorKind::Validation));
+
+        let search = find_spec("search");
+        assert_eq!(search.input_schema["properties"]["pattern"]["minLength"], 1);
+        assert_eq!(search.input_schema["properties"]["path"]["minLength"], 1);
+        assert!(search.error_kinds.contains(&ToolErrorKind::Validation));
     }
 
     #[tokio::test]
