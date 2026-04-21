@@ -142,6 +142,16 @@ impl BasicToolExecutor {
             Ok(action) => action,
             Err(error) => return Ok(error),
         };
+        if !matches!(action, "read" | "list") {
+            return Ok(ToolResult {
+                success: false,
+                output: json!({ "action": action }),
+                error: Some(ToolError {
+                    kind: ToolErrorKind::Validation,
+                    message: format!("unsupported filesystem action: {action}"),
+                }),
+            });
+        }
         let path = match Self::required_non_empty_string_argument(arguments, "filesystem", "path") {
             Ok(path) => path,
             Err(error) => return Ok(error),
@@ -169,14 +179,7 @@ impl BasicToolExecutor {
                     error: None,
                 })
             }
-            _ => Ok(ToolResult {
-                success: false,
-                output: json!({ "path": full_path, "action": action }),
-                error: Some(ToolError {
-                    kind: ToolErrorKind::Validation,
-                    message: format!("unsupported filesystem action: {action}"),
-                }),
-            }),
+            _ => unreachable!("unsupported filesystem actions return before path resolution"),
         }
     }
 
@@ -654,6 +657,34 @@ mod tests {
         let error = result.error.expect("validation error");
         assert_eq!(error.kind, ToolErrorKind::Validation);
         assert!(error.message.contains("non-empty `path`"));
+    }
+
+    #[tokio::test]
+    async fn filesystem_rejects_unsupported_action_before_path_resolution() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "filesystem".to_string(),
+            arguments: json!({ "action": "write", "path": "../outside.txt" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(!result.success);
+        assert_eq!(result.output["action"], "write");
+        let error = result.error.expect("validation error");
+        assert_eq!(error.kind, ToolErrorKind::Validation);
+        assert!(error.message.contains("unsupported filesystem action"));
     }
 
     #[tokio::test]
