@@ -825,11 +825,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     println!("total={}", result.total);
     println!("offset={}", result.offset);
     println!("returned={}", result.returned);
-    println!(
-        "stats_planner_rounds_consumed_total={}",
-        result.stats.planner_rounds_consumed_total
-    );
-    println!("stats_consuming_traces={}", result.stats.consuming_traces);
+    for line in planner_consumption_lines(&result.stats) {
+        println!("{line}");
+    }
     for line in non_consuming_resumed_lines(&result.stats) {
         println!("{line}");
     }
@@ -883,14 +881,9 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     }
     if let Some(comparison) = &result.comparison {
         println!("comparison=true");
-        println!(
-            "baseline_stats_planner_rounds_consumed_total={}",
-            comparison.baseline_stats.planner_rounds_consumed_total
-        );
-        println!(
-            "baseline_stats_consuming_traces={}",
-            comparison.baseline_stats.consuming_traces
-        );
+        for line in baseline_planner_consumption_lines(comparison) {
+            println!("{line}");
+        }
         for line in baseline_non_consuming_resumed_lines(comparison) {
             println!("{line}");
         }
@@ -991,6 +984,21 @@ fn baseline_status_answer_lines(comparison: &PlanningTraceAggregateComparison) -
     ]
 }
 
+fn baseline_planner_consumption_lines(
+    comparison: &PlanningTraceAggregateComparison,
+) -> [String; 2] {
+    [
+        format!(
+            "baseline_stats_planner_rounds_consumed_total={}",
+            comparison.baseline_stats.planner_rounds_consumed_total
+        ),
+        format!(
+            "baseline_stats_consuming_traces={}",
+            comparison.baseline_stats.consuming_traces
+        ),
+    ]
+}
+
 fn baseline_non_consuming_resumed_lines(
     comparison: &PlanningTraceAggregateComparison,
 ) -> [String; 2] {
@@ -1023,6 +1031,16 @@ fn status_answer_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
     [
         format!("stats_status_answer_total={}", stats.status_answer_total),
         format!("stats_status_answer_traces={}", stats.status_answer_traces),
+    ]
+}
+
+fn planner_consumption_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
+    [
+        format!(
+            "stats_planner_rounds_consumed_total={}",
+            stats.planner_rounds_consumed_total
+        ),
+        format!("stats_consuming_traces={}", stats.consuming_traces),
     ]
 }
 
@@ -1630,6 +1648,51 @@ mod tests {
             [
                 "stats_resumed_append_total=23".to_string(),
                 "stats_resumed_append_traces=10".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn baseline_planner_consumption_output_lines_are_stable() {
+        let mut baseline_stats = empty_aggregate_stats();
+        baseline_stats.planner_rounds_consumed_total = 29;
+        baseline_stats.consuming_traces = 12;
+        let comparison = PlanningTraceAggregateComparison {
+            plan_control_kind_deltas: BTreeMap::new(),
+            baseline_stats,
+            resumed_append_state_deltas: BTreeMap::new(),
+            resume_provenance_deltas: BTreeMap::new(),
+            resume_confirmation_source_deltas: BTreeMap::new(),
+            resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_stop_reason_deltas: BTreeMap::new(),
+            dominant_resume_confirmation_pattern_deltas: BTreeMap::new(),
+            stop_aware_outcome_deltas: BTreeMap::new(),
+            path_deltas: BTreeMap::new(),
+            outcome_deltas: BTreeMap::new(),
+            grouped_deltas: BTreeMap::new(),
+            time_bucket_deltas: BTreeMap::new(),
+        };
+
+        assert_eq!(
+            baseline_planner_consumption_lines(&comparison),
+            [
+                "baseline_stats_planner_rounds_consumed_total=29".to_string(),
+                "baseline_stats_consuming_traces=12".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn current_planner_consumption_output_lines_are_stable() {
+        let mut stats = empty_aggregate_stats();
+        stats.planner_rounds_consumed_total = 31;
+        stats.consuming_traces = 14;
+
+        assert_eq!(
+            planner_consumption_lines(&stats),
+            [
+                "stats_planner_rounds_consumed_total=31".to_string(),
+                "stats_consuming_traces=14".to_string(),
             ]
         );
     }
