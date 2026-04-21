@@ -883,8 +883,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in grouped_count_lines(&result.stats.grouped_counts) {
         println!("{line}");
     }
-    for (bucket, count) in &result.stats.time_buckets {
-        println!("stats_bucket_{bucket}={count}");
+    for line in time_bucket_count_lines(&result.stats.time_buckets) {
+        println!("{line}");
     }
     if let Some(comparison) = &result.comparison {
         println!("comparison=true");
@@ -951,8 +951,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in grouped_baseline_count_lines(&comparison.baseline_stats.grouped_counts) {
             println!("{line}");
         }
-        for (bucket, count) in &comparison.baseline_stats.time_buckets {
-            println!("baseline_stats_bucket_{bucket}={count}");
+        for line in time_bucket_baseline_count_lines(&comparison.baseline_stats.time_buckets) {
+            println!("{line}");
         }
         for line in resume_provenance_delta_lines(&comparison.resume_provenance_deltas) {
             println!("{line}");
@@ -993,8 +993,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in grouped_delta_lines(&comparison.grouped_deltas) {
             println!("{line}");
         }
-        for (bucket, delta) in &comparison.time_bucket_deltas {
-            println!("delta_bucket_{bucket}={delta}");
+        for line in time_bucket_delta_lines(&comparison.time_bucket_deltas) {
+            println!("{line}");
         }
     }
 }
@@ -1343,6 +1343,27 @@ fn grouped_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
     deltas
         .iter()
         .map(|(group, delta)| format!("delta_group_{group}={delta}"))
+        .collect()
+}
+
+fn time_bucket_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(bucket, count)| format!("stats_bucket_{bucket}={count}"))
+        .collect()
+}
+
+fn time_bucket_baseline_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(bucket, count)| format!("baseline_stats_bucket_{bucket}={count}"))
+        .collect()
+}
+
+fn time_bucket_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(bucket, delta)| format!("delta_bucket_{bucket}={delta}"))
         .collect()
 }
 
@@ -2406,6 +2427,39 @@ mod tests {
             [
                 "delta_group_path:model|outcome:message_merged=-1".to_string(),
                 "delta_group_path:tools|outcome:status_answered=3".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn time_bucket_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([("1000-1999".to_string(), 4), ("2000-2999".to_string(), 7)]);
+
+        assert_eq!(
+            time_bucket_count_lines(&counts),
+            [
+                "stats_bucket_1000-1999=4".to_string(),
+                "stats_bucket_2000-2999=7".to_string(),
+            ]
+        );
+        assert_eq!(
+            time_bucket_baseline_count_lines(&counts),
+            [
+                "baseline_stats_bucket_1000-1999=4".to_string(),
+                "baseline_stats_bucket_2000-2999=7".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn time_bucket_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([("1000-1999".to_string(), -2), ("2000-2999".to_string(), 5)]);
+
+        assert_eq!(
+            time_bucket_delta_lines(&deltas),
+            [
+                "delta_bucket_1000-1999=-2".to_string(),
+                "delta_bucket_2000-2999=5".to_string(),
             ]
         );
     }
