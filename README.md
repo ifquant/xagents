@@ -494,6 +494,7 @@ xagents trace <session-id> --path knowledge
 xagents trace <session-id> --outcome message_merged
 xagents trace <session-id> --sort recent
 xagents trace <session-id> --sort events
+xagents trace <session-id> --sort stop-aware-outcome
 ```
 
 其中：
@@ -502,6 +503,7 @@ xagents trace <session-id> --sort events
 - `--outcome` 目前按 summary 中的原始 outcome 字符串过滤
 - `--sort recent` 会按索引里的最近活跃顺序倒序展示
 - `--sort events` 会按 trace 事件数从高到低排序
+- `--sort stop-aware-outcome` 会把 `repeated-continuation-preserving-stop`、`history-based-clean-stop` 和普通 / unknown outcome 分层展示，便于先看最需要诊断的 repeated-stop traces
 
 同一套查询边界现在也已经固化到 `session` crate 的 query API 里，并暴露了一个最小跨 session 搜索入口：
 
@@ -545,6 +547,7 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `stats.resume_confirmation_source_counts`
 - `stats.resume_stop_reason_counts`
 - `stats.dominant_resume_stop_reason_counts`
+- `stats.stop_aware_outcome_counts`
 - `stats.resumed_append_total`
 - `stats.resumed_append_traces`
 - `stats.path_counts`
@@ -584,6 +587,7 @@ xagents trace-search --updated-after-ns 1712800000000000000 --updated-before-ns 
 ```bash
 xagents trace-search --group-by path --group-by outcome
 xagents trace-search --group-by plan-control-kind
+xagents trace-search --group-by stop-aware-outcome
 xagents trace-search --group-by dominant-resume-stop-reason
 xagents trace-search --group-by path-plan-control-kind
 xagents trace-search --group-by outcome-plan-control-kind
@@ -596,6 +600,7 @@ xagents trace-search --group-by path-outcome
 - `path:<name>`
 - `outcome:<name>`
 - `plan_control_kind:<name>`
+- `stop_aware_outcome:<name>`
 - `resume_stop_reason:<name>`
 - `dominant_resume_stop_reason:<name>`
 - `path:<name>|outcome:<name>`
