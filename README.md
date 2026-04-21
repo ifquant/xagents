@@ -1,5 +1,7 @@
 # xagents
 
+[![CI](https://github.com/ifquant/xagents/actions/workflows/ci.yml/badge.svg)](https://github.com/ifquant/xagents/actions/workflows/ci.yml)
+
 `xagents` 是一个用 Rust 构建的 multi-agent runtime。它的目标不是只复刻一个 coding CLI，而是先做出稳定的 agent orchestration、tool execution、session persistence 和 profile 装配底座，再在这个底座上扩展 coding agent 与各类领域 agents。
 
 当前仓库的参考优先级是：
