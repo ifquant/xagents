@@ -47,7 +47,7 @@ impl ActionResponse {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelResponseKind {
     Completion,
-    PlannerArtifact(PlanningArtifact),
+    PlannerArtifact(Box<PlanningArtifact>),
     CriticReview { critique: String },
 }
 
@@ -72,7 +72,7 @@ impl ModelResponse {
         Ok(Self {
             content: serde_json::to_string(artifact)?,
             follow_up_directive: None,
-            kind: ModelResponseKind::PlannerArtifact(artifact.clone()),
+            kind: ModelResponseKind::PlannerArtifact(Box::new(artifact.clone())),
         })
     }
 
@@ -133,6 +133,17 @@ pub enum BrainBindingKind {
 type ModelProviderFactory = fn() -> Arc<dyn ModelProvider>;
 type KnowledgeProviderFactory = fn() -> Arc<dyn KnowledgeProvider>;
 type ActionProviderFactory = fn() -> Arc<dyn ActionProvider>;
+
+struct FrontloadedControlFollowUpArtifactArgs<'a> {
+    request: &'a str,
+    logical_request: &'a str,
+    follow_up_goal: &'a str,
+    kind: PlanControlKind,
+    queue_update_action: QueueUpdateAction,
+    confirmation_source: Option<ResumeConfirmationSource>,
+    status_answer_count: Option<usize>,
+    resume_stop_reason: Option<xagents_core::ResumeStopReason>,
+}
 
 #[derive(Default)]
 pub struct BrainProviders {
@@ -598,14 +609,18 @@ impl NullBrainProvider {
             && repeated_continuation_preserving_stop
         {
             return Self::serialize_frontloaded_control_follow_up_artifact(
-                request,
-                normalized,
-                "finish the resumed confirmation flow and stop without extending the queue after repeated continuation-preserving confirms",
-                PlanControlKind::ResumedResumeConfirmationFollowUp,
-                QueueUpdateAction::Stop,
-                Some(ResumeConfirmationSource::LowBudget),
-                Some(prior_status_answers),
-                Some(xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation),
+                FrontloadedControlFollowUpArtifactArgs {
+                    request,
+                    logical_request: normalized,
+                    follow_up_goal: "finish the resumed confirmation flow and stop without extending the queue after repeated continuation-preserving confirms",
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    queue_update_action: QueueUpdateAction::Stop,
+                    confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    status_answer_count: Some(prior_status_answers),
+                    resume_stop_reason: Some(
+                        xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                },
             );
         }
 
@@ -617,14 +632,18 @@ impl NullBrainProvider {
             && history_based_stop
         {
             return Self::serialize_frontloaded_control_follow_up_artifact(
-                request,
-                normalized,
-                "finish the resumed confirmation flow and stop cleanly after history-based confirmation",
-                PlanControlKind::ResumedHistoryConfirmationFollowUp,
-                QueueUpdateAction::Stop,
-                Some(ResumeConfirmationSource::HistoryBased),
-                Some(prior_status_answers),
-                Some(xagents_core::ResumeStopReason::HistoryBasedConfirmation),
+                FrontloadedControlFollowUpArtifactArgs {
+                    request,
+                    logical_request: normalized,
+                    follow_up_goal: "finish the resumed confirmation flow and stop cleanly after history-based confirmation",
+                    kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                    queue_update_action: QueueUpdateAction::Stop,
+                    confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                    status_answer_count: Some(prior_status_answers),
+                    resume_stop_reason: Some(
+                        xagents_core::ResumeStopReason::HistoryBasedConfirmation,
+                    ),
+                },
             );
         }
 
@@ -637,14 +656,18 @@ impl NullBrainProvider {
             && resumed_append_state == ResumedAppendState::Multiple
         {
             return Self::serialize_frontloaded_control_follow_up_artifact(
-                request,
-                normalized,
-                "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms",
-                PlanControlKind::ResumedResumeConfirmationFollowUp,
-                QueueUpdateAction::Stop,
-                Some(ResumeConfirmationSource::LowBudget),
-                Some(prior_status_answers),
-                Some(xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation),
+                FrontloadedControlFollowUpArtifactArgs {
+                    request,
+                    logical_request: normalized,
+                    follow_up_goal: "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms",
+                    kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                    queue_update_action: QueueUpdateAction::Stop,
+                    confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                    status_answer_count: Some(prior_status_answers),
+                    resume_stop_reason: Some(
+                        xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                    ),
+                },
             );
         }
 
@@ -664,16 +687,18 @@ impl NullBrainProvider {
                     && resumed_append_state == ResumedAppendState::Multiple)
             {
                 return Self::serialize_frontloaded_control_follow_up_artifact(
-                    request,
-                    normalized,
-                    "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms",
-                    PlanControlKind::ResumedResumeConfirmationFollowUp,
-                    QueueUpdateAction::Stop,
-                    Some(ResumeConfirmationSource::LowBudget),
-                    Some(prior_status_answers),
-                    Some(
-                        xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
-                    ),
+                    FrontloadedControlFollowUpArtifactArgs {
+                        request,
+                        logical_request: normalized,
+                        follow_up_goal: "finish the resumed confirmation flow and stop after repeated continuation-preserving confirms",
+                        kind: PlanControlKind::ResumedResumeConfirmationFollowUp,
+                        queue_update_action: QueueUpdateAction::Stop,
+                        confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                        status_answer_count: Some(prior_status_answers),
+                        resume_stop_reason: Some(
+                            xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation,
+                        ),
+                    },
                 );
             }
             if history_based_stop
@@ -681,14 +706,18 @@ impl NullBrainProvider {
                     && effective_prior_history_based_status_resume_confirmations)
             {
                 return Self::serialize_frontloaded_control_follow_up_artifact(
-                    request,
-                    normalized,
-                    "finish the resumed confirmation flow and stop cleanly",
-                    PlanControlKind::ResumedHistoryConfirmationFollowUp,
-                    QueueUpdateAction::Stop,
-                    Some(ResumeConfirmationSource::HistoryBased),
-                    Some(prior_status_answers),
-                    Some(xagents_core::ResumeStopReason::HistoryBasedConfirmation),
+                    FrontloadedControlFollowUpArtifactArgs {
+                        request,
+                        logical_request: normalized,
+                        follow_up_goal: "finish the resumed confirmation flow and stop cleanly",
+                        kind: PlanControlKind::ResumedHistoryConfirmationFollowUp,
+                        queue_update_action: QueueUpdateAction::Stop,
+                        confirmation_source: Some(ResumeConfirmationSource::HistoryBased),
+                        status_answer_count: Some(prior_status_answers),
+                        resume_stop_reason: Some(
+                            xagents_core::ResumeStopReason::HistoryBasedConfirmation,
+                        ),
+                    },
                 );
             }
             if should_frontload_follow_up && effective_prior_low_budget_status_resume_confirmations
@@ -707,14 +736,16 @@ impl NullBrainProvider {
                         ),
                     };
                 return Self::serialize_frontloaded_control_follow_up_artifact(
-                    request,
-                    normalized,
-                    low_budget_follow_up_goal,
-                    low_budget_control_kind,
-                    low_budget_queue_action,
-                    Some(ResumeConfirmationSource::LowBudget),
-                    Some(prior_status_answers),
-                    None,
+                    FrontloadedControlFollowUpArtifactArgs {
+                        request,
+                        logical_request: normalized,
+                        follow_up_goal: low_budget_follow_up_goal,
+                        kind: low_budget_control_kind,
+                        queue_update_action: low_budget_queue_action,
+                        confirmation_source: Some(ResumeConfirmationSource::LowBudget),
+                        status_answer_count: Some(prior_status_answers),
+                        resume_stop_reason: None,
+                    },
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -895,14 +926,16 @@ impl NullBrainProvider {
             {
                 if should_frontload_follow_up {
                     return Self::serialize_frontloaded_control_follow_up_artifact(
-                        request,
-                        &observation.originating_request,
-                        "integrate the delegated result and finish the task",
-                        PlanControlKind::DelegationResultMerge,
-                        QueueUpdateAction::Append,
-                        None,
-                        None,
-                        None,
+                        FrontloadedControlFollowUpArtifactArgs {
+                            request,
+                            logical_request: &observation.originating_request,
+                            follow_up_goal: "integrate the delegated result and finish the task",
+                            kind: PlanControlKind::DelegationResultMerge,
+                            queue_update_action: QueueUpdateAction::Append,
+                            confirmation_source: None,
+                            status_answer_count: None,
+                            resume_stop_reason: None,
+                        },
                     );
                 }
                 return Self::serialize_planning_artifact(PlanningArtifact {
@@ -960,14 +993,16 @@ impl NullBrainProvider {
                 let original_request = Self::replan_original_request(request)
                     .unwrap_or_else(|| normalized.to_string());
                 return Self::serialize_frontloaded_control_follow_up_artifact(
-                    request,
-                    &original_request,
-                    "finish the control-path recovery",
-                    PlanControlKind::ControlFollowUp,
-                    QueueUpdateAction::Replace,
-                    None,
-                    None,
-                    None,
+                    FrontloadedControlFollowUpArtifactArgs {
+                        request,
+                        logical_request: &original_request,
+                        follow_up_goal: "finish the control-path recovery",
+                        kind: PlanControlKind::ControlFollowUp,
+                        queue_update_action: QueueUpdateAction::Replace,
+                        confirmation_source: None,
+                        status_answer_count: None,
+                        resume_stop_reason: None,
+                    },
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -996,14 +1031,16 @@ impl NullBrainProvider {
                 let original_request = Self::replan_original_request(request)
                     .unwrap_or_else(|| normalized.to_string());
                 return Self::serialize_frontloaded_control_follow_up_artifact(
-                    request,
-                    &original_request,
-                    "recover from the timeout and finish the task",
-                    PlanControlKind::ControlFollowUp,
-                    QueueUpdateAction::Replace,
-                    None,
-                    None,
-                    None,
+                    FrontloadedControlFollowUpArtifactArgs {
+                        request,
+                        logical_request: &original_request,
+                        follow_up_goal: "recover from the timeout and finish the task",
+                        kind: PlanControlKind::ControlFollowUp,
+                        queue_update_action: QueueUpdateAction::Replace,
+                        confirmation_source: None,
+                        status_answer_count: None,
+                        resume_stop_reason: None,
+                    },
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -1030,14 +1067,16 @@ impl NullBrainProvider {
         } {
             if should_frontload_follow_up {
                 return Self::serialize_frontloaded_control_follow_up_artifact(
-                    request,
-                    &observation.originating_request,
-                    "integrate the critic review and finish the task",
-                    PlanControlKind::ControlFollowUp,
-                    QueueUpdateAction::Replace,
-                    None,
-                    None,
-                    None,
+                    FrontloadedControlFollowUpArtifactArgs {
+                        request,
+                        logical_request: &observation.originating_request,
+                        follow_up_goal: "integrate the critic review and finish the task",
+                        kind: PlanControlKind::ControlFollowUp,
+                        queue_update_action: QueueUpdateAction::Replace,
+                        confirmation_source: None,
+                        status_answer_count: None,
+                        resume_stop_reason: None,
+                    },
                 );
             }
             return Self::serialize_plan_decision(PlanDecision {
@@ -1208,31 +1247,29 @@ impl NullBrainProvider {
             }
         }
 
-        if matches!(
-            lower.as_str(),
-            "repeat last output" | "show last output" | "what was the last output"
-        ) && has_shell
-        {
-            if let Some(last_output) = planner_context
+        if has_shell
+            && matches!(
+                lower.as_str(),
+                "repeat last output" | "show last output" | "what was the last output"
+            )
+            && let Some(last_output) = planner_context
                 .lines()
                 .find_map(|line| line.strip_prefix("last final output:"))
                 .map(str::trim)
                 .filter(|value| !value.is_empty() && *value != "none")
-            {
-                let escaped = last_output.replace('\'', "'\"'\"'");
-                return Self::serialize_plan_decision(PlanDecision {
-                    path: PlannedExecutionPath::Tool,
-                    instruction: Some(format!("shell:printf '{escaped}\\n'")),
-                    reason: "planner selected shell replay for repeat-last-output request"
-                        .to_string(),
-                    confidence: 0.93,
-                    control: None,
-                    payload: serde_json::json!({
-                        "tool_name": "shell",
-                        "command": format!("printf '{escaped}\\n'")
-                    }),
-                });
-            }
+        {
+            let escaped = last_output.replace('\'', "'\"'\"'");
+            return Self::serialize_plan_decision(PlanDecision {
+                path: PlannedExecutionPath::Tool,
+                instruction: Some(format!("shell:printf '{escaped}\\n'")),
+                reason: "planner selected shell replay for repeat-last-output request".to_string(),
+                confidence: 0.93,
+                control: None,
+                payload: serde_json::json!({
+                    "tool_name": "shell",
+                    "command": format!("printf '{escaped}\\n'")
+                }),
+            });
         }
 
         if has_model {
@@ -1377,15 +1414,31 @@ impl NullBrainProvider {
     }
 
     fn serialize_frontloaded_control_follow_up_artifact(
-        request: &str,
-        logical_request: &str,
-        follow_up_goal: &str,
-        kind: PlanControlKind,
-        queue_update_action: QueueUpdateAction,
-        confirmation_source: Option<ResumeConfirmationSource>,
-        status_answer_count: Option<usize>,
-        resume_stop_reason: Option<xagents_core::ResumeStopReason>,
+        args: FrontloadedControlFollowUpArtifactArgs<'_>,
     ) -> String {
+        let FrontloadedControlFollowUpArtifactArgs {
+            request,
+            logical_request,
+            follow_up_goal,
+            kind,
+            queue_update_action,
+            confirmation_source,
+            status_answer_count,
+            resume_stop_reason,
+        } = args;
+        let control_kind = Self::plan_control_label(&kind);
+        let confirmation_source_value = confirmation_source.as_ref().map(|source| match source {
+            ResumeConfirmationSource::HistoryBased => "history-based",
+            ResumeConfirmationSource::LowBudget => "low-budget",
+        });
+        let resume_stop_reason_value = resume_stop_reason.as_ref().map(|reason| match reason {
+            xagents_core::ResumeStopReason::HistoryBasedConfirmation => {
+                "history-based-confirmation"
+            }
+            xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation => {
+                "repeated-continuation-preserving-confirmation"
+            }
+        });
         let (done_condition, replan_reason) = match resume_stop_reason.as_ref() {
             Some(xagents_core::ResumeStopReason::HistoryBasedConfirmation) => (
                 "history-based confirmation flow acknowledged and stopped".to_string(),
@@ -1422,7 +1475,7 @@ impl NullBrainProvider {
                     },
                 ],
             },
-            queue_update_action: Some(queue_update_action.clone()),
+            queue_update_action: Some(queue_update_action),
             decision: PlanDecision {
                 path: PlannedExecutionPath::Model,
                 instruction: Some(request.to_string()),
@@ -1430,27 +1483,21 @@ impl NullBrainProvider {
                     .to_string(),
                 confidence: 0.79,
                 control: Some(PlanControlMetadata {
-                    kind: kind.clone(),
+                    kind,
                     frontloaded: true,
                     follow_up_goal: Some(follow_up_goal.to_string()),
                     delegation_result_kind: None,
-                    confirmation_source: confirmation_source.clone(),
+                    confirmation_source,
                     status_answer_count,
-                    resume_stop_reason: resume_stop_reason.clone(),
+                    resume_stop_reason,
                 }),
                 payload: serde_json::json!({
-                    "kind": Self::plan_control_label(&kind),
+                    "kind": control_kind,
                     "frontloaded": true,
                     "follow_up_goal": follow_up_goal,
-                    "confirmation_source": confirmation_source.as_ref().map(|source| match source {
-                        ResumeConfirmationSource::HistoryBased => "history-based",
-                        ResumeConfirmationSource::LowBudget => "low-budget",
-                    }),
+                    "confirmation_source": confirmation_source_value,
                     "status_answer_count": status_answer_count,
-                    "resume_stop_reason": resume_stop_reason.as_ref().map(|reason| match reason {
-                        xagents_core::ResumeStopReason::HistoryBasedConfirmation => "history-based-confirmation",
-                        xagents_core::ResumeStopReason::RepeatedContinuationPreservingConfirmation => "repeated-continuation-preserving-confirmation",
-                    }),
+                    "resume_stop_reason": resume_stop_reason_value,
                 }),
             },
             done_condition,
