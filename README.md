@@ -195,6 +195,14 @@ cargo run -p xagents-cli -- schema
 └── trace-summaries/<session-id>.json
 ```
 
+其中 `<seq>` 是 20 位数字文件名，例如 `00000000000000000001.json`。读取 state 目录时，session store 只会把普通文件当作索引 / 状态记录：
+
+- `events/` 只接受合法 session id 对应的 `.jsonl` 文件
+- `trace-summaries/` 只接受合法 session id 对应的 `.json` 文件
+- `snapshots/` 和 `compactions/` 只接受 `20 位数字 + .json` 的正式状态文件
+
+`trace-summaries/<session-id>.json` 是可重建的派生缓存。如果这个文件缺失、是旧格式，或者 JSON 损坏，`resume` / `trace-search` 会回退到 events JSONL 重建 trace summary。相比之下，events、snapshot、compaction 是恢复语义的一部分；合法状态文件本身损坏时仍会暴露错误。
+
 `profiles/` 默认相对于当前工作目录解析。如果你在仓库外运行 CLI，需要显式传入：
 
 ```bash
@@ -545,7 +553,7 @@ worker 当前对 profile binding 的消费方式是：
 - `event_count`
 - `last_updated_at_ns`
 
-这样 `xagents-cli trace <session-id>` 不需要每次都先全量扫描事件流才能列出有用摘要；如果旧 session 还没有这个索引文件，`session` crate 仍然会回退到事件流重建 summary，保持兼容。
+这样 `xagents-cli trace <session-id>` 不需要每次都先全量扫描事件流才能列出有用摘要；如果旧 session 还没有这个索引文件，或者这个派生索引文件损坏，`session` crate 仍然会回退到事件流重建 summary，保持兼容。
 
 `xagents-cli trace` 现在还支持直接基于这个索引做最小筛选和排序：
 
