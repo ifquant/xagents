@@ -126,13 +126,22 @@ impl BasicToolExecutor {
             .unwrap_or_default();
         let path = arguments.get("path").and_then(Value::as_str).unwrap_or(".");
         let full_path = self.resolve_workspace_path(path, working_dir).await?;
+        let root = tokio::fs::canonicalize(working_dir)
+            .await
+            .context("canonicalize tool working directory")?;
+        let relative_path = full_path.strip_prefix(&root).unwrap_or(&full_path);
+        let search_path = if relative_path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative_path
+        };
         let output = match Command::new("rg")
             .arg("--line-number")
             .arg("--color")
             .arg("never")
             .arg("--")
             .arg(pattern)
-            .arg(&full_path)
+            .arg(search_path)
             .current_dir(working_dir)
             .output()
             .await
@@ -144,7 +153,7 @@ impl BasicToolExecutor {
                     .arg("-n")
                     .arg("--")
                     .arg(pattern)
-                    .arg(&full_path)
+                    .arg(search_path)
                     .current_dir(working_dir)
                     .output()
                     .await?
@@ -420,5 +429,40 @@ mod tests {
                 .expect("stdout")
                 .contains("-needle")
         );
+    }
+
+    #[tokio::test]
+    async fn search_reports_workspace_relative_paths() {
+        let dir = tempdir().expect("tempdir");
+        let content_dir = dir.path().join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("content dir");
+        tokio::fs::write(content_dir.join("sample.txt"), "needle value\n")
+            .await
+            .expect("write file");
+
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "search".to_string(),
+            arguments: json!({ "pattern": "needle", "path": "content" }),
+            requested_by: AgentId::new(),
+        };
+
+        let result = executor
+            .execute(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+            )
+            .await
+            .expect("execute");
+
+        assert!(result.success);
+        let stdout = result.output["stdout"].as_str().expect("stdout");
+        assert!(stdout.contains("content/sample.txt"));
+        assert!(!stdout.contains(dir.path().to_string_lossy().as_ref()));
     }
 }

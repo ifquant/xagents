@@ -252,7 +252,7 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 
 随仓发布的 `coding-default` profile 会注册 `shell`，但不会把它放进 `permission_policy.allowlist` 的自动批准集合。`shell` 的 tool spec 也不会把自己声明成 `auto_allowed`；需要执行 shell 的实验 profile 应显式 opt-in，而不是复用默认 profile 的自动权限。
 
-`filesystem` / `search` 只接受工作目录内路径。`search` 在调用 `rg` / `grep` 前会使用已经校验过的 canonical path，并用 `--` 分隔搜索词，避免以 `-` 开头的 pattern 被底层命令当作选项解析。
+`filesystem` / `search` 只接受工作目录内路径。`search` 在调用 `rg` / `grep` 前会先 canonicalize 校验路径，再转回 workspace-relative path 交给底层命令，并用 `--` 分隔搜索词，避免以 `-` 开头的 pattern 被当作选项解析，同时保持后续 follow-up read 能继续消费相对路径。
 
 ### `session`
 
