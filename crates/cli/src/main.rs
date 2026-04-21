@@ -7,7 +7,7 @@ use xagents_core::{
     AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
     ResumeProvenance, ResumeStopReason, SessionId,
 };
-use xagents_protocol::export_schema_bundle;
+use xagents_protocol::{SchemaBundle, export_schema_bundle};
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
@@ -686,7 +686,7 @@ async fn main() -> Result<()> {
         }
         Commands::Schema => {
             let bundle = export_schema_bundle();
-            println!("{}", serde_json::to_string_pretty(&bundle)?);
+            println!("{}", schema_bundle_pretty_json(&bundle)?);
         }
     }
 
@@ -713,6 +713,10 @@ fn build_runtime_for_profile(state_dir: &PathBuf, profile: &AgentProfile) -> Res
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {
     let path = AgentProfile::path_in(profiles_dir, profile_name);
     AgentProfile::load_from_path(path)
+}
+
+fn schema_bundle_pretty_json(bundle: &SchemaBundle) -> Result<String> {
+    Ok(serde_json::to_string_pretty(bundle)?)
 }
 
 fn session_handle_lines(
@@ -1729,6 +1733,27 @@ mod tests {
             offset,
             &limit,
         )
+    }
+
+    #[test]
+    fn schema_bundle_pretty_json_output_is_stable_json_object() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+        let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+
+        assert!(output.starts_with("{\n  \"execution_event\":"));
+        assert_eq!(
+            keys,
+            vec![
+                "execution_event",
+                "session_snapshot",
+                "tool_call",
+                "tool_result"
+            ]
+        );
     }
 
     #[test]
