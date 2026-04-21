@@ -12,12 +12,12 @@
 
 ## 当前状态
 
-当前已经落地的是 Phase 1 骨架：
+当前已落地的实现包括：
 
 - Rust workspace + 7 个 crates
-- 最小 CLI
+- 可运行的 `xagents-cli`
 - `profiles/` 中的可加载 agent profiles
-- `Coordinator -> Worker -> Tool -> Merge -> Session Persist` 最小闭环
+- `Coordinator -> Worker -> Tool -> Merge -> Session Persist` 基础闭环
 - turn 级事件和多轮 turn loop 边界
 - coordinator-driven turn planning
 - compaction hook 与 compaction artifact 落盘
