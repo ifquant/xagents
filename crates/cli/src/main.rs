@@ -1787,6 +1787,7 @@ mod tests {
             keys,
             vec![
                 "execution_event",
+                "session_compaction",
                 "session_snapshot",
                 "tool_call",
                 "tool_result"

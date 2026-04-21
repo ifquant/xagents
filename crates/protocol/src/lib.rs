@@ -1,7 +1,7 @@
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use xagents_core::{ExecutionEvent, SessionSnapshot, ToolCall, ToolResult};
+use xagents_core::{ExecutionEvent, SessionCompaction, SessionSnapshot, ToolCall, ToolResult};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaBundle {
@@ -9,6 +9,7 @@ pub struct SchemaBundle {
     pub tool_call: Value,
     pub tool_result: Value,
     pub session_snapshot: Value,
+    pub session_compaction: Value,
 }
 
 #[must_use]
@@ -18,6 +19,7 @@ pub fn export_schema_bundle() -> SchemaBundle {
         tool_call: serde_json::to_value(schema_for!(ToolCall)).expect("schema"),
         tool_result: serde_json::to_value(schema_for!(ToolResult)).expect("schema"),
         session_snapshot: serde_json::to_value(schema_for!(SessionSnapshot)).expect("schema"),
+        session_compaction: serde_json::to_value(schema_for!(SessionCompaction)).expect("schema"),
     }
 }
 
@@ -32,6 +34,7 @@ mod tests {
         assert!(bundle.tool_call.is_object());
         assert!(bundle.tool_result.is_object());
         assert!(bundle.session_snapshot.is_object());
+        assert!(bundle.session_compaction.is_object());
     }
 
     #[test]
@@ -46,6 +49,7 @@ mod tests {
             keys,
             vec![
                 "execution_event",
+                "session_compaction",
                 "session_snapshot",
                 "tool_call",
                 "tool_result"
