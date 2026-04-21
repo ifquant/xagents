@@ -20,6 +20,12 @@ pub trait ToolExecutor: Send + Sync {
 pub struct BasicToolExecutor;
 
 impl BasicToolExecutor {
+    fn kill_on_drop_command(program: &str) -> Command {
+        let mut command = Command::new(program);
+        command.kill_on_drop(true);
+        command
+    }
+
     fn validation_error(message: impl Into<String>) -> ToolResult {
         ToolResult {
             success: false,
@@ -68,10 +74,8 @@ impl BasicToolExecutor {
 
     async fn run_shell(&self, command: &str, working_dir: &Path) -> Result<ToolResult> {
         let root = self.canonical_workspace_root(working_dir).await?;
-        let output = Command::new("sh")
-            .arg("-lc")
-            .arg(command)
-            .kill_on_drop(true)
+        let output = Self::kill_on_drop_command("sh")
+            .args(["-lc", command])
             .current_dir(root)
             .output()
             .await?;
@@ -157,7 +161,7 @@ impl BasicToolExecutor {
         } else {
             relative_path
         };
-        let output = match Command::new("rg")
+        let output = match Self::kill_on_drop_command("rg")
             .arg("--line-number")
             .arg("--color")
             .arg("never")
@@ -170,7 +174,7 @@ impl BasicToolExecutor {
         {
             Ok(output) => output,
             Err(_) => {
-                Command::new("grep")
+                Self::kill_on_drop_command("grep")
                     .arg("-R")
                     .arg("-n")
                     .arg("--")
