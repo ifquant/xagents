@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use xagents_core::{
-    AgentProfile, PlanControlKind, PlannedExecutionPath, PlanningTraceId, ResumeProvenance,
-    ResumeStopReason, SessionId,
+    AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
+    ResumeProvenance, ResumeStopReason, SessionId,
 };
 use xagents_protocol::export_schema_bundle;
 use xagents_runtime::{
@@ -15,7 +15,7 @@ use xagents_session::{
     FileSessionStore, GlobalPlanningTraceQueryResult, PlanningTraceAggregateComparison,
     PlanningTraceAggregateStats, PlanningTraceGroupBy, PlanningTraceNodeKind, PlanningTraceQuery,
     PlanningTraceQueryResult, PlanningTraceRecord, PlanningTraceSort, PlanningTraceSummary,
-    ResumeConfirmationSource, SessionTraceSummary,
+    ResumeConfirmationSource, ResumedContext, SessionRecord, SessionTraceSummary,
 };
 use xagents_tools::BasicToolExecutor;
 
@@ -445,9 +445,11 @@ async fn main() -> Result<()> {
             let profile = load_profile(&cli.profiles_dir, &profile)?;
             let runtime = build_runtime_for_profile(&cli.state_dir, &profile)?;
             let handle = runtime.start_task(input, profile).await?;
-            println!("session_id={}", handle.session_id.0);
-            println!("state={:?}", handle.state);
-            println!("{}", handle.final_output);
+            for line in
+                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
+            {
+                println!("{line}");
+            }
         }
         Commands::Continue {
             session_id,
@@ -459,43 +461,19 @@ async fn main() -> Result<()> {
             let handle = runtime
                 .continue_session(SessionId(session_id), input, profile)
                 .await?;
-            println!("session_id={}", handle.session_id.0);
-            println!("state={:?}", handle.state);
-            println!("{}", handle.final_output);
+            for line in
+                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
+            {
+                println!("{line}");
+            }
         }
         Commands::Resume { session_id } => {
             let runtime = build_runtime(&cli.state_dir)?;
             let session_id = SessionId(session_id);
             let record = runtime.resume_session(&session_id).await?;
             let context = runtime.resume_context(&session_id).await?;
-            println!("session_id={}", record.session_id.0);
-            println!("events={}", record.events.len());
-            println!("active_events={}", record.active_events.len());
-            if let Some(snapshot) = record.latest_snapshot {
-                println!("snapshot_state={:?}", snapshot.state);
-                println!("turns_completed={}", snapshot.turns_completed);
-                if let Some(seq) = snapshot.last_compaction_seq {
-                    println!("last_compaction_seq={seq}");
-                }
-                if let Some(output) = snapshot.final_output {
-                    println!("{output}");
-                }
-            }
-            if let Some(compaction) = record.latest_compaction {
-                println!(
-                    "active_events_from_seq={}",
-                    compaction.active_events_from_seq
-                );
-                println!("compaction_summary={}", compaction.summary);
-            }
-            println!("context_turns_completed={}", context.turns_completed);
-            println!(
-                "context_active_window_start_seq={}",
-                context.active_window_start_seq
-            );
-            println!("context_active_events={}", context.active_events.len());
-            if let Some(summary) = context.summary {
-                println!("context_summary={summary}");
+            for line in resumed_session_lines(&record, &context) {
+                println!("{line}");
             }
         }
         Commands::Trace {
@@ -733,6 +711,59 @@ fn build_runtime_for_profile(state_dir: &PathBuf, profile: &AgentProfile) -> Res
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {
     let path = AgentProfile::path_in(profiles_dir, profile_name);
     AgentProfile::load_from_path(path)
+}
+
+fn session_handle_lines(
+    session_id: &SessionId,
+    state: &ExecutionState,
+    final_output: &str,
+) -> [String; 3] {
+    [
+        format!("session_id={}", session_id.0),
+        format!("state={state:?}"),
+        final_output.to_string(),
+    ]
+}
+
+fn resumed_session_lines(record: &SessionRecord, context: &ResumedContext) -> Vec<String> {
+    let mut lines = vec![
+        format!("session_id={}", record.session_id.0),
+        format!("events={}", record.events.len()),
+        format!("active_events={}", record.active_events.len()),
+    ];
+    if let Some(snapshot) = &record.latest_snapshot {
+        lines.push(format!("snapshot_state={:?}", snapshot.state));
+        lines.push(format!("turns_completed={}", snapshot.turns_completed));
+        if let Some(seq) = snapshot.last_compaction_seq {
+            lines.push(format!("last_compaction_seq={seq}"));
+        }
+        if let Some(output) = &snapshot.final_output {
+            lines.push(output.clone());
+        }
+    }
+    if let Some(compaction) = &record.latest_compaction {
+        lines.push(format!(
+            "active_events_from_seq={}",
+            compaction.active_events_from_seq
+        ));
+        lines.push(format!("compaction_summary={}", compaction.summary));
+    }
+    lines.push(format!(
+        "context_turns_completed={}",
+        context.turns_completed
+    ));
+    lines.push(format!(
+        "context_active_window_start_seq={}",
+        context.active_window_start_seq
+    ));
+    lines.push(format!(
+        "context_active_events={}",
+        context.active_events.len()
+    ));
+    if let Some(summary) = &context.summary {
+        lines.push(format!("context_summary={summary}"));
+    }
+    lines
 }
 
 fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
@@ -1604,7 +1635,9 @@ impl From<CliPlanControlKind> for PlanControlKind {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use xagents_core::{ExecutionEvent, ResumeConfirmationPattern};
+    use xagents_core::{
+        ExecutionEvent, ResumeConfirmationPattern, SessionCompaction, SessionSnapshot, TaskId,
+    };
     use xagents_session::PlanningTraceAggregateStats;
 
     fn empty_aggregate_stats() -> PlanningTraceAggregateStats {
@@ -1690,6 +1723,87 @@ mod tests {
             offset,
             &limit,
         )
+    }
+
+    #[test]
+    fn session_handle_output_lines_are_stable() {
+        assert_eq!(
+            session_handle_lines(
+                &SessionId("session-1".to_string()),
+                &ExecutionState::Completed,
+                "final answer",
+            ),
+            [
+                "session_id=session-1".to_string(),
+                "state=Completed".to_string(),
+                "final answer".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resumed_session_output_lines_are_stable() {
+        let session_id = SessionId("session-1".to_string());
+        let record = SessionRecord {
+            session_id: session_id.clone(),
+            events: vec![ExecutionEvent::SessionResumed {
+                session_id: session_id.clone(),
+            }],
+            active_events: vec![ExecutionEvent::MessageMerged {
+                trace_id: None,
+                task_step_id: None,
+                content: "active".to_string(),
+            }],
+            latest_snapshot: Some(SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: TaskId("task-1".to_string()),
+                seq: 7,
+                turns_completed: 3,
+                last_compaction_seq: Some(5),
+                state: ExecutionState::Completed,
+                final_output: Some("final answer".to_string()),
+                events_written: 11,
+            }),
+            latest_compaction: Some(SessionCompaction {
+                session_id: session_id.clone(),
+                seq: 5,
+                source_event_count: 9,
+                active_events_from_seq: 6,
+                turns_compacted: 2,
+                summary: "compact summary".to_string(),
+                memory_packet: None,
+            }),
+            planning_trace_summaries: Vec::new(),
+        };
+        let context = ResumedContext {
+            summary: Some("context summary".to_string()),
+            memory_packet: None,
+            active_window_start_seq: 6,
+            active_events: vec![ExecutionEvent::SessionResumed {
+                session_id: session_id.clone(),
+            }],
+            turns_completed: 3,
+            final_output: Some("final answer".to_string()),
+        };
+
+        assert_eq!(
+            resumed_session_lines(&record, &context),
+            [
+                "session_id=session-1".to_string(),
+                "events=1".to_string(),
+                "active_events=1".to_string(),
+                "snapshot_state=Completed".to_string(),
+                "turns_completed=3".to_string(),
+                "last_compaction_seq=5".to_string(),
+                "final answer".to_string(),
+                "active_events_from_seq=6".to_string(),
+                "compaction_summary=compact summary".to_string(),
+                "context_turns_completed=3".to_string(),
+                "context_active_window_start_seq=6".to_string(),
+                "context_active_events=1".to_string(),
+                "context_summary=context summary".to_string(),
+            ]
+        );
     }
 
     #[test]
