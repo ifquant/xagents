@@ -3380,7 +3380,7 @@ impl AgentRuntime {
         if let Some(rest) = input.strip_prefix("search:") {
             let mut parts = rest.splitn(2, ':');
             let pattern = parts.next().unwrap_or_default();
-            let path = parts.next().unwrap_or(".");
+            let path = parts.next().unwrap_or_default();
             Some(ToolCall {
                 id: ToolCallId::new(),
                 tool_name: "search".to_string(),
@@ -6329,6 +6329,37 @@ mod tests {
                 .to_string()
                 .contains("tool allowlist contains unknown tool `unknown-tool`")
         );
+    }
+
+    #[test]
+    fn parse_search_tool_call_preserves_missing_or_empty_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        for input in ["search:needle", "search:needle:"] {
+            let call = runtime
+                .parse_tool_call(input, AgentId::new())
+                .expect("parse search call");
+
+            assert_eq!(call.tool_name, "search");
+            assert_eq!(call.arguments["pattern"], "needle");
+            assert_eq!(call.arguments["path"], "");
+        }
+    }
+
+    #[test]
+    fn parse_filesystem_tool_call_preserves_empty_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        for input in ["fs:read:", "fs:list:"] {
+            let call = runtime
+                .parse_tool_call(input, AgentId::new())
+                .expect("parse filesystem call");
+
+            assert_eq!(call.tool_name, "filesystem");
+            assert_eq!(call.arguments["path"], "");
+        }
     }
 
     #[tokio::test]
