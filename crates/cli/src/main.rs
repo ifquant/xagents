@@ -736,10 +736,10 @@ fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfi
 }
 
 fn print_trace(trace: &PlanningTraceRecord) -> Result<()> {
-    println!("trace_id={}", trace.trace_id.0);
-    println!("events={}", trace.events.len());
     let nodes = trace.nodes();
-    println!("nodes={}", nodes.len());
+    for line in raw_trace_header_lines(trace, nodes.len()) {
+        println!("{line}");
+    }
     for node in nodes {
         println!(
             "node[{}].kind={}",
@@ -1407,6 +1407,14 @@ fn trace_counter_lines(trace: &PlanningTraceSummary) -> [String; 6] {
         format!("trace_resumed_appends={}", trace.resumed_append_count),
         format!("trace_events={}", trace.event_count),
         format!("trace_last_updated_at_ns={}", trace.last_updated_at_ns),
+    ]
+}
+
+fn raw_trace_header_lines(trace: &PlanningTraceRecord, node_count: usize) -> [String; 3] {
+    [
+        format!("trace_id={}", trace.trace_id.0),
+        format!("events={}", trace.events.len()),
+        format!("nodes={node_count}"),
     ]
 }
 
@@ -2680,6 +2688,23 @@ mod tests {
                 "trace_resumed_appends=7".to_string(),
                 "trace_events=11".to_string(),
                 "trace_last_updated_at_ns=13".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_trace_header_output_lines_are_stable() {
+        let trace = PlanningTraceRecord {
+            trace_id: PlanningTraceId("raw-trace-1".to_string()),
+            events: Vec::new(),
+        };
+
+        assert_eq!(
+            raw_trace_header_lines(&trace, 4),
+            [
+                "trace_id=raw-trace-1".to_string(),
+                "events=0".to_string(),
+                "nodes=4".to_string(),
             ]
         );
     }
