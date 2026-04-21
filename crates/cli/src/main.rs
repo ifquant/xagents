@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use xagents_core::{
@@ -837,8 +838,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     for line in resumed_append_lines(&result.stats) {
         println!("{line}");
     }
-    for (state, count) in &result.stats.resumed_append_state_counts {
-        println!("stats_resumed_append_state_{state}={count}");
+    for line in resumed_append_state_count_lines(&result.stats.resumed_append_state_counts) {
+        println!("{line}");
     }
     for (provenance, count) in &result.stats.resume_provenance_counts {
         println!("stats_resume_provenance_{provenance}={count}");
@@ -893,8 +894,10 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for line in baseline_resumed_append_lines(comparison) {
             println!("{line}");
         }
-        for (state, count) in &comparison.baseline_stats.resumed_append_state_counts {
-            println!("baseline_stats_resumed_append_state_{state}={count}");
+        for line in baseline_resumed_append_state_count_lines(
+            &comparison.baseline_stats.resumed_append_state_counts,
+        ) {
+            println!("{line}");
         }
         for (provenance, count) in &comparison.baseline_stats.resume_provenance_counts {
             println!("baseline_stats_resume_provenance_{provenance}={count}");
@@ -944,8 +947,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         for (reason, delta) in &comparison.dominant_resume_stop_reason_deltas {
             println!("delta_dominant_resume_stop_reason_{reason}={delta}");
         }
-        for (state, delta) in &comparison.resumed_append_state_deltas {
-            println!("delta_resumed_append_state_{state}={delta}");
+        for line in resumed_append_state_delta_lines(&comparison.resumed_append_state_deltas) {
+            println!("{line}");
         }
         for (source, delta) in &comparison.resume_confirmation_source_deltas {
             println!("delta_resume_confirmation_source_{source}={delta}");
@@ -1065,6 +1068,27 @@ fn resumed_append_lines(stats: &PlanningTraceAggregateStats) -> [String; 2] {
             stats.resumed_append_traces
         ),
     ]
+}
+
+fn resumed_append_state_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(state, count)| format!("stats_resumed_append_state_{state}={count}"))
+        .collect()
+}
+
+fn baseline_resumed_append_state_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(state, count)| format!("baseline_stats_resumed_append_state_{state}={count}"))
+        .collect()
+}
+
+fn resumed_append_state_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(state, delta)| format!("delta_resumed_append_state_{state}={delta}"))
+        .collect()
 }
 
 fn print_session_trace_summary(trace: &SessionTraceSummary) {
@@ -1263,7 +1287,6 @@ impl From<CliPlanControlKind> for PlanControlKind {
 mod tests {
     use super::*;
     use clap::CommandFactory;
-    use std::collections::BTreeMap;
     use xagents_session::PlanningTraceAggregateStats;
 
     fn empty_aggregate_stats() -> PlanningTraceAggregateStats {
@@ -1693,6 +1716,39 @@ mod tests {
             [
                 "stats_planner_rounds_consumed_total=31".to_string(),
                 "stats_consuming_traces=14".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resumed_append_state_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([("multiple".to_string(), 3), ("single".to_string(), 5)]);
+
+        assert_eq!(
+            resumed_append_state_count_lines(&counts),
+            [
+                "stats_resumed_append_state_multiple=3".to_string(),
+                "stats_resumed_append_state_single=5".to_string(),
+            ]
+        );
+        assert_eq!(
+            baseline_resumed_append_state_count_lines(&counts),
+            [
+                "baseline_stats_resumed_append_state_multiple=3".to_string(),
+                "baseline_stats_resumed_append_state_single=5".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resumed_append_state_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([("multiple".to_string(), -2), ("single".to_string(), 4)]);
+
+        assert_eq!(
+            resumed_append_state_delta_lines(&deltas),
+            [
+                "delta_resumed_append_state_multiple=-2".to_string(),
+                "delta_resumed_append_state_single=4".to_string(),
             ]
         );
     }
