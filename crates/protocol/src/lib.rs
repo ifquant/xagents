@@ -33,4 +33,16 @@ mod tests {
         assert!(bundle.tool_result.is_object());
         assert!(bundle.session_snapshot.is_object());
     }
+
+    #[test]
+    fn schema_bundle_serializes_expected_top_level_keys() {
+        let bundle = export_schema_bundle();
+        let value = serde_json::to_value(bundle).expect("schema bundle serializes");
+        let object = value.as_object().expect("schema bundle object");
+
+        assert!(object.contains_key("execution_event"));
+        assert!(object.contains_key("tool_call"));
+        assert!(object.contains_key("tool_result"));
+        assert!(object.contains_key("session_snapshot"));
+    }
 }
