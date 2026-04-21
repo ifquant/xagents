@@ -207,7 +207,7 @@ state store 还会在读写入口校验 state 根目录本身：缺失的 state 
 
 snapshot、compaction 和 trace-summary 这类完整 JSON state 文件会先写入同目录临时文件，再通过 rename 替换目标文件；这样正常重写仍可用，但不会用 `fs::write` 直接覆盖目标路径。
 
-events JSONL 仍保持 append-only 语义。Unix 平台上，追加已有 events 文件时会在打开前后比对目标文件的 dev/inode，避免写前校验和实际打开之间的路径替换；缺失 events 文件会用 `create_new` 创建。
+events JSONL 仍保持 append-only 语义。Unix 平台上，追加已有 events 文件时会在打开前后比对目标文件的 dev/inode，避免写前校验和实际打开之间的路径替换；缺失 events 文件会用 `create_new` 创建。每次追加事件行后会显式 flush，再继续更新派生的 trace-summary 索引。
 
 如果 `events/`、`trace-summaries/`、`snapshots/<session-id>` 或 `compactions/<session-id>` 这些本应是目录的路径被普通文件占用，读取侧会把它们当成空目录处理，而不是让全局 `trace-search` 或 `resume` 直接失败。
 

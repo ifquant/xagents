@@ -1589,6 +1589,7 @@ impl SessionStore for FileSessionStore {
         let line = serde_json::to_string(event)?;
         file.write_all(line.as_bytes()).await?;
         file.write_all(b"\n").await?;
+        file.flush().await?;
         self.update_trace_summary_index(session_id, event).await?;
         Ok(())
     }
