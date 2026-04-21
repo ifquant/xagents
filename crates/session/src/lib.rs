@@ -1169,6 +1169,10 @@ impl FileSessionStore {
         Some(session_id)
     }
 
+    fn is_json_file(path: &Path) -> bool {
+        path.extension().and_then(|ext| ext.to_str()) == Some("json")
+    }
+
     async fn load_trace_summary_index(
         &self,
         session_id: &SessionId,
@@ -1464,6 +1468,9 @@ impl SessionStore for FileSessionStore {
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
+                if !Self::is_json_file(&path) {
+                    continue;
+                }
                 if latest
                     .as_ref()
                     .is_none_or(|current| path.file_name() > current.file_name())
@@ -1488,6 +1495,9 @@ impl SessionStore for FileSessionStore {
             let mut latest: Option<PathBuf> = None;
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
+                if !Self::is_json_file(&path) {
+                    continue;
+                }
                 if latest
                     .as_ref()
                     .is_none_or(|current| path.file_name() > current.file_name())
@@ -2484,6 +2494,75 @@ mod tests {
         assert_eq!(
             store.list_session_ids().await.expect("session ids"),
             vec![valid_session_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_ignores_non_json_snapshot_and_compaction_files() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let snapshot = SessionSnapshot {
+            session_id: session_id.clone(),
+            task_id: task_id.clone(),
+            seq: 1,
+            turns_completed: 2,
+            last_compaction_seq: Some(1),
+            state: ExecutionState::Completed,
+            final_output: Some("done".to_string()),
+            events_written: 3,
+        };
+        let compaction = SessionCompaction {
+            session_id: session_id.clone(),
+            seq: 1,
+            source_event_count: 3,
+            active_events_from_seq: 2,
+            turns_compacted: 1,
+            summary: "summary".to_string(),
+            memory_packet: None,
+        };
+
+        store.snapshot(&snapshot).await.expect("snapshot");
+        store
+            .write_compaction(&compaction)
+            .await
+            .expect("compaction");
+        fs::write(
+            store
+                .snapshots_dir(&session_id)
+                .expect("snapshot dir")
+                .join("99999999999999999999.tmp"),
+            "not json",
+        )
+        .await
+        .expect("write snapshot tmp");
+        fs::write(
+            store
+                .compactions_dir(&session_id)
+                .expect("compaction dir")
+                .join("99999999999999999999.tmp"),
+            "not json",
+        )
+        .await
+        .expect("write compaction tmp");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(
+            resumed
+                .latest_snapshot
+                .as_ref()
+                .expect("snapshot")
+                .turns_completed,
+            2
+        );
+        assert_eq!(
+            resumed
+                .latest_compaction
+                .as_ref()
+                .expect("compaction")
+                .summary,
+            "summary"
         );
     }
 
