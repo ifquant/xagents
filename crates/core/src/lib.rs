@@ -595,6 +595,7 @@ pub struct DelegationResult {
     pub produced_output: Option<String>,
     pub result_payload: Option<DelegationResultPayload>,
     pub merge_directive: Option<DelegationMergeDirective>,
+    #[serde(default)]
     pub critic_notes: Vec<String>,
 }
 
@@ -1271,6 +1272,34 @@ mod tests {
         let json = serde_json::to_string(&observation).expect("serialize");
         let decoded: DelegationObservation = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, observation);
+    }
+
+    #[test]
+    fn legacy_delegation_result_defaults_critic_notes() {
+        let result: DelegationResult = serde_json::from_value(serde_json::json!({
+            "status": "Completed",
+            "summary": "delegated step completed",
+            "produced_output": "delegated step completed",
+            "result_payload": {
+                "kind": "SummaryText",
+                "content": "delegated step completed"
+            },
+            "merge_directive": null
+        }))
+        .expect("deserialize legacy delegation result");
+
+        assert_eq!(result.status, DelegationStatus::Completed);
+        assert_eq!(result.summary, "delegated step completed");
+        assert_eq!(
+            result.produced_output.as_deref(),
+            Some("delegated step completed")
+        );
+        assert_eq!(
+            result.result_payload.as_ref().map(|payload| &payload.kind),
+            Some(&DelegationResultKind::SummaryText)
+        );
+        assert_eq!(result.merge_directive, None);
+        assert!(result.critic_notes.is_empty());
     }
 
     #[test]
