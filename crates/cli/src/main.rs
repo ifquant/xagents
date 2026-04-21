@@ -55,111 +55,166 @@ enum Commands {
     Trace {
         session_id: String,
         trace_id: Option<String>,
+        /// Keep traces whose execution path matches this value.
         #[arg(long)]
         path: Option<TracePathFilter>,
+        /// Keep traces whose planner control kind matches this value.
         #[arg(long, value_enum)]
         plan_control_kind: Option<CliPlanControlKind>,
+        /// Keep traces whose final outcome string matches this value.
         #[arg(long)]
         outcome: Option<String>,
+        /// Keep resumed traces with this resume provenance.
         #[arg(long, value_enum)]
         resume_provenance: Option<CliResumeProvenance>,
+        /// Keep resumed confirmation traces from this source.
         #[arg(long, value_enum)]
         resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        /// Keep traces with this per-event resume stop reason.
         #[arg(long, value_enum)]
         resume_stop_reason: Option<CliResumeStopReason>,
+        /// Keep traces whose dominant resume stop reason matches this value.
         #[arg(long, value_enum)]
         dominant_resume_stop_reason: Option<CliResumeStopReason>,
+        /// Keep traces whose dominant resumed-confirmation source matches this value.
         #[arg(long, value_enum)]
         dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        /// Keep traces whose dominant resumed-confirmation control kind matches this value.
         #[arg(long, value_enum)]
         dominant_resume_confirmation_control_kind: Option<CliPlanControlKind>,
+        /// Keep traces that consumed at least this many planner rounds.
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
+        /// Keep traces that consumed at most this many planner rounds.
         #[arg(long)]
         planner_rounds_consumed_max: Option<usize>,
+        /// Keep traces with at least this many non-consuming resumed turns.
         #[arg(long)]
         non_consuming_resumed_min: Option<usize>,
+        /// Keep traces with at most this many non-consuming resumed turns.
         #[arg(long)]
         non_consuming_resumed_max: Option<usize>,
+        /// Keep traces with at least this many status-answer events.
         #[arg(long)]
         status_answer_min: Option<usize>,
+        /// Keep traces with at most this many status-answer events.
         #[arg(long)]
         status_answer_max: Option<usize>,
+        /// Keep traces with at least this many resumed append plans.
         #[arg(long)]
         resumed_append_min: Option<usize>,
+        /// Keep traces with at most this many resumed append plans.
         #[arg(long)]
         resumed_append_max: Option<usize>,
+        /// Keep traces last updated at or after this nanosecond timestamp.
         #[arg(long)]
         updated_after_ns: Option<u128>,
+        /// Keep traces last updated at or before this nanosecond timestamp.
         #[arg(long)]
         updated_before_ns: Option<u128>,
+        /// Add an aggregate grouping dimension to the summary query.
         #[arg(long, value_enum)]
         group_by: Vec<CliTraceGroupBy>,
+        /// Bucket grouped time-series output by this many nanoseconds.
         #[arg(long)]
         bucket_size_ns: Option<u128>,
+        /// Limit how many aggregate groups are printed.
         #[arg(long)]
         top_groups_limit: Option<usize>,
+        /// Sort trace summaries before pagination.
         #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
         sort: CliTraceSort,
+        /// Skip this many trace summaries after filtering and sorting.
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// Return at most this many trace summaries.
         #[arg(long)]
         limit: Option<usize>,
     },
     /// Search trace summaries across all known sessions.
+    #[command(
+        after_help = "Searches the configured state directory, not a single session. Use --compare-updated-after-ns/--compare-updated-before-ns to add baseline comparison stats."
+    )]
     TraceSearch {
+        /// Keep traces whose execution path matches this value.
         #[arg(long)]
         path: Option<TracePathFilter>,
+        /// Keep traces whose planner control kind matches this value.
         #[arg(long, value_enum)]
         plan_control_kind: Option<CliPlanControlKind>,
+        /// Keep traces whose final outcome string matches this value.
         #[arg(long)]
         outcome: Option<String>,
+        /// Keep resumed traces with this resume provenance.
         #[arg(long, value_enum)]
         resume_provenance: Option<CliResumeProvenance>,
+        /// Keep resumed confirmation traces from this source.
         #[arg(long, value_enum)]
         resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        /// Keep traces with this per-event resume stop reason.
         #[arg(long, value_enum)]
         resume_stop_reason: Option<CliResumeStopReason>,
+        /// Keep traces whose dominant resume stop reason matches this value.
         #[arg(long, value_enum)]
         dominant_resume_stop_reason: Option<CliResumeStopReason>,
+        /// Keep traces whose dominant resumed-confirmation source matches this value.
         #[arg(long, value_enum)]
         dominant_resume_confirmation_source: Option<CliResumeConfirmationSource>,
+        /// Keep traces whose dominant resumed-confirmation control kind matches this value.
         #[arg(long, value_enum)]
         dominant_resume_confirmation_control_kind: Option<CliPlanControlKind>,
+        /// Keep traces that consumed at least this many planner rounds.
         #[arg(long)]
         planner_rounds_consumed_min: Option<usize>,
+        /// Keep traces that consumed at most this many planner rounds.
         #[arg(long)]
         planner_rounds_consumed_max: Option<usize>,
+        /// Keep traces with at least this many non-consuming resumed turns.
         #[arg(long)]
         non_consuming_resumed_min: Option<usize>,
+        /// Keep traces with at most this many non-consuming resumed turns.
         #[arg(long)]
         non_consuming_resumed_max: Option<usize>,
+        /// Keep traces with at least this many status-answer events.
         #[arg(long)]
         status_answer_min: Option<usize>,
+        /// Keep traces with at most this many status-answer events.
         #[arg(long)]
         status_answer_max: Option<usize>,
+        /// Keep traces with at least this many resumed append plans.
         #[arg(long)]
         resumed_append_min: Option<usize>,
+        /// Keep traces with at most this many resumed append plans.
         #[arg(long)]
         resumed_append_max: Option<usize>,
+        /// Keep traces last updated at or after this nanosecond timestamp.
         #[arg(long)]
         updated_after_ns: Option<u128>,
+        /// Keep traces last updated at or before this nanosecond timestamp.
         #[arg(long)]
         updated_before_ns: Option<u128>,
+        /// Compare against baseline traces last updated at or after this timestamp.
         #[arg(long)]
         compare_updated_after_ns: Option<u128>,
+        /// Compare against baseline traces last updated at or before this timestamp.
         #[arg(long)]
         compare_updated_before_ns: Option<u128>,
+        /// Add an aggregate grouping dimension to the global query.
         #[arg(long, value_enum)]
         group_by: Vec<CliTraceGroupBy>,
+        /// Bucket grouped time-series output by this many nanoseconds.
         #[arg(long)]
         bucket_size_ns: Option<u128>,
+        /// Limit how many aggregate groups are printed.
         #[arg(long)]
         top_groups_limit: Option<usize>,
+        /// Sort trace summaries before pagination.
         #[arg(long, value_enum, default_value_t = CliTraceSort::Recent)]
         sort: CliTraceSort,
+        /// Skip this many trace summaries after filtering and sorting.
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// Return at most this many trace summaries.
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -312,6 +367,13 @@ fn trace_detail_query_options_present(
         || limit.is_some()
 }
 
+fn validate_bucket_size_ns(bucket_size_ns: Option<u128>) -> Result<Option<u128>> {
+    if matches!(bucket_size_ns, Some(0)) {
+        anyhow::bail!("--bucket-size-ns must be greater than 0");
+    }
+    Ok(bucket_size_ns)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -412,6 +474,7 @@ async fn main() -> Result<()> {
             let runtime = build_runtime(&cli.state_dir)?;
             let session_id = SessionId(session_id);
             let record = runtime.resume_session(&session_id).await?;
+            let validated_bucket_size_ns = validate_bucket_size_ns(bucket_size_ns)?;
             if let Some(trace_id) = trace_id {
                 if trace_detail_query_options_present(
                     &path,
@@ -434,7 +497,7 @@ async fn main() -> Result<()> {
                     &updated_after_ns,
                     &updated_before_ns,
                     &group_by,
-                    &bucket_size_ns,
+                    &validated_bucket_size_ns,
                     &top_groups_limit,
                     sort,
                     offset,
@@ -475,7 +538,7 @@ async fn main() -> Result<()> {
                     compare_updated_after_ns: None,
                     compare_updated_before_ns: None,
                     group_by: group_by.into_iter().map(Into::into).collect(),
-                    bucket_size_ns,
+                    bucket_size_ns: validated_bucket_size_ns,
                     top_groups_limit,
                     sort: sort.into(),
                     offset,
@@ -517,6 +580,7 @@ async fn main() -> Result<()> {
             offset,
             limit,
         } => {
+            let validated_bucket_size_ns = validate_bucket_size_ns(bucket_size_ns)?;
             let store = FileSessionStore::new(&cli.state_dir);
             let result = store
                 .search_planning_trace_summaries(&PlanningTraceQuery {
@@ -544,7 +608,7 @@ async fn main() -> Result<()> {
                     compare_updated_after_ns,
                     compare_updated_before_ns,
                     group_by: group_by.into_iter().map(Into::into).collect(),
-                    bucket_size_ns,
+                    bucket_size_ns: validated_bucket_size_ns,
                     top_groups_limit,
                     sort: sort.into(),
                     offset,
@@ -1170,5 +1234,13 @@ mod tests {
             0,
             Some(5),
         ));
+    }
+
+    #[test]
+    fn bucket_size_validation_rejects_zero() {
+        assert_eq!(validate_bucket_size_ns(None).unwrap(), None);
+        assert_eq!(validate_bucket_size_ns(Some(60)).unwrap(), Some(60));
+        let error = validate_bucket_size_ns(Some(0)).expect_err("zero bucket");
+        assert!(error.to_string().contains("greater than 0"));
     }
 }

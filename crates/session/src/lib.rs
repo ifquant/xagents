@@ -2143,7 +2143,10 @@ fn aggregate_trace_stats(
             *grouped_counts.entry(key).or_insert(0) += 1;
         }
 
-        if let Some(bucket_size_ns) = query.bucket_size_ns {
+        if let Some(bucket_size_ns) = query
+            .bucket_size_ns
+            .filter(|bucket_size_ns| *bucket_size_ns > 0)
+        {
             let bucket_start = (trace.trace.last_updated_at_ns / bucket_size_ns) * bucket_size_ns;
             let bucket_end = bucket_start + bucket_size_ns;
             let bucket_key = format!("{bucket_start}-{bucket_end}");
@@ -5186,36 +5189,37 @@ mod tests {
                 .expect("append follow up");
         }
 
+        let aggregate_query = PlanningTraceQuery {
+            path: None,
+            plan_control_kind: None,
+            outcome: None,
+            resume_provenance: None,
+            resume_confirmation_source: None,
+            resume_stop_reason: None,
+            dominant_resume_stop_reason: None,
+            dominant_resume_confirmation_source: None,
+            dominant_resume_confirmation_control_kind: None,
+            planner_rounds_consumed_min: None,
+            planner_rounds_consumed_max: None,
+            non_consuming_resumed_min: None,
+            non_consuming_resumed_max: None,
+            status_answer_min: None,
+            status_answer_max: None,
+            resumed_append_min: None,
+            resumed_append_max: None,
+            updated_after_ns: None,
+            updated_before_ns: None,
+            compare_updated_after_ns: None,
+            compare_updated_before_ns: None,
+            group_by: vec![PlanningTraceGroupBy::PathOutcome],
+            bucket_size_ns: Some(5_000_000),
+            top_groups_limit: Some(1),
+            sort: PlanningTraceSort::Recent,
+            offset: 0,
+            limit: Some(10),
+        };
         let result = store
-            .search_planning_trace_summaries(&PlanningTraceQuery {
-                path: None,
-                plan_control_kind: None,
-                outcome: None,
-                resume_provenance: None,
-                resume_confirmation_source: None,
-                resume_stop_reason: None,
-                dominant_resume_stop_reason: None,
-                dominant_resume_confirmation_source: None,
-                dominant_resume_confirmation_control_kind: None,
-                planner_rounds_consumed_min: None,
-                planner_rounds_consumed_max: None,
-                non_consuming_resumed_min: None,
-                non_consuming_resumed_max: None,
-                status_answer_min: None,
-                status_answer_max: None,
-                resumed_append_min: None,
-                resumed_append_max: None,
-                updated_after_ns: None,
-                updated_before_ns: None,
-                compare_updated_after_ns: None,
-                compare_updated_before_ns: None,
-                group_by: vec![PlanningTraceGroupBy::PathOutcome],
-                bucket_size_ns: Some(5_000_000),
-                top_groups_limit: Some(1),
-                sort: PlanningTraceSort::Recent,
-                offset: 0,
-                limit: Some(10),
-            })
+            .search_planning_trace_summaries(&aggregate_query)
             .await
             .expect("search");
 
@@ -5243,6 +5247,14 @@ mod tests {
         assert_eq!(result.stats.status_answer_total, 0);
         assert_eq!(result.stats.status_answer_traces, 0);
         assert!(!result.stats.time_buckets.is_empty());
+
+        let mut zero_bucket_query = aggregate_query;
+        zero_bucket_query.bucket_size_ns = Some(0);
+        let zero_bucket_result = store
+            .search_planning_trace_summaries(&zero_bucket_query)
+            .await
+            .expect("zero bucket search should not panic");
+        assert!(zero_bucket_result.stats.time_buckets.is_empty());
     }
 
     #[tokio::test]

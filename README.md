@@ -638,7 +638,7 @@ xagents trace-search --group-by outcome --top-groups-limit 5
 
 其中：
 
-- `--bucket-size-ns` 会把 `last_updated_at_ns` 按固定窗口切桶，并在 `stats.time_buckets` 中返回 `start-end` 形式的 bucket key
+- `--bucket-size-ns` 会把 `last_updated_at_ns` 按固定窗口切桶，并在 `stats.time_buckets` 中返回 `start-end` 形式的 bucket key；这个值必须大于 `0`
 - `--top-groups-limit` 会把 `path_counts`、`outcome_counts`、`grouped_counts`、`time_buckets` 都裁成按频次排序后的 top N
 
 如果你要比较两个时间窗口，可以直接把当前窗口和 baseline 窗口一起传给 `trace-search`：
