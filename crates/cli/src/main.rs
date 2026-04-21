@@ -374,6 +374,60 @@ fn validate_bucket_size_ns(bucket_size_ns: Option<u128>) -> Result<Option<u128>>
     Ok(bucket_size_ns)
 }
 
+fn validate_usize_range(name: &str, min: Option<usize>, max: Option<usize>) -> Result<()> {
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
+        anyhow::bail!("--{name}-min must be less than or equal to --{name}-max");
+    }
+    Ok(())
+}
+
+fn validate_u128_window(name: &str, after: Option<u128>, before: Option<u128>) -> Result<()> {
+    if let (Some(after), Some(before)) = (after, before)
+        && after > before
+    {
+        anyhow::bail!("--{name}-after-ns must be less than or equal to --{name}-before-ns");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_trace_query_bounds(
+    planner_rounds_consumed_min: Option<usize>,
+    planner_rounds_consumed_max: Option<usize>,
+    non_consuming_resumed_min: Option<usize>,
+    non_consuming_resumed_max: Option<usize>,
+    status_answer_min: Option<usize>,
+    status_answer_max: Option<usize>,
+    resumed_append_min: Option<usize>,
+    resumed_append_max: Option<usize>,
+    updated_after_ns: Option<u128>,
+    updated_before_ns: Option<u128>,
+    compare_updated_after_ns: Option<u128>,
+    compare_updated_before_ns: Option<u128>,
+) -> Result<()> {
+    validate_usize_range(
+        "planner-rounds-consumed",
+        planner_rounds_consumed_min,
+        planner_rounds_consumed_max,
+    )?;
+    validate_usize_range(
+        "non-consuming-resumed",
+        non_consuming_resumed_min,
+        non_consuming_resumed_max,
+    )?;
+    validate_usize_range("status-answer", status_answer_min, status_answer_max)?;
+    validate_usize_range("resumed-append", resumed_append_min, resumed_append_max)?;
+    validate_u128_window("updated", updated_after_ns, updated_before_ns)?;
+    validate_u128_window(
+        "compare-updated",
+        compare_updated_after_ns,
+        compare_updated_before_ns,
+    )?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -475,6 +529,20 @@ async fn main() -> Result<()> {
             let session_id = SessionId(session_id);
             let record = runtime.resume_session(&session_id).await?;
             let validated_bucket_size_ns = validate_bucket_size_ns(bucket_size_ns)?;
+            validate_trace_query_bounds(
+                planner_rounds_consumed_min,
+                planner_rounds_consumed_max,
+                non_consuming_resumed_min,
+                non_consuming_resumed_max,
+                status_answer_min,
+                status_answer_max,
+                resumed_append_min,
+                resumed_append_max,
+                updated_after_ns,
+                updated_before_ns,
+                None,
+                None,
+            )?;
             if let Some(trace_id) = trace_id {
                 if trace_detail_query_options_present(
                     &path,
@@ -581,6 +649,20 @@ async fn main() -> Result<()> {
             limit,
         } => {
             let validated_bucket_size_ns = validate_bucket_size_ns(bucket_size_ns)?;
+            validate_trace_query_bounds(
+                planner_rounds_consumed_min,
+                planner_rounds_consumed_max,
+                non_consuming_resumed_min,
+                non_consuming_resumed_max,
+                status_answer_min,
+                status_answer_max,
+                resumed_append_min,
+                resumed_append_max,
+                updated_after_ns,
+                updated_before_ns,
+                compare_updated_after_ns,
+                compare_updated_before_ns,
+            )?;
             let store = FileSessionStore::new(&cli.state_dir);
             let result = store
                 .search_planning_trace_summaries(&PlanningTraceQuery {
@@ -1242,5 +1324,85 @@ mod tests {
         assert_eq!(validate_bucket_size_ns(Some(60)).unwrap(), Some(60));
         let error = validate_bucket_size_ns(Some(0)).expect_err("zero bucket");
         assert!(error.to_string().contains("greater than 0"));
+    }
+
+    #[test]
+    fn trace_query_bounds_accept_valid_ranges() {
+        validate_trace_query_bounds(
+            Some(1),
+            Some(2),
+            Some(0),
+            Some(1),
+            None,
+            Some(3),
+            Some(4),
+            Some(4),
+            Some(10),
+            Some(20),
+            Some(1),
+            Some(1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn trace_query_bounds_reject_inverted_count_range() {
+        let error = validate_trace_query_bounds(
+            Some(3),
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("inverted planner range");
+        assert!(error.to_string().contains("--planner-rounds-consumed-min"));
+    }
+
+    #[test]
+    fn trace_query_bounds_reject_inverted_time_windows() {
+        let current_error = validate_trace_query_bounds(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(20),
+            Some(10),
+            None,
+            None,
+        )
+        .expect_err("inverted current window");
+        assert!(current_error.to_string().contains("--updated-after-ns"));
+
+        let comparison_error = validate_trace_query_bounds(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(20),
+            Some(10),
+        )
+        .expect_err("inverted comparison window");
+        assert!(
+            comparison_error
+                .to_string()
+                .contains("--compare-updated-after-ns")
+        );
     }
 }

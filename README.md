@@ -557,6 +557,7 @@ xagents trace-search --path knowledge --outcome message_merged --sort recent --l
 - `--compare-updated-before-ns`
 
 其中 `trace-search` 会遍历 state 目录下所有已知 session，汇总匹配到的 trace summary，再按 query sort 返回分页结果。
+计数区间和时间窗口参数会在 CLI 边界校验：`*-min` 不能大于对应的 `*-max`，`--updated-after-ns` 不能大于 `--updated-before-ns`，baseline 的 `--compare-updated-after-ns` 也不能大于 `--compare-updated-before-ns`。
 
 为了让 `recent` 在跨 session 查询里更稳定，`PlanningTraceSummary` 现在还会持久化一个 `last_updated_at_ns` 字段。新写入的 summary 会在事件追加时更新时间戳；旧 session 如果只有 event log 或旧版 summary 文件，`session` crate 会在恢复时基于文件修改时间和事件顺序补出一个回退时间轴。
 
