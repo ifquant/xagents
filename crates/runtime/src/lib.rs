@@ -10973,6 +10973,23 @@ mod tests {
                 .final_output
                 .contains("critic review: investigate failure path")
         );
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::MessageMerged { content, .. }
+                if content.contains("critic review: investigate failure path")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                observation: PlannerObservation::Timeout(TimeoutObservation { timeout_kind, .. }),
+                ..
+            } if timeout_kind == "critic"
+        )));
     }
 
     #[tokio::test]
