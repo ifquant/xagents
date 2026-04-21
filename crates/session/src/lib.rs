@@ -1180,7 +1180,7 @@ impl FileSessionStore {
     }
 
     async fn latest_numbered_state_path(dir: &Path) -> Result<Option<PathBuf>> {
-        if !dir.exists() {
+        if !Self::is_directory(dir).await? {
             return Ok(None);
         }
 
@@ -1202,6 +1202,14 @@ impl FileSessionStore {
             }
         }
         Ok(latest)
+    }
+
+    async fn is_directory(path: &Path) -> Result<bool> {
+        match fs::metadata(path).await {
+            Ok(metadata) => Ok(metadata.is_dir()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn load_trace_summary_index(
@@ -1290,7 +1298,7 @@ impl FileSessionStore {
         let mut session_ids = BTreeMap::<String, SessionId>::new();
 
         let events_dir = self.base_dir.join("events");
-        if events_dir.exists() {
+        if Self::is_directory(&events_dir).await? {
             let mut dir = fs::read_dir(&events_dir).await?;
             while let Some(entry) = dir.next_entry().await? {
                 if !entry.file_type().await?.is_file() {
@@ -1311,7 +1319,7 @@ impl FileSessionStore {
         }
 
         let summaries_dir = self.base_dir.join("trace-summaries");
-        if summaries_dir.exists() {
+        if Self::is_directory(&summaries_dir).await? {
             let mut dir = fs::read_dir(&summaries_dir).await?;
             while let Some(entry) = dir.next_entry().await? {
                 if !entry.file_type().await?.is_file() {
@@ -2508,6 +2516,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_session_store_treats_index_file_placeholders_as_empty() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+
+        fs::write(dir.path().join("events"), "not a directory")
+            .await
+            .expect("events placeholder");
+        fs::write(dir.path().join("trace-summaries"), "not a directory")
+            .await
+            .expect("trace summaries placeholder");
+
+        assert!(
+            store
+                .list_session_ids()
+                .await
+                .expect("session ids")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn resume_ignores_non_state_snapshot_and_compaction_files() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
@@ -2608,6 +2637,32 @@ mod tests {
                 .summary,
             "summary"
         );
+    }
+
+    #[tokio::test]
+    async fn resume_treats_state_file_placeholders_as_absent() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+
+        let snapshots_dir = store.snapshots_dir(&session_id).expect("snapshot dir");
+        let compactions_dir = store.compactions_dir(&session_id).expect("compaction dir");
+        FileSessionStore::ensure_parent(&snapshots_dir)
+            .await
+            .expect("snapshot parent");
+        FileSessionStore::ensure_parent(&compactions_dir)
+            .await
+            .expect("compaction parent");
+        fs::write(snapshots_dir, "not a directory")
+            .await
+            .expect("snapshot placeholder");
+        fs::write(compactions_dir, "not a directory")
+            .await
+            .expect("compaction placeholder");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert!(resumed.latest_snapshot.is_none());
+        assert!(resumed.latest_compaction.is_none());
     }
 
     #[test]
