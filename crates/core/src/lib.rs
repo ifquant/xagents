@@ -1393,6 +1393,42 @@ mod tests {
     }
 
     #[test]
+    fn legacy_session_memory_packet_defaults_typed_fields() {
+        let packet: SessionMemoryPacket = serde_json::from_value(serde_json::json!({
+            "session_goal": "inspect workspace",
+            "completed_steps": ["search workspace"],
+            "open_steps": ["summarize findings"],
+            "important_outputs": ["planner file found"]
+        }))
+        .expect("deserialize legacy memory packet");
+
+        assert_eq!(packet.session_goal.as_deref(), Some("inspect workspace"));
+        assert_eq!(packet.completed_steps, vec!["search workspace"]);
+        assert_eq!(packet.open_steps, vec!["summarize findings"]);
+        assert_eq!(packet.important_outputs, vec!["planner file found"]);
+        assert!(packet.tool_findings.is_empty());
+        assert!(packet.critic_findings.is_empty());
+        assert!(packet.pending_questions.is_empty());
+        assert_eq!(packet.last_user_intent, None);
+        assert_eq!(packet.active_queue, None);
+        assert_eq!(packet.active_queue_goal, None);
+        assert_eq!(packet.active_queue_done_condition, None);
+        assert_eq!(packet.last_queue_update_action, None);
+        assert_eq!(packet.active_queue_resume_provenance, None);
+        assert_eq!(packet.active_queue_resume_confirmation_source, None);
+        assert_eq!(packet.active_queue_trace_id, None);
+        assert_eq!(packet.active_queue_preplanned, None);
+        assert_eq!(packet.status_answer_count, 0);
+        assert!(packet.resume_provenance_history.is_empty());
+        assert!(packet.resume_confirmation_source_history.is_empty());
+        assert!(packet.plan_control_kind_history.is_empty());
+        assert_eq!(packet.dominant_resume_confirmation_pattern, None);
+        assert_eq!(packet.dominant_resume_stop_reason, None);
+        assert_eq!(packet.resumed_append_state, ResumedAppendState::None);
+        assert!(packet.delegation_history.is_empty());
+    }
+
+    #[test]
     fn legacy_resumed_input_observation_defaults_typed_fields() {
         let observation: PlannerObservation = serde_json::from_value(serde_json::json!({
             "ResumedInput": {
