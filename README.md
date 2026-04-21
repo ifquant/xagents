@@ -63,8 +63,8 @@ xagents/
 ├── Cargo.lock
 ├── crates/
 │   ├── core/        # IDs、events、states、profiles、tool/result types
-│   ├── runtime/     # 调度、状态机、permission gate、最小执行链路
-│   ├── tools/       # tool protocol + shell/filesystem/search/web stub
+│   ├── runtime/     # 调度、状态机、permission gate、执行编排链路
+│   ├── tools/       # tool protocol + shell/filesystem/search + reserved web stub
 │   ├── session/     # JSONL event log + snapshot + resume
 │   ├── brains/      # ModelProvider / KnowledgeProvider / ActionProvider traits
 │   ├── protocol/    # schema 导出
