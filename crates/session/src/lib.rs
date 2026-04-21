@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
     ControlPlaneBudgetSnapshot, ExecutionEvent, PlanControlKind, PlannedExecutionPath,
@@ -1229,6 +1230,43 @@ impl FileSessionStore {
         }
     }
 
+    #[cfg(unix)]
+    async fn open_append_regular_file(path: &Path) -> Result<File> {
+        use std::os::unix::fs::MetadataExt;
+
+        match fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.is_file() => {
+                let expected_dev = metadata.dev();
+                let expected_ino = metadata.ino();
+                let file = fs::OpenOptions::new().append(true).open(path).await?;
+                let opened_metadata = file.metadata().await?;
+                if opened_metadata.dev() != expected_dev || opened_metadata.ino() != expected_ino {
+                    bail!("state path changed while opening: {}", path.display());
+                }
+                Ok(file)
+            }
+            Ok(_) => bail!("state path is not a regular file: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(path)
+                .await
+                .map_err(Into::into),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn open_append_regular_file(path: &Path) -> Result<File> {
+        Self::ensure_regular_file_or_missing(path).await?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn write_regular_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
         Self::ensure_parent(path).await?;
         Self::ensure_regular_file_or_missing(path).await?;
@@ -1547,12 +1585,7 @@ impl SessionStore for FileSessionStore {
         self.ensure_base_dir_for_write().await?;
         let path = self.events_path(session_id)?;
         Self::ensure_parent(&path).await?;
-        Self::ensure_regular_file_or_missing(&path).await?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .await?;
+        let mut file = Self::open_append_regular_file(&path).await?;
         let line = serde_json::to_string(event)?;
         file.write_all(line.as_bytes()).await?;
         file.write_all(b"\n").await?;
@@ -2844,6 +2877,35 @@ mod tests {
         }
         file_names.sort();
         assert_eq!(file_names, vec!["00000000000000000001.json"]);
+    }
+
+    #[tokio::test]
+    async fn file_session_store_appends_existing_event_log() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId("append-session".to_string());
+        let first = ExecutionEvent::SessionStarted {
+            session_id: session_id.clone(),
+            task_id: TaskId::new(),
+            input: "first".to_string(),
+        };
+        let second = ExecutionEvent::MessageMerged {
+            trace_id: None,
+            task_step_id: None,
+            content: "second".to_string(),
+        };
+
+        store
+            .append(&session_id, &first)
+            .await
+            .expect("first append");
+        store
+            .append(&session_id, &second)
+            .await
+            .expect("second append");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events, vec![first, second]);
     }
 
     #[tokio::test]

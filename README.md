@@ -207,6 +207,8 @@ state store 还会在读写入口校验 state 根目录本身：缺失的 state 
 
 snapshot、compaction 和 trace-summary 这类完整 JSON state 文件会先写入同目录临时文件，再通过 rename 替换目标文件；这样正常重写仍可用，但不会用 `fs::write` 直接覆盖目标路径。
 
+events JSONL 仍保持 append-only 语义。Unix 平台上，追加已有 events 文件时会在打开前后比对目标文件的 dev/inode，避免写前校验和实际打开之间的路径替换；缺失 events 文件会用 `create_new` 创建。
+
 如果 `events/`、`trace-summaries/`、`snapshots/<session-id>` 或 `compactions/<session-id>` 这些本应是目录的路径被普通文件占用，读取侧会把它们当成空目录处理，而不是让全局 `trace-search` 或 `resume` 直接失败。
 
 `events/<session-id>.jsonl` 如果缺失或该路径不是普通文件，`resume` 会按空事件流处理；这让目录占位这类不完整本地状态不会阻断一次空恢复。`trace-summaries/<session-id>.json` 是可重建的派生缓存。如果这个文件缺失、是旧格式、JSON 损坏，或者该路径不是普通文件，`resume` / `trace-search` 会回退到 events JSONL 重建 trace summary。相比之下，snapshot、compaction 是恢复语义的一部分；合法状态文件本身损坏时仍会暴露错误。
