@@ -10123,6 +10123,9 @@ mod tests {
         let checked_in_coding_profile: AgentProfile =
             serde_json::from_str(include_str!("../../../profiles/coding-default.json"))
                 .expect("load checked-in coding profile");
+        let checked_in_domain_profile: AgentProfile =
+            serde_json::from_str(include_str!("../../../profiles/domain-blank.json"))
+                .expect("load checked-in domain profile");
 
         registry
             .validate_profile(&AgentProfile::coding_default())
@@ -10136,6 +10139,9 @@ mod tests {
         registry
             .validate_profile(&AgentProfile::blank_domain("domain-blank"))
             .expect("domain profile should validate");
+        registry
+            .validate_profile(&checked_in_domain_profile)
+            .expect("checked-in domain profile should validate");
     }
 
     #[test]
