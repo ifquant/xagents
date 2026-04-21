@@ -865,8 +865,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
     ) {
         println!("{line}");
     }
-    for (outcome, count) in &result.stats.stop_aware_outcome_counts {
-        println!("stats_stop_aware_outcome_{outcome}={count}");
+    for line in stop_aware_outcome_count_lines(&result.stats.stop_aware_outcome_counts) {
+        println!("{line}");
     }
     if let Some(bucket_size_ns) = result.stats.bucket_size_ns {
         println!("stats_bucket_size_ns={bucket_size_ns}");
@@ -937,8 +937,10 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         ) {
             println!("{line}");
         }
-        for (outcome, count) in &comparison.baseline_stats.stop_aware_outcome_counts {
-            println!("baseline_stats_stop_aware_outcome_{outcome}={count}");
+        for line in stop_aware_outcome_baseline_count_lines(
+            &comparison.baseline_stats.stop_aware_outcome_counts,
+        ) {
+            println!("{line}");
         }
         for (path, count) in &comparison.baseline_stats.path_counts {
             println!("baseline_stats_path_{path}={count}");
@@ -979,8 +981,8 @@ fn print_global_trace_query_result(result: &GlobalPlanningTraceQueryResult) {
         ) {
             println!("{line}");
         }
-        for (outcome, delta) in &comparison.stop_aware_outcome_deltas {
-            println!("delta_stop_aware_outcome_{outcome}={delta}");
+        for line in stop_aware_outcome_delta_lines(&comparison.stop_aware_outcome_deltas) {
+            println!("{line}");
         }
         for (path, delta) in &comparison.path_deltas {
             println!("delta_path_{path}={delta}");
@@ -1257,6 +1259,27 @@ fn dominant_resume_confirmation_pattern_delta_lines(
         .map(|(pattern, delta)| {
             format!("delta_dominant_resume_confirmation_pattern_{pattern}={delta}")
         })
+        .collect()
+}
+
+fn stop_aware_outcome_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(outcome, count)| format!("stats_stop_aware_outcome_{outcome}={count}"))
+        .collect()
+}
+
+fn stop_aware_outcome_baseline_count_lines(counts: &BTreeMap<String, usize>) -> Vec<String> {
+    counts
+        .iter()
+        .map(|(outcome, count)| format!("baseline_stats_stop_aware_outcome_{outcome}={count}"))
+        .collect()
+}
+
+fn stop_aware_outcome_delta_lines(deltas: &BTreeMap<String, isize>) -> Vec<String> {
+    deltas
+        .iter()
+        .map(|(outcome, delta)| format!("delta_stop_aware_outcome_{outcome}={delta}"))
         .collect()
 }
 
@@ -2169,6 +2192,46 @@ mod tests {
             [
                 "delta_dominant_resume_confirmation_pattern_source:HistoryBased|control_kind:ResumedHistoryConfirmationFollowUp=-3".to_string(),
                 "delta_dominant_resume_confirmation_pattern_source:LowBudget|control_kind:ResumedResumeConfirmationFollowUp=6".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_aware_outcome_count_output_lines_are_stable() {
+        let counts = BTreeMap::from([
+            ("history-based-clean-stop".to_string(), 4),
+            ("repeated-continuation-preserving-stop".to_string(), 9),
+        ]);
+
+        assert_eq!(
+            stop_aware_outcome_count_lines(&counts),
+            [
+                "stats_stop_aware_outcome_history-based-clean-stop=4".to_string(),
+                "stats_stop_aware_outcome_repeated-continuation-preserving-stop=9".to_string(),
+            ]
+        );
+        assert_eq!(
+            stop_aware_outcome_baseline_count_lines(&counts),
+            [
+                "baseline_stats_stop_aware_outcome_history-based-clean-stop=4".to_string(),
+                "baseline_stats_stop_aware_outcome_repeated-continuation-preserving-stop=9"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_aware_outcome_delta_output_lines_are_stable() {
+        let deltas = BTreeMap::from([
+            ("history-based-clean-stop".to_string(), -4),
+            ("repeated-continuation-preserving-stop".to_string(), 5),
+        ]);
+
+        assert_eq!(
+            stop_aware_outcome_delta_lines(&deltas),
+            [
+                "delta_stop_aware_outcome_history-based-clean-stop=-4".to_string(),
+                "delta_stop_aware_outcome_repeated-continuation-preserving-stop=5".to_string(),
             ]
         );
     }
