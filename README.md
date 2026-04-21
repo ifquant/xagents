@@ -545,6 +545,13 @@ worker 当前对 profile binding 的消费方式是：
 - `MessageMerged`
 - `StatusAnswerRecorded`
 
+当工具失败进入 control-path replanning 时，`ToolFailureObservation` 也会携带 typed failure metadata：
+
+- `tool_name`
+- `error_kind`
+
+这两个字段会随 planner context / trace detail replay 一起保留，旧事件缺字段时仍按 `None` 兼容解析。trace summary 仍只保存轻量 outcome，例如 `tool_failed`；如果要区分 `Validation`、`ExecutionFailed`、`Timeout`，应查看 trace detail 中的 typed observation，而不是解析错误文案。
+
 `session` 层现在还会在写入事件时同步维护一个按 session 落盘的 trace summary 索引：
 
 - `trace-summaries/<session-id>.json`
