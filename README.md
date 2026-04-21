@@ -299,14 +299,14 @@ cargo run -p xagents-cli -- --profiles-dir /absolute/path/to/xagents/profiles ru
 - 在这条协议收口之后，planner/control-path 里剩下的弱类型字符串也继续被提升成了 `PlanControlMetadata`：`kind`、`frontloaded`、`follow_up_goal`、`delegation_result_kind`、`confirmation_source`、`status_answer_count` 现在都有正式字段，不再要求 runtime、tests 或 trace 先去读 `decision.payload` 里的 JSON 约定才能理解一条 plan 的控制语义。
 - 这条 direct resume queue 现在还会尽量沿用 memory 里记录的 `active_queue_trace_id`，避免恢复后把同一条未完成工作链切成完全新的 planning trace
 - `session` trace node 现在会把 `TaskQueueRecorded { queue_update_action: Resume }` 单独显示成 `resume-plan` / `prepared-resume-plan`，并在 summary 里直接显示 `ResumeProvenance`；trace summary 也会记录 `resume_count`
-- `xagents trace` / `xagents trace-search` 现在还可以直接按 `resume_provenance` 过滤，快速找出“显式 continue”、“low-budget preplanned wrap-up”、“status-follow-up confirmation”，以及新的 `HistoryBasedStatusFollowUpConfirmation` 触发的 direct resume traces
+- `xagents-cli trace` / `xagents-cli trace-search` 现在还可以直接按 `resume_provenance` 过滤，快速找出“显式 continue”、“low-budget preplanned wrap-up”、“status-follow-up confirmation”，以及新的 `HistoryBasedStatusFollowUpConfirmation` 触发的 direct resume traces
 - `PlanningTraceSummary` 和跨 session aggregate 现在还会显式记录 `resume_confirmation_source`，把 “LowBudget” 和 “HistoryBased” 这两类恢复确认路径从 provenance 名字里再抽一层，summary/query/replay 不必再自己解释 provenance 才知道这是哪种确认来源
 - `trace-search` 的 aggregate/comparison 输出现在也会带 `resume_provenance` 分布和 delta，所以跨 session 看 resumed continuation heuristic 命中情况时，不必再自己扫 summary 列表
-- `xagents trace` / `xagents trace-search` 现在也支持按 `resume_confirmation_source` 过滤，aggregate/comparison 输出里也会直接带 `resume_confirmation_source` 分布和 delta
+- `xagents-cli trace` / `xagents-cli trace-search` 现在也支持按 `resume_confirmation_source` 过滤，aggregate/comparison 输出里也会直接带 `resume_confirmation_source` 分布和 delta
 - 对于不带 queue update 的 resumed status-check，trace 现在也会直接显示成 `resume-observe` / `prepared-resume-observe`，而不是继续混在普通 `observe` 里
 - `PlannerDecisionRecorded` 现在还会显式区分这次 decision 是否真的消耗了一轮 planner budget；direct resume 和 model follow-up 这类“有 artifact 但没走 planner router”的决策不会再污染后续 control-plane 预算
 - `PlanningTraceSummary` 和跨 session aggregate 现在也会记录 `planner_rounds_consumed`，所以 trace 列表和全局搜索都能直接看出哪些 traces 真正花掉了 planner budget
-- `xagents trace` / `xagents trace-search` 现在还支持按 `planner_rounds_consumed` 做最小过滤和排序，可以直接筛出“零成本 continuation”与“高 planner 成本”的 traces
+- `xagents-cli trace` / `xagents-cli trace-search` 现在还支持按 `planner_rounds_consumed` 做最小过滤和排序，可以直接筛出“零成本 continuation”与“高 planner 成本”的 traces
 - `PlanningTraceSummary` 和跨 session aggregate 现在也会记录 `non_consuming_resumed_count`，所以 resumed status-check / direct resume 这类不花 planner round 的恢复回合，也能直接在 query 层筛和统计
 - `PlanningTraceSummary` 和跨 session aggregate 现在也会记录 `status_answer_count`，所以 memory-based resumed status-check 这类直接状态答复，也能直接在 query 层筛和统计
 - 对恢复后的非工具前缀输入，worker 默认占位执行会注入 `context_summary` 和 active window 提示
@@ -505,16 +505,16 @@ worker 当前对 profile binding 的消费方式是：
 - `outcome`
 - `event_count`
 
-这样 `xagents trace <session-id>` 不需要每次都先全量扫描事件流才能列出有用摘要；如果旧 session 还没有这个索引文件，`session` crate 仍然会回退到事件流重建 summary，保持兼容。
+这样 `xagents-cli trace <session-id>` 不需要每次都先全量扫描事件流才能列出有用摘要；如果旧 session 还没有这个索引文件，`session` crate 仍然会回退到事件流重建 summary，保持兼容。
 
-`xagents trace` 现在还支持直接基于这个索引做最小筛选和排序：
+`xagents-cli trace` 现在还支持直接基于这个索引做最小筛选和排序：
 
 ```bash
-xagents trace <session-id> --path knowledge
-xagents trace <session-id> --outcome message_merged
-xagents trace <session-id> --sort recent
-xagents trace <session-id> --sort events
-xagents trace <session-id> --sort stop-aware-outcome
+xagents-cli trace <session-id> --path knowledge
+xagents-cli trace <session-id> --outcome message_merged
+xagents-cli trace <session-id> --sort recent
+xagents-cli trace <session-id> --sort events
+xagents-cli trace <session-id> --sort stop-aware-outcome
 ```
 
 其中：
@@ -527,8 +527,10 @@ xagents trace <session-id> --sort stop-aware-outcome
 
 同一套查询边界现在也已经固化到 `session` crate 的 query API 里，并暴露了一个最小跨 session 搜索入口：
 
+下面的高级示例使用已安装 binary 名 `xagents-cli`。如果你在源码树内直接运行，可以把它替换成 `cargo run -p xagents-cli --`。
+
 ```bash
-xagents trace-search --path knowledge --outcome message_merged --sort recent --limit 20
+xagents-cli trace-search --path knowledge --outcome message_merged --sort recent --limit 20
 ```
 
 当前 `trace` / `trace-search` 都支持同一套 summary query 参数。可以按用途理解：
@@ -598,8 +600,8 @@ CLI 会把这些统计打印出来，便于先看 query 命中结构，再决定
 并支持按这些状态做 group-by，例如：
 
 ```bash
-xagents trace-search --group-by resumed-append-state
-xagents trace-search --group-by path-outcome-resumed-append-state
+xagents-cli trace-search --group-by resumed-append-state
+xagents-cli trace-search --group-by path-outcome-resumed-append-state
 ```
 
 同时，这组状态现在也已经进入 aggregate/comparison 主路径，会像其他正式分析维度一样给出：
@@ -611,24 +613,24 @@ xagents trace-search --group-by path-outcome-resumed-append-state
 如果你只想看某个时间窗口内的 trace，可以直接用纳秒时间戳过滤：
 
 ```bash
-xagents trace-search --updated-after-ns 1712800000000000000 --updated-before-ns 1712890000000000000
+xagents-cli trace-search --updated-after-ns 1712800000000000000 --updated-before-ns 1712890000000000000
 ```
 
 如果你想看分组后的命中结构，可以加一个或多个 `--group-by`：
 
 ```bash
-xagents trace-search --group-by path --group-by outcome
-xagents trace-search --group-by plan-control-kind
-xagents trace-search --group-by stop-aware-outcome
-xagents trace-search --group-by dominant-resume-stop-reason
-xagents trace-search --group-by dominant-resume-confirmation-pattern
-xagents trace-search --group-by resumed-append-state
-xagents trace-search --group-by path-plan-control-kind
-xagents trace-search --group-by outcome-plan-control-kind
-xagents trace-search --group-by path-outcome-plan-control-kind
-xagents trace-search --group-by path-outcome-dominant-resume-confirmation-pattern
-xagents trace-search --group-by path-outcome-resumed-append-state
-xagents trace-search --group-by path-outcome
+xagents-cli trace-search --group-by path --group-by outcome
+xagents-cli trace-search --group-by plan-control-kind
+xagents-cli trace-search --group-by stop-aware-outcome
+xagents-cli trace-search --group-by dominant-resume-stop-reason
+xagents-cli trace-search --group-by dominant-resume-confirmation-pattern
+xagents-cli trace-search --group-by resumed-append-state
+xagents-cli trace-search --group-by path-plan-control-kind
+xagents-cli trace-search --group-by outcome-plan-control-kind
+xagents-cli trace-search --group-by path-outcome-plan-control-kind
+xagents-cli trace-search --group-by path-outcome-dominant-resume-confirmation-pattern
+xagents-cli trace-search --group-by path-outcome-resumed-append-state
+xagents-cli trace-search --group-by path-outcome
 ```
 
 当前 `grouped_counts` 里会输出这几类 key：
@@ -651,8 +653,8 @@ xagents trace-search --group-by path-outcome
 如果你要做长期分析，可以进一步打开时间分桶和 top-N 聚合：
 
 ```bash
-xagents trace-search --bucket-size-ns 60000000000 --group-by path-outcome
-xagents trace-search --group-by outcome --top-groups-limit 5
+xagents-cli trace-search --bucket-size-ns 60000000000 --group-by path-outcome
+xagents-cli trace-search --group-by outcome --top-groups-limit 5
 ```
 
 其中：
@@ -663,7 +665,7 @@ xagents trace-search --group-by outcome --top-groups-limit 5
 如果你要比较两个时间窗口，可以直接把当前窗口和 baseline 窗口一起传给 `trace-search`：
 
 ```bash
-xagents trace-search \
+xagents-cli trace-search \
   --updated-after-ns 1712890000000000000 \
   --updated-before-ns 1712976400000000000 \
   --compare-updated-after-ns 1712803600000000000 \
@@ -778,7 +780,7 @@ planner 的输出现在也不再只是单个 `PlanDecision`，而是一个 queue
 
 另外，coordinator 在真正调用 planner 前，现在也会单独落一条 `CoordinatorObservationRecorded` 事件。这样 replay / 审计可以直接看到 observe 阶段输入本身，不需要等到 `PlannerDecisionRecorded` 再从 request packet 反推。并且这两条事件现在都会带上同一轮的 `control_plane_budget` snapshot，所以 trace 可以直接回答“planner 做出这次决策时还剩几轮规划 / 审查额度”。
 
-`session`/`trace` 这一层也已经跟上了这条变化：`CoordinatorObservationRecorded` 现在会带上 trace id 进入 planning trace，trace summary 里也会额外统计 `trace_observations`。这样 `xagents trace` 展示的不再只是 decision 和 execution，还能直接看出一条 trace 里 observe 节点有多少个。
+`session`/`trace` 这一层也已经跟上了这条变化：`CoordinatorObservationRecorded` 现在会带上 trace id 进入 planning trace，trace summary 里也会额外统计 `trace_observations`。这样 `xagents-cli trace` 展示的不再只是 decision 和 execution，还能直接看出一条 trace 里 observe 节点有多少个。
 
 trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把每个 trace event 归成显式 node：
 
@@ -789,7 +791,7 @@ trace detail 视图也不再只是逐条打印原始事件 JSON，而是先把�
 - `ToolCall*` -> `execute`
 - `MessageMerged` / `StatusAnswerRecorded` -> `merge`
 
-这样 `xagents trace <session-id> <trace-id>` 会先给出更接近 Claude Code 风格心智模型的 `observe -> plan -> step-start -> execute -> step-complete -> merge` 序列，再由需要的人继续往下追具体事件。
+这样 `xagents-cli trace <session-id> <trace-id>` 会先给出更接近 Claude Code 风格心智模型的 `observe -> plan -> step-start -> execute -> step-complete -> merge` 序列，再由需要的人继续往下追具体事件。
 
 当前 `observe` / `plan` node summary 里也会直接显示：
 
