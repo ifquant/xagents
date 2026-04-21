@@ -11,10 +11,10 @@ Scope: `/Users/dev/workspace2/agents_research/xagents`
 当前已确认的仓库事实：
 
 - 这是一个独立 git 仓库，当前分支为 `main`
-- 当前还没有任何 commit
-- 工作区内唯一业务文件是 `claude-code-tangtao.tar.gz`
+- 当前已经是 Rust workspace，包含 `crates/` 下 7 个 crate
+- 当前已经有稳定的 README、profiles、notes、CI workflow、commit tutorials 和 Cargo 验证门
 - 该压缩包内包含一个名为 `claude-code3/` 的源码树
-- 该仓当前还没把自己的正式实现源码展开到工作树中
+- `claude-code-tangtao.tar.gz` 是保留的原始参考归档，不是当前实现源码
 
 当前明确的产品方向：
 
@@ -28,12 +28,12 @@ Scope: `/Users/dev/workspace2/agents_research/xagents`
 
 因此，本仓库的主要工作模式是：
 
-- 记录并推进 `xagents` 的真实实现
+- 记录并推进 `xagents` 的真实 Rust workspace 实现
 - 管理原始归档文件和参考材料
 - 记录研究、解包、对比和架构决策流程
-- 在明确目标目录后，再进入解包后的子目录或后续源码目录开展代码分析或改动
+- 在明确目标 crate / 文档目录后，再开展代码分析或改动
 
-不要把当前目录误判为“只有归档、没有产品目标”的临时目录；也不要误判为“现在已经有完整可运行源码”的成熟项目。它目前处在“产品方向已明确，但本仓源码还未正式展开”的阶段。
+不要把当前目录误判为“只有归档、没有产品目标”的临时目录。当前仓库已经有可运行的 Rust workspace、CLI、session/runtime/brains/tools/core/protocol 分层和 CI 质量门；但它仍处于平台骨架与策略快速演进阶段，真实 model / knowledge / action adapters、daemon/RPC、完整 TUI 等还不是成熟完成态。
 
 ## 适用范围
 
@@ -48,17 +48,29 @@ Scope: `/Users/dev/workspace2/agents_research/xagents`
 
 当前已存在内容：
 
+- `Cargo.toml` / `Cargo.lock`: Rust workspace 根清单
+- `crates/`: 当前实现源码
+- `profiles/`: 默认 agent profile 配置
+- `notes/`: 研究记录和架构文档
 - `claude-code-tangtao.tar.gz`: 原始归档文件，内含 `claude-code3/`
 - `tutorials/commit/`: 每次提交配套的中文教程
+- `.github/workflows/ci.yml`: GitHub Actions 质量门
 
-未来推荐目录：
+当前 crate 结构：
+
+- `crates/core`: IDs、events、profiles、planner/task/session shared types
+- `crates/runtime`: coordinator / worker / planner routing / execution orchestration
+- `crates/brains`: model / knowledge / action provider traits and built-in planner policy
+- `crates/session`: JSONL event log、snapshot、planning trace query/replay
+- `crates/tools`: tool protocol and built-in shell/filesystem/search tools
+- `crates/protocol`: schema export bundle
+- `crates/cli`: `xagents-cli`
+
+未来若需要解包参考归档，推荐目录：
 
 - `extracted/`: 解压后的源码目录，避免直接把大量解包文件散落在仓库根目录
-- `notes/`: 研究记录、结构分析、对比结论
-- `src/` 或等价主实现目录：`xagents` 的正式平台实现
-- `brains/`、`providers/`、`adapters/`、`skills/` 或等价目录：外挂外脑、模型接入、工具桥接、领域能力封装
 
-如果用户没有明确指定目录，默认优先在仓库根目录完成“规则、说明、研究记录”类工作；不要擅自解包到任意位置。
+如果用户没有明确指定目录，默认优先基于当前 Rust workspace 工作，不要擅自解包 `claude-code-tangtao.tar.gz` 或把参考源码混进实现树。
 
 ## 常用命令
 
@@ -67,11 +79,21 @@ Scope: `/Users/dev/workspace2/agents_research/xagents`
 ```bash
 git status --short --branch
 ls -la
-tar -tzf claude-code-tangtao.tar.gz | head -n 80
-find . -maxdepth 2 \( -type f -o -type d \) | sort
+cargo metadata --no-deps --format-version 1
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+cargo doc --no-deps --all-features
+cargo package --workspace --locked
 ```
 
-只有在任务明确要求解包或分析源码时，才使用解压命令。推荐解压到单独目录：
+归档检查只在任务涉及原始参考包时运行：
+
+```bash
+tar -tzf claude-code-tangtao.tar.gz | head -n 80
+```
+
+只有在任务明确要求解包或分析归档内源码时，才使用解压命令。推荐解压到单独目录：
 
 ```bash
 mkdir -p extracted
@@ -97,21 +119,13 @@ find extracted -name AGENTS.md -print
 
 ## 代码约定
 
-当前仓库还没有已解包的正式源码约定，因此不要臆造语言级格式化、测试、构建规范。
-
-如果后续进入解包后的实际项目：
-
-- 先识别该项目使用的真实构建工具和测试入口
-- 先阅读该项目自己的 `AGENTS.md`、`README`、构建清单
-- 不要把本仓库里的归档管理约定直接套到子项目源码风格上
-
-如果开始实现 `xagents` 自身源码，优先把下面这些边界写清楚后再扩张：
-
-- agent 定义模型：一个 agent 由哪些角色、工具、记忆、权限和外脑组成
-- orchestration 模型：主 agent、子 agent、router、planner、executor 的关系
-- external brains 边界：外挂知识源、搜索、RAG、垂直工作流、外部服务如何接入
-- safety 边界：哪些外脑可自动调用，哪些必须显式确认
-- domain packaging：一个“领域 agent”是配置、插件、模板，还是可部署单元
+- 当前正式源码是 Rust workspace，默认使用 `cargo fmt` 格式化。
+- 对行为层改动，优先补对应 crate 的 targeted tests，再跑 workspace 级质量门。
+- 对跨 crate public type / manifest / package 边界改动，必须至少跑 `cargo metadata --no-deps --format-version 1` 和 `cargo package --workspace --locked`。
+- 对 trace/query/session 可见性改动，优先补 `crates/session` 的 query/replay tests，并同步 README / CLI 文档。
+- 对 runtime / brains resumed confirmation policy 改动，保持 typed fields 优先，不要回退到 payload string parsing。
+- 对性能敏感路径，不要只提供 allocation-heavy convenience API；如果新增高层易用接口，保留或设计低开销入口，例如借用参数、调用方提供 buffer、或可直接消费 typed artifact 的路径。
+- 如果后续进入解包后的参考项目，必须先识别该子项目自己的构建工具和规则，不要把当前 workspace 约定直接套过去。
 
 ## 应用领域硬约束
 
@@ -126,21 +140,30 @@ find extracted -name AGENTS.md -print
 
 ## 测试与验收
 
-当前仓库没有可直接运行的项目级测试命令。验收以“事实核对”和“流程可复现”为主：
+当前仓库的默认质量门与 CI 保持一致：
 
-- 文档类改动：检查路径、命令、目录名与当前仓库实际一致
-- 归档类改动：至少重新执行一次 `tar -tzf claude-code-tangtao.tar.gz | head -n 80` 或等价命令，确认归档可读
-- 若新增了解包流程说明：验证说明中的命令在当前环境下语法正确
-- 若新增架构或设计文档：检查是否清楚说明多 agents 分层、外脑边界和参考来源
-- 若后续在解包后的子项目中工作：按子项目的真实测试命令验收，并在提交信息中写明结果
-- 若后续开始实现 `xagents` 自身源码：必须把实际构建、测试、集成验证命令补进本文件，不能继续保留空白
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+cargo doc --no-deps --all-features
+cargo package --workspace --locked
+```
+
+最低成本验证按改动范围裁剪：
+
+- 单 crate 行为改动：先跑对应 `cargo test -p <crate> --lib` 或更窄测试，再按风险决定是否跑全门。
+- CLI / README / tutorial 文档改动：至少跑 `cargo fmt --check`，并检查相关命令、Markdown code fence 和教程编号连续性。
+- manifest / lockfile / package 改动：必须跑 `cargo metadata --no-deps --format-version 1`、`cargo package --workspace --locked`，以及相关测试。
+- 归档类改动：至少重新执行一次 `tar -tzf claude-code-tangtao.tar.gz | head -n 80` 或等价命令，确认归档可读。
+- 若新增架构或设计文档：检查是否清楚说明多 agents 分层、外脑边界和参考来源。
 
 ## 禁止事项
 
 - 不要删除、覆盖或重写 `claude-code-tangtao.tar.gz`，除非用户明确授权
 - 不要在未确认目标目录时直接修改解包后的源码
 - 不要把 `.git/`、压缩包内部自带的 `.git/` 目录，或大批量解包产物误提交进不该提交的位置
-- 不要假设当前仓库已经具备 `npm test`、`cargo test`、`pytest` 等命令
+- 不要引入 `npm test`、`pytest` 等非本仓真实工具链命令作为默认验收；当前默认工具链是 Cargo
 - 不要跨到父工作区其他项目目录做改动，除非任务明确要求
 - 不要把 `claude-code-best`、`claw-code`、`openclaw` 中的专用实现细节原样搬进 `xagents`，除非本次任务明确要求并说明兼容性后果
 - 不要把 `xagents` 写死成只服务编码场景的 agent 框架
@@ -197,6 +220,8 @@ find extracted -name AGENTS.md -print
 - 整理一次明确范围的目录规范
 - 定义一个明确的 agent 抽象或外脑接入边界
 - 增加一个单独的领域 agent 设计文档或实现骨架
+- 完成一个明确 crate 内行为修复并补对应测试
+- 完成一个明确 CI / package / manifest / README 收口
 
 ## Commit 教程要求
 
@@ -230,6 +255,7 @@ find extracted -name AGENTS.md -print
 
 - 父级规则：`/Users/dev/workspace2/agents_research/AGENTS.md`
 - 当前归档：`/Users/dev/workspace2/agents_research/xagents/claude-code-tangtao.tar.gz`
+- 当前 CI：`/Users/dev/workspace2/agents_research/xagents/.github/workflows/ci.yml`
 - 首篇提交教程示例：`/Users/dev/workspace2/agents_research/xagents/tutorials/commit/0001-bootstrap-agents-workflow.md`
 - 参考实现：`/Users/dev/workspace2/agents_research/claude-code-best`
 - 参考实现：`/Users/dev/workspace2/agents_research/claw-code`
@@ -242,7 +268,7 @@ find extracted -name AGENTS.md -print
 - `extracted/某子项目/`: 视为候选子代码库，进入前先找本地 `AGENTS.md`
 - `notes/`: 研究、比对、结构分析文档
 - `tutorials/commit/`: 只放每次提交对应的教程，不混放临时草稿
-- `src/` 或正式实现目录：`xagents` 的平台代码
-- `brains/`、`providers/`、`adapters/`、`skills/` 或类似目录：领域外脑、模型、工具、协议接入层
+- `crates/`: 当前正式 Rust workspace 实现目录
+- `adapters/`、`skills/` 或类似新增目录：领域外脑、模型、工具、协议接入层
 
-当仓库从“方向已明确但源码未展开”演进到“已有稳定实现源码树”时，应及时更新本文件，把真实构建命令、测试命令、生成目录、外脑接口、agent 抽象边界和兼容性要求补充完整。
+当 CI、Cargo workspace、crate 分层或教程/提交规则变化时，应同步更新本文件，避免后续 agent 按过期事实工作。
