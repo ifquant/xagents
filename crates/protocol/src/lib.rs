@@ -196,6 +196,37 @@ mod tests {
     }
 
     #[test]
+    fn tool_result_schema_exposes_error_kind_enum_values() {
+        let bundle = export_schema_bundle();
+        let definitions = bundle
+            .tool_result
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool result schema definitions");
+        let error_kind_enum = definitions
+            .get("ToolErrorKind")
+            .and_then(|schema| schema.get("enum"))
+            .and_then(serde_json::Value::as_array)
+            .expect("tool error kind enum");
+        let values: Vec<_> = error_kind_enum
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+
+        assert_eq!(
+            values,
+            vec![
+                "Validation",
+                "PermissionDenied",
+                "ExecutionFailed",
+                "Timeout",
+                "Cancelled",
+                "NotImplemented",
+            ]
+        );
+    }
+
+    #[test]
     fn execution_event_schema_exposes_planning_and_tool_fields() {
         let bundle = export_schema_bundle();
         let variants = bundle
