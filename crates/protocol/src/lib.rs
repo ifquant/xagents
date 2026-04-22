@@ -91,11 +91,6 @@ impl SchemaBundle {
     }
 
     #[must_use]
-    pub fn top_level_keys() -> Vec<&'static str> {
-        Self::entries().iter().map(|entry| entry.key).collect()
-    }
-
-    #[must_use]
     pub fn shape(key: &str) -> Option<SchemaBundleShape> {
         Self::entry(key).map(|entry| entry.shape)
     }
@@ -402,7 +397,10 @@ mod tests {
                 .iter()
                 .map(|entry| entry.key)
                 .collect::<Vec<_>>(),
-            SchemaBundle::top_level_keys()
+            SchemaBundle::entries()
+                .iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             variant_entries,
@@ -471,7 +469,13 @@ mod tests {
         let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
         keys.sort_unstable();
 
-        assert_eq!(keys, SchemaBundle::top_level_keys());
+        assert_eq!(
+            keys,
+            SchemaBundle::entries()
+                .iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -482,7 +486,7 @@ mod tests {
             .and_then(serde_json::Value::as_object)
             .expect("schema bundle schema properties");
 
-        for key in SchemaBundle::top_level_keys() {
+        for key in SchemaBundle::entries().iter().map(|entry| entry.key) {
             assert!(
                 properties.contains_key(key),
                 "missing schema bundle property: {key}"
@@ -500,7 +504,13 @@ mod tests {
         let mut keys: Vec<_> = properties.keys().map(String::as_str).collect();
         keys.sort_unstable();
 
-        assert_eq!(keys, SchemaBundle::top_level_keys());
+        assert_eq!(
+            keys,
+            SchemaBundle::entries()
+                .iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -516,7 +526,13 @@ mod tests {
             .collect();
         values.sort_unstable();
 
-        assert_eq!(values, SchemaBundle::top_level_keys());
+        assert_eq!(
+            values,
+            SchemaBundle::entries()
+                .iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

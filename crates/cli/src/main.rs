@@ -1797,9 +1797,9 @@ mod tests {
         assert!(output.starts_with("{\n  \"execution_event\":"));
         assert_eq!(
             schema_bundle_output_keys(&output),
-            SchemaBundle::top_level_keys()
-                .into_iter()
-                .map(str::to_string)
+            SchemaBundle::entries()
+                .iter()
+                .map(|entry| entry.key.to_string())
                 .collect::<Vec<_>>()
         );
     }
@@ -2357,9 +2357,9 @@ mod tests {
 
         assert_eq!(
             schema_bundle_output_keys(&output),
-            SchemaBundle::top_level_keys()
-                .into_iter()
-                .map(str::to_string)
+            SchemaBundle::entries()
+                .iter()
+                .map(|entry| entry.key.to_string())
                 .collect::<Vec<_>>()
         );
 
