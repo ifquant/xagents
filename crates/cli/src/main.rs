@@ -1841,6 +1841,46 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_pretty_json_exposes_additional_schema_object_properties() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        let tool_call = object
+            .get("tool_call")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_call schema object");
+        assert_eq!(
+            tool_call.get("type").and_then(serde_json::Value::as_str),
+            Some("object")
+        );
+        let tool_call_properties = tool_call
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_call properties");
+        assert!(tool_call_properties.contains_key("id"));
+        assert!(tool_call_properties.contains_key("tool_name"));
+        assert!(tool_call_properties.contains_key("arguments"));
+
+        let tool_result = object
+            .get("tool_result")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_result schema object");
+        assert_eq!(
+            tool_result.get("type").and_then(serde_json::Value::as_str),
+            Some("object")
+        );
+        let tool_result_properties = tool_result
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_result properties");
+        assert!(tool_result_properties.contains_key("success"));
+        assert!(tool_result_properties.contains_key("output"));
+        assert!(tool_result_properties.contains_key("error"));
+    }
+
+    #[test]
     fn session_handle_output_lines_are_stable() {
         assert_eq!(
             session_handle_lines(
