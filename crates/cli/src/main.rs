@@ -1881,6 +1881,53 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_pretty_json_exposes_execution_event_variants() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        let execution_event = object
+            .get("execution_event")
+            .and_then(serde_json::Value::as_object)
+            .expect("execution_event schema object");
+        let variants = execution_event
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .expect("execution_event oneOf variants");
+
+        let coordinator_observation_variant = variants.iter().find_map(|variant| {
+            variant
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|properties| properties.get("CoordinatorObservationRecorded"))
+                .and_then(serde_json::Value::as_object)
+        });
+        let coordinator_observation_properties = coordinator_observation_variant
+            .and_then(|variant| variant.get("properties"))
+            .and_then(serde_json::Value::as_object)
+            .expect("CoordinatorObservationRecorded properties");
+        assert!(coordinator_observation_properties.contains_key("observation"));
+        assert!(coordinator_observation_properties.contains_key("control_plane_budget"));
+        assert!(coordinator_observation_properties.contains_key("non_consuming_resumed"));
+
+        let task_queue_variant = variants.iter().find_map(|variant| {
+            variant
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|properties| properties.get("TaskQueueRecorded"))
+                .and_then(serde_json::Value::as_object)
+        });
+        let task_queue_properties = task_queue_variant
+            .and_then(|variant| variant.get("properties"))
+            .and_then(serde_json::Value::as_object)
+            .expect("TaskQueueRecorded properties");
+        assert!(task_queue_properties.contains_key("queue_update_action"));
+        assert!(task_queue_properties.contains_key("resume_confirmation_source"));
+        assert!(task_queue_properties.contains_key("resume_stop_reason"));
+    }
+
+    #[test]
     fn session_handle_output_lines_are_stable() {
         assert_eq!(
             session_handle_lines(
