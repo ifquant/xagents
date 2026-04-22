@@ -419,12 +419,10 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let variant_keys: Vec<_> = SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf)
-            .map(|entry| entry.key)
-            .collect();
-        let object_keys: Vec<_> = SchemaBundle::entries_for_shape(SchemaBundleShape::Object)
-            .map(|entry| entry.key)
-            .collect();
+        let variant_entries: Vec<_> =
+            SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf).collect();
+        let object_entries: Vec<_> =
+            SchemaBundle::entries_for_shape(SchemaBundleShape::Object).collect();
 
         assert_eq!(
             SchemaBundle::entries()
@@ -434,20 +432,26 @@ mod tests {
             SchemaBundle::top_level_keys()
         );
         assert_eq!(
-            variant_keys,
-            SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf)
+            variant_entries,
+            vec![SchemaBundle::require_entry("execution_event")]
         );
         assert_eq!(
-            object_keys,
-            SchemaBundle::keys_for_shape(SchemaBundleShape::Object)
+            object_entries,
+            vec![
+                SchemaBundle::require_entry("planner_context_packet"),
+                SchemaBundle::require_entry("session_compaction"),
+                SchemaBundle::require_entry("session_snapshot"),
+                SchemaBundle::require_entry("tool_call"),
+                SchemaBundle::require_entry("tool_result"),
+            ]
         );
         assert_eq!(
-            SchemaBundle::entry("execution_event").map(|entry| entry.shape),
-            Some(SchemaBundleShape::VariantOneOf)
+            SchemaBundle::require_entry("execution_event").shape,
+            SchemaBundleShape::VariantOneOf
         );
         assert_eq!(
-            SchemaBundle::entry("tool_call").map(|entry| entry.shape),
-            Some(SchemaBundleShape::Object)
+            SchemaBundle::require_entry("tool_call").shape,
+            SchemaBundleShape::Object
         );
         assert_eq!(SchemaBundle::entry("missing_schema"), None);
         assert_eq!(
