@@ -80,6 +80,13 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn variant_schema(&self, key: &str) -> Option<&Value> {
+        (Self::shape(key) == Some(SchemaBundleShape::VariantOneOf))
+            .then(|| self.schema(key))
+            .flatten()
+    }
+
+    #[must_use]
     pub fn object_schema(&self, key: &str) -> Option<&Value> {
         (Self::shape(key) == Some(SchemaBundleShape::Object))
             .then(|| self.schema(key))
@@ -129,12 +136,19 @@ mod tests {
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
         }
+        for key in SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS {
+            assert!(
+                bundle.variant_schema(key).is_some(),
+                "missing variant bundle schema: {key}"
+            );
+        }
         for key in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
             assert!(
                 bundle.object_schema(key).is_some(),
                 "missing object bundle schema: {key}"
             );
         }
+        assert!(bundle.variant_schema("planner_context_packet").is_none());
         assert!(bundle.object_schema("execution_event").is_none());
         assert!(bundle.schema("missing_schema").is_none());
     }
@@ -161,11 +175,11 @@ mod tests {
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
-            let schema = bundle
-                .schema(key)
-                .unwrap_or_else(|| panic!("missing bundle schema: {key}"));
             match SchemaBundle::shape(key) {
                 Some(SchemaBundleShape::VariantOneOf) => {
+                    let schema = bundle
+                        .variant_schema(key)
+                        .unwrap_or_else(|| panic!("missing variant schema: {key}"));
                     assert!(
                         schema
                             .get("oneOf")
@@ -175,6 +189,9 @@ mod tests {
                     );
                 }
                 Some(SchemaBundleShape::Object) => {
+                    let schema = bundle
+                        .object_schema(key)
+                        .unwrap_or_else(|| panic!("missing object schema: {key}"));
                     assert_eq!(
                         schema.get("type").and_then(serde_json::Value::as_str),
                         Some("object"),
@@ -408,7 +425,8 @@ mod tests {
     fn execution_event_schema_exposes_planning_and_tool_fields() {
         let bundle = export_schema_bundle();
         let variants = bundle
-            .execution_event
+            .variant_schema("execution_event")
+            .expect("execution_event schema")
             .get("oneOf")
             .and_then(serde_json::Value::as_array)
             .expect("execution event schema variants");

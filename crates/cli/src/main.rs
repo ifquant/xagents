@@ -1811,13 +1811,23 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
-            assert!(
-                parsed_bundle
-                    .schema(key)
-                    .and_then(serde_json::Value::as_object)
-                    .is_some(),
-                "missing schema bundle object key: {key}"
-            );
+            match SchemaBundle::shape(key) {
+                Some(SchemaBundleShape::VariantOneOf) => assert!(
+                    parsed_bundle
+                        .variant_schema(key)
+                        .and_then(serde_json::Value::as_object)
+                        .is_some(),
+                    "missing variant schema bundle object key: {key}"
+                ),
+                Some(SchemaBundleShape::Object) => assert!(
+                    parsed_bundle
+                        .object_schema(key)
+                        .and_then(serde_json::Value::as_object)
+                        .is_some(),
+                    "missing object schema bundle object key: {key}"
+                ),
+                None => panic!("missing schema shape for {key}"),
+            }
         }
     }
 
@@ -1828,12 +1838,14 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
-            let schema = parsed_bundle
-                .schema(key)
-                .and_then(serde_json::Value::as_object)
-                .unwrap_or_else(|| panic!("missing schema bundle object key: {key}"));
             match SchemaBundle::shape(key) {
                 Some(SchemaBundleShape::VariantOneOf) => {
+                    let schema = parsed_bundle
+                        .variant_schema(key)
+                        .and_then(serde_json::Value::as_object)
+                        .unwrap_or_else(|| {
+                            panic!("missing variant schema bundle object key: {key}")
+                        });
                     assert!(
                         schema
                             .get("oneOf")
@@ -1843,6 +1855,12 @@ mod tests {
                     );
                 }
                 Some(SchemaBundleShape::Object) => {
+                    let schema = parsed_bundle
+                        .object_schema(key)
+                        .and_then(serde_json::Value::as_object)
+                        .unwrap_or_else(|| {
+                            panic!("missing object schema bundle object key: {key}")
+                        });
                     assert_eq!(
                         schema.get("type").and_then(serde_json::Value::as_str),
                         Some("object"),
@@ -2033,7 +2051,7 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         let execution_event = parsed_bundle
-            .schema("execution_event")
+            .variant_schema("execution_event")
             .and_then(serde_json::Value::as_object)
             .expect("execution_event schema object");
         let variants = execution_event
@@ -2413,7 +2431,7 @@ mod tests {
         );
 
         let execution_event = parsed_bundle
-            .schema("execution_event")
+            .variant_schema("execution_event")
             .and_then(serde_json::Value::as_object)
             .expect("execution_event schema object");
         assert!(
