@@ -174,6 +174,28 @@ mod tests {
     }
 
     #[test]
+    fn tool_result_schema_exposes_nested_error_fields() {
+        let bundle = export_schema_bundle();
+        let definitions = bundle
+            .tool_result
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool result schema definitions");
+        let error_schema = definitions
+            .get("ToolError")
+            .and_then(|schema| schema.get("properties"))
+            .and_then(serde_json::Value::as_object)
+            .expect("tool result error schema properties");
+
+        for key in ["kind", "message"] {
+            assert!(
+                error_schema.contains_key(key),
+                "missing tool result error schema key: {key}"
+            );
+        }
+    }
+
+    #[test]
     fn execution_event_schema_exposes_planning_and_tool_fields() {
         let bundle = export_schema_bundle();
         let variants = bundle
