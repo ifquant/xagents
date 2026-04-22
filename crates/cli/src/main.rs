@@ -1797,6 +1797,50 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_pretty_json_exposes_schema_object_properties() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        let planner_context = object
+            .get("planner_context_packet")
+            .and_then(serde_json::Value::as_object)
+            .expect("planner_context_packet schema object");
+        assert_eq!(
+            planner_context
+                .get("type")
+                .and_then(serde_json::Value::as_str),
+            Some("object")
+        );
+        let planner_context_properties = planner_context
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("planner_context_packet properties");
+        assert!(planner_context_properties.contains_key("memory_packet"));
+        assert!(planner_context_properties.contains_key("control_plane_budget"));
+        assert!(planner_context_properties.contains_key("dominant_resume_stop_reason"));
+
+        let session_compaction = object
+            .get("session_compaction")
+            .and_then(serde_json::Value::as_object)
+            .expect("session_compaction schema object");
+        assert_eq!(
+            session_compaction
+                .get("type")
+                .and_then(serde_json::Value::as_str),
+            Some("object")
+        );
+        let session_compaction_properties = session_compaction
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("session_compaction properties");
+        assert!(session_compaction_properties.contains_key("summary"));
+        assert!(session_compaction_properties.contains_key("memory_packet"));
+        assert!(session_compaction_properties.contains_key("active_events_from_seq"));
+    }
+
+    #[test]
     fn session_handle_output_lines_are_stable() {
         assert_eq!(
             session_handle_lines(
