@@ -56,15 +56,19 @@ impl SchemaBundleKey {
     }
 
     #[must_use]
-    pub fn entry(self) -> &'static SchemaBundleContractEntry {
-        SchemaBundleContractEntry::all()
-            .iter()
-            .find(|entry| entry.key == self)
-            .unwrap_or_else(|| panic!("missing schema bundle entry: {}", self.as_str()))
+    pub const fn entry(self) -> SchemaBundleContractEntry {
+        match self {
+            Self::ExecutionEvent => SchemaBundleContractEntry::EXECUTION_EVENT,
+            Self::PlannerContextPacket => SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET,
+            Self::SessionCompaction => SchemaBundleContractEntry::SESSION_COMPACTION,
+            Self::SessionSnapshot => SchemaBundleContractEntry::SESSION_SNAPSHOT,
+            Self::ToolCall => SchemaBundleContractEntry::TOOL_CALL,
+            Self::ToolResult => SchemaBundleContractEntry::TOOL_RESULT,
+        }
     }
 
     #[must_use]
-    pub fn shape(self) -> SchemaBundleShape {
+    pub const fn shape(self) -> SchemaBundleShape {
         self.entry().shape
     }
 
@@ -124,7 +128,7 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub fn named(key: &str) -> Option<&'static Self> {
+    pub fn named(key: &str) -> Option<Self> {
         let key = SchemaBundleKey::from_str(key)?;
         Some(key.entry())
     }
@@ -355,7 +359,15 @@ mod tests {
             SchemaBundleKey::ExecutionEvent.shape(),
             SchemaBundleShape::VariantOneOf
         );
+        assert_eq!(
+            SchemaBundleKey::ExecutionEvent.entry(),
+            SchemaBundleContractEntry::EXECUTION_EVENT
+        );
         assert_eq!(SchemaBundleKey::ToolCall.shape(), SchemaBundleShape::Object);
+        assert_eq!(
+            SchemaBundleKey::ToolCall.entry(),
+            SchemaBundleContractEntry::TOOL_CALL
+        );
         assert_eq!(SchemaBundleContractEntry::named("missing_schema"), None);
         assert_eq!(
             SchemaBundleKey::ToolResult.shape(),
