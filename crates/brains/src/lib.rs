@@ -2071,6 +2071,52 @@ mod tests {
     }
 
     #[test]
+    fn planner_route_accepts_context_packet_with_nested_legacy_memory_packet() {
+        let decision = decode_decision(&NullBrainProvider::planner_route(
+            "planner router mode: model-backed",
+            &serde_json::to_string(&serde_json::json!({
+                "request": "inspect workspace",
+                "originating_request": "inspect workspace",
+                "observation": {
+                    "Timeout": {
+                        "originating_request": "inspect workspace",
+                        "timeout_kind": "brain",
+                        "detail": "brain execution timed out"
+                    }
+                },
+                "memory_packet": {
+                    "session_goal": "inspect workspace",
+                    "completed_steps": ["search workspace"],
+                    "open_steps": ["summarize findings"],
+                    "important_outputs": ["planner file found"]
+                },
+                "status_answer_count": 0,
+                "resume_provenance_history": [],
+                "resume_confirmation_source_history": [],
+                "plan_control_kind_history": [],
+                "dominant_resume_confirmation_pattern": null,
+                "dominant_resume_stop_reason": null,
+                "resumed_append_state": "None",
+                "remaining_steps": 7,
+                "remaining_tool_calls": 3,
+                "timeout_secs": 5,
+                "critic_review_mode": "OnFailure",
+                "control_plane_budget": {
+                    "remaining_planner_rounds": 4,
+                    "remaining_critic_reviews": 1,
+                    "planner_timeout_secs": 5,
+                    "critic_timeout_secs": 3
+                }
+            }))
+            .expect("serialize legacy packet"),
+            &AgentProfile::coding_default(),
+        ));
+
+        assert_eq!(decision.path, PlannedExecutionPath::Model);
+        assert_eq!(decision.instruction, None);
+    }
+
+    #[test]
     fn planner_route_frontloads_knowledge_follow_up_when_planner_budget_is_low() {
         let artifact = serde_json::from_str::<PlanningArtifact>(&NullBrainProvider::planner_route(
             "planner router mode: model-backed",
