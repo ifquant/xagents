@@ -88,6 +88,29 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_schema_has_expected_top_level_property_set() {
+        let schema = serde_json::to_value(schema_for!(SchemaBundle)).expect("schema bundle schema");
+        let properties = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("schema bundle schema properties");
+        let mut keys: Vec<_> = properties.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+
+        assert_eq!(
+            keys,
+            vec![
+                "execution_event",
+                "planner_context_packet",
+                "session_compaction",
+                "session_snapshot",
+                "tool_call",
+                "tool_result",
+            ]
+        );
+    }
+
+    #[test]
     fn schema_bundle_schema_requires_all_exported_schema_properties() {
         let schema = serde_json::to_value(schema_for!(SchemaBundle)).expect("schema bundle schema");
         let required = schema
