@@ -1810,23 +1810,24 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        for key in SchemaBundle::top_level_keys() {
-            match SchemaBundle::shape(key) {
-                Some(SchemaBundleShape::VariantOneOf) => assert!(
+        for entry in SchemaBundle::entries() {
+            match entry.shape {
+                SchemaBundleShape::VariantOneOf => assert!(
                     parsed_bundle
-                        .variant_schema(key)
+                        .variant_schema(entry.key)
                         .and_then(serde_json::Value::as_object)
                         .is_some(),
-                    "missing variant schema bundle object key: {key}"
+                    "missing variant schema bundle object key: {}",
+                    entry.key
                 ),
-                Some(SchemaBundleShape::Object) => assert!(
+                SchemaBundleShape::Object => assert!(
                     parsed_bundle
-                        .object_schema(key)
+                        .object_schema(entry.key)
                         .and_then(serde_json::Value::as_object)
                         .is_some(),
-                    "missing object schema bundle object key: {key}"
+                    "missing object schema bundle object key: {}",
+                    entry.key
                 ),
-                None => panic!("missing schema shape for {key}"),
             }
         }
     }
@@ -1837,37 +1838,38 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        for key in SchemaBundle::top_level_keys() {
-            match SchemaBundle::shape(key) {
-                Some(SchemaBundleShape::VariantOneOf) => {
+        for entry in SchemaBundle::entries() {
+            match entry.shape {
+                SchemaBundleShape::VariantOneOf => {
                     let schema = parsed_bundle
-                        .variant_schema(key)
+                        .variant_schema(entry.key)
                         .and_then(serde_json::Value::as_object)
                         .unwrap_or_else(|| {
-                            panic!("missing variant schema bundle object key: {key}")
+                            panic!("missing variant schema bundle object key: {}", entry.key)
                         });
                     assert!(
                         schema
                             .get("oneOf")
                             .and_then(serde_json::Value::as_array)
                             .is_some(),
-                        "expected oneOf schema shape for {key}"
+                        "expected oneOf schema shape for {}",
+                        entry.key
                     );
                 }
-                Some(SchemaBundleShape::Object) => {
+                SchemaBundleShape::Object => {
                     let schema = parsed_bundle
-                        .object_schema(key)
+                        .object_schema(entry.key)
                         .and_then(serde_json::Value::as_object)
                         .unwrap_or_else(|| {
-                            panic!("missing object schema bundle object key: {key}")
+                            panic!("missing object schema bundle object key: {}", entry.key)
                         });
                     assert_eq!(
                         schema.get("type").and_then(serde_json::Value::as_str),
                         Some("object"),
-                        "expected object schema type for {key}"
+                        "expected object schema type for {}",
+                        entry.key
                     );
                 }
-                None => panic!("missing schema shape for {key}"),
             }
         }
     }
@@ -2378,9 +2380,9 @@ mod tests {
             .join("README.md");
         let readme = std::fs::read_to_string(readme_path).expect("readme");
 
-        for needle in SchemaBundle::top_level_keys()
+        for needle in SchemaBundle::entries()
             .iter()
-            .map(|key| format!("`{key}`"))
+            .map(|entry| format!("`{}`", entry.key))
         {
             assert!(
                 readme.contains(&needle),
@@ -2389,9 +2391,10 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
-        for needle in SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf)
+        for needle in SchemaBundle::entries()
             .iter()
-            .map(|key| format!("`{key}`"))
+            .filter(|entry| entry.shape == SchemaBundleShape::VariantOneOf)
+            .map(|entry| format!("`{}`", entry.key))
         {
             assert!(
                 readme.contains(&needle),
@@ -2400,9 +2403,10 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
-        for needle in SchemaBundle::keys_for_shape(SchemaBundleShape::Object)
+        for needle in SchemaBundle::entries()
             .iter()
-            .map(|key| format!("`{key}`"))
+            .filter(|entry| entry.shape == SchemaBundleShape::Object)
+            .map(|entry| format!("`{}`", entry.key))
         {
             assert!(
                 readme.contains(&needle),
