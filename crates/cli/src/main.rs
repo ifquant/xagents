@@ -2370,6 +2370,17 @@ mod tests {
     }
 
     #[test]
+    fn cli_help_describes_schema_bundle_command() {
+        let mut help = Vec::new();
+        Cli::command().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("schema"));
+        assert!(help.contains("Print the pretty JSON schema bundle"));
+        assert!(help.contains("execution, planner, tool, and session schemas"));
+    }
+
+    #[test]
     fn baseline_status_answer_output_lines_are_stable() {
         let mut baseline_stats = empty_aggregate_stats();
         baseline_stats.status_answer_total = 7;
