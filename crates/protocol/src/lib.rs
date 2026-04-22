@@ -15,7 +15,7 @@ impl SchemaBundleShape {
     pub fn entries(self) -> impl Iterator<Item = &'static SchemaBundleContractEntry> {
         SchemaBundleContractEntry::all()
             .iter()
-            .filter(move |entry| entry.shape == self)
+            .filter(move |entry| entry.shape() == self)
     }
 }
 
@@ -133,6 +133,11 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
+    pub const fn shape(self) -> SchemaBundleShape {
+        self.shape
+    }
+
+    #[must_use]
     pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
         self.key.schema(bundle)
     }
@@ -146,7 +151,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn variant_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        (self.shape == SchemaBundleShape::VariantOneOf).then_some(self.schema(bundle))
+        (self.shape() == SchemaBundleShape::VariantOneOf).then_some(self.schema(bundle))
     }
 
     #[must_use]
@@ -177,7 +182,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn object_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        (self.shape == SchemaBundleShape::Object).then_some(self.schema(bundle))
+        (self.shape() == SchemaBundleShape::Object).then_some(self.schema(bundle))
     }
 
     #[must_use]
@@ -357,10 +362,18 @@ mod tests {
             SchemaBundleKey::ExecutionEvent.entry(),
             SchemaBundleContractEntry::EXECUTION_EVENT
         );
+        assert_eq!(
+            SchemaBundleContractEntry::EXECUTION_EVENT.shape(),
+            SchemaBundleShape::VariantOneOf
+        );
         assert_eq!(SchemaBundleKey::ToolCall.shape(), SchemaBundleShape::Object);
         assert_eq!(
             SchemaBundleKey::ToolCall.entry(),
             SchemaBundleContractEntry::TOOL_CALL
+        );
+        assert_eq!(
+            SchemaBundleContractEntry::TOOL_CALL.shape(),
+            SchemaBundleShape::Object
         );
         assert_eq!(SchemaBundleContractEntry::named("missing_schema"), None);
         assert_eq!(
@@ -401,7 +414,7 @@ mod tests {
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
         for entry in SchemaBundleContractEntry::all() {
-            match entry.shape {
+            match entry.shape() {
                 SchemaBundleShape::VariantOneOf => {
                     let _ = entry.schema_object(&bundle);
                     assert!(

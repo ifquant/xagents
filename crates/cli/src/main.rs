@@ -1813,7 +1813,7 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         for entry in SchemaBundleContractEntry::all() {
-            match entry.shape {
+            match entry.shape() {
                 SchemaBundleShape::VariantOneOf => {
                     let _ = entry.schema_object(&parsed_bundle);
                 }
@@ -1831,7 +1831,7 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         for entry in SchemaBundleContractEntry::all() {
-            match entry.shape {
+            match entry.shape() {
                 SchemaBundleShape::VariantOneOf => {
                     let _ = entry.schema_object(&parsed_bundle);
                     assert!(
