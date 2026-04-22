@@ -1307,6 +1307,46 @@ mod tests {
     }
 
     #[test]
+    fn load_legacy_domain_profile_file_defaults_new_control_plane_and_brain_fields() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("legacy-domain.json");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "legacy-domain",
+                "role_policy": ["Coordinator", "Worker"],
+                "sub_agent_policy": {
+                    "worker_spawn_strategy": "Never",
+                    "critic_review_mode": "Never",
+                    "max_children_per_task": 0
+                },
+                "planner_router_binding": "disabled",
+                "tool_allowlist": [],
+                "brain_bindings": ["knowledge.placeholder"],
+                "budget": {
+                    "max_tool_calls": 4,
+                    "max_steps": 12,
+                    "max_spawn_depth": 1
+                },
+                "timeout_secs": 5,
+                "result_schema": "application/json",
+                "permission_policy": {
+                    "allowlist": [],
+                    "auto_allow": false
+                }
+            }))
+            .expect("serialize legacy domain profile"),
+        )
+        .expect("write legacy domain profile");
+
+        let profile = AgentProfile::load_from_path(&path).expect("load legacy domain profile");
+        assert_eq!(profile.name, "legacy-domain");
+        assert_eq!(profile.control_plane_policy, ControlPlanePolicy::default());
+        assert_eq!(profile.planner_brain_binding, None);
+        assert_eq!(profile.critic_brain_binding, None);
+    }
+
+    #[test]
     fn checked_in_coding_profile_matches_constructor() {
         let profile: AgentProfile =
             serde_json::from_str(include_str!("../../../profiles/coding-default.json"))
