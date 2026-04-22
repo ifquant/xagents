@@ -44,6 +44,30 @@ pub struct SchemaBundle {
     pub session_compaction: Value,
 }
 
+impl SchemaBundle {
+    #[must_use]
+    pub fn schema(&self, key: &str) -> Option<&Value> {
+        match key {
+            "execution_event" => Some(&self.execution_event),
+            "planner_context_packet" => Some(&self.planner_context_packet),
+            "tool_call" => Some(&self.tool_call),
+            "tool_result" => Some(&self.tool_result),
+            "session_snapshot" => Some(&self.session_snapshot),
+            "session_compaction" => Some(&self.session_compaction),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn object_schema(&self, key: &str) -> Option<&Value> {
+        if SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.contains(&key) {
+            self.schema(key)
+        } else {
+            None
+        }
+    }
+}
+
 /// Export the current protocol schema bundle as JSON values ready for CLI output.
 ///
 /// This is the source of truth consumed by `xagents-cli schema`.
@@ -67,12 +91,30 @@ mod tests {
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
-        assert!(bundle.execution_event.is_object());
-        assert!(bundle.planner_context_packet.is_object());
-        assert!(bundle.tool_call.is_object());
-        assert!(bundle.tool_result.is_object());
-        assert!(bundle.session_snapshot.is_object());
-        assert!(bundle.session_compaction.is_object());
+        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+            assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
+            assert!(
+                bundle.schema(key).and_then(serde_json::Value::as_object).is_some(),
+                "bundle schema should serialize as object: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_bundle_lookup_helpers_follow_top_level_contract() {
+        let bundle = export_schema_bundle();
+
+        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+            assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
+        }
+        for key in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
+            assert!(
+                bundle.object_schema(key).is_some(),
+                "missing object bundle schema: {key}"
+            );
+        }
+        assert!(bundle.object_schema("execution_event").is_none());
+        assert!(bundle.schema("missing_schema").is_none());
     }
 
     #[test]
@@ -86,17 +128,10 @@ mod tests {
                 .is_some()
         );
 
-        for (name, schema) in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.into_iter().map(|name| {
-            let schema = match name {
-                "planner_context_packet" => &bundle.planner_context_packet,
-                "session_compaction" => &bundle.session_compaction,
-                "session_snapshot" => &bundle.session_snapshot,
-                "tool_call" => &bundle.tool_call,
-                "tool_result" => &bundle.tool_result,
-                _ => unreachable!("unexpected object schema key"),
-            };
-            (name, schema)
-        }) {
+        for name in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
+            let schema = bundle
+                .object_schema(name)
+                .unwrap_or_else(|| panic!("missing object schema: {name}"));
             assert_eq!(
                 schema.get("type").and_then(serde_json::Value::as_str),
                 Some("object"),
