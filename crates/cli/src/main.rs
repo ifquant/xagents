@@ -2363,14 +2363,16 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let execution_event = parsed_bundle
-            .variant_schema("execution_event")
-            .and_then(serde_json::Value::as_object)
-            .expect("execution_event schema object");
+        let execution_event =
+            SchemaBundle::entry("execution_event").expect("execution_event entry");
         assert!(
-            execution_event
-                .get("oneOf")
-                .and_then(serde_json::Value::as_array)
+            parsed_bundle
+                .schema_object_for_entry(execution_event)
+                .is_some()
+        );
+        assert!(
+            parsed_bundle
+                .variant_schema_variants_for_entry(execution_event)
                 .is_some()
         );
     }

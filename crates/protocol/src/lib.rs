@@ -347,14 +347,16 @@ mod tests {
                 entry.key
             );
         }
-        for &key in SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf) {
+        for entry in SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf) {
             assert!(
-                bundle.variant_schema(key).is_some(),
-                "missing variant bundle schema: {key}"
+                bundle.variant_schema_for_entry(entry).is_some(),
+                "missing variant bundle schema: {}",
+                entry.key
             );
             assert!(
-                bundle.variant_schema_variants(key).is_some(),
-                "missing variant schema variants: {key}"
+                bundle.variant_schema_variants_for_entry(entry).is_some(),
+                "missing variant schema variants: {}",
+                entry.key
             );
         }
         for &key in SchemaBundle::keys_for_shape(SchemaBundleShape::Object) {
