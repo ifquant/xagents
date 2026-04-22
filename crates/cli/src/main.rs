@@ -1881,6 +1881,33 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_pretty_json_exposes_session_snapshot_properties() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        let session_snapshot = object
+            .get("session_snapshot")
+            .and_then(serde_json::Value::as_object)
+            .expect("session_snapshot schema object");
+        assert_eq!(
+            session_snapshot
+                .get("type")
+                .and_then(serde_json::Value::as_str),
+            Some("object")
+        );
+        let session_snapshot_properties = session_snapshot
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("session_snapshot properties");
+        assert!(session_snapshot_properties.contains_key("task_id"));
+        assert!(session_snapshot_properties.contains_key("turns_completed"));
+        assert!(session_snapshot_properties.contains_key("last_compaction_seq"));
+        assert!(session_snapshot_properties.contains_key("events_written"));
+    }
+
+    #[test]
     fn schema_bundle_pretty_json_exposes_execution_event_variants() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
