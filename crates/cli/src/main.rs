@@ -7,7 +7,7 @@ use xagents_core::{
     AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
     ResumeProvenance, ResumeStopReason, SessionId,
 };
-use xagents_protocol::{SchemaBundle, SchemaBundleShape, export_schema_bundle};
+use xagents_protocol::{SchemaBundle, SchemaBundleKey, SchemaBundleShape, export_schema_bundle};
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
@@ -1799,7 +1799,7 @@ mod tests {
             schema_bundle_output_keys(&output),
             SchemaBundle::entries()
                 .iter()
-                .map(|entry| entry.key.to_string())
+                .map(|entry| entry.key.as_str().to_string())
                 .collect::<Vec<_>>()
         );
     }
@@ -1815,12 +1815,12 @@ mod tests {
                 SchemaBundleShape::VariantOneOf => assert!(
                     parsed_bundle.schema_object_for_entry(entry).is_some(),
                     "missing variant schema bundle object key: {}",
-                    entry.key
+                    entry.key.as_str()
                 ),
                 SchemaBundleShape::Object => assert!(
                     parsed_bundle.schema_object_for_entry(entry).is_some(),
                     "missing object schema bundle object key: {}",
-                    entry.key
+                    entry.key.as_str()
                 ),
             }
         }
@@ -1838,14 +1838,14 @@ mod tests {
                     assert!(
                         parsed_bundle.schema_object_for_entry(entry).is_some(),
                         "missing variant schema bundle object key: {}",
-                        entry.key
+                        entry.key.as_str()
                     );
                     assert!(
                         parsed_bundle
                             .variant_schema_variants_for_entry(entry)
                             .is_some(),
                         "expected oneOf schema shape for {}",
-                        entry.key
+                        entry.key.as_str()
                     );
                 }
                 SchemaBundleShape::Object => {
@@ -1853,7 +1853,7 @@ mod tests {
                         parsed_bundle.object_schema_type_for_entry(entry),
                         Some("object"),
                         "expected object schema type for {}",
-                        entry.key
+                        entry.key.as_str()
                     );
                 }
             }
@@ -1865,8 +1865,8 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let planner_context = SchemaBundle::require_entry("planner_context_packet");
-        let session_compaction = SchemaBundle::require_entry("session_compaction");
+        let planner_context = SchemaBundle::entry(SchemaBundleKey::PlannerContextPacket);
+        let session_compaction = SchemaBundle::entry(SchemaBundleKey::SessionCompaction);
 
         assert_eq!(
             parsed_bundle.object_schema_type_for_entry(planner_context),
@@ -1896,8 +1896,8 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_call = SchemaBundle::require_entry("tool_call");
-        let tool_result = SchemaBundle::require_entry("tool_result");
+        let tool_call = SchemaBundle::entry(SchemaBundleKey::ToolCall);
+        let tool_result = SchemaBundle::entry(SchemaBundleKey::ToolResult);
 
         assert_eq!(
             parsed_bundle.object_schema_type_for_entry(tool_call),
@@ -1927,7 +1927,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_result = SchemaBundle::require_entry("tool_result");
+        let tool_result = SchemaBundle::entry(SchemaBundleKey::ToolResult);
 
         let tool_error_properties = parsed_bundle
             .object_schema_definition_properties_for_entry(tool_result, "ToolError")
@@ -1942,7 +1942,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_result = SchemaBundle::require_entry("tool_result");
+        let tool_result = SchemaBundle::entry(SchemaBundleKey::ToolResult);
 
         let tool_error_kind_enum = parsed_bundle
             .object_schema_definition_enum_values_for_entry(tool_result, "ToolErrorKind")
@@ -1970,7 +1970,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let session_snapshot = SchemaBundle::require_entry("session_snapshot");
+        let session_snapshot = SchemaBundle::entry(SchemaBundleKey::SessionSnapshot);
 
         assert_eq!(
             parsed_bundle.object_schema_type_for_entry(session_snapshot),
@@ -1990,7 +1990,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let execution_event = SchemaBundle::require_entry("execution_event");
+        let execution_event = SchemaBundle::entry(SchemaBundleKey::ExecutionEvent);
 
         assert!(
             parsed_bundle
@@ -2321,7 +2321,7 @@ mod tests {
 
         for needle in SchemaBundle::entries()
             .iter()
-            .map(|entry| format!("`{}`", entry.key))
+            .map(|entry| format!("`{}`", entry.key.as_str()))
         {
             assert!(
                 readme.contains(&needle),
@@ -2331,7 +2331,7 @@ mod tests {
 
         assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
         for needle in SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf)
-            .map(|entry| format!("`{}`", entry.key))
+            .map(|entry| format!("`{}`", entry.key.as_str()))
         {
             assert!(
                 readme.contains(&needle),
@@ -2341,7 +2341,7 @@ mod tests {
 
         assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
         for needle in SchemaBundle::entries_for_shape(SchemaBundleShape::Object)
-            .map(|entry| format!("`{}`", entry.key))
+            .map(|entry| format!("`{}`", entry.key.as_str()))
         {
             assert!(
                 readme.contains(&needle),
@@ -2359,11 +2359,11 @@ mod tests {
             schema_bundle_output_keys(&output),
             SchemaBundle::entries()
                 .iter()
-                .map(|entry| entry.key.to_string())
+                .map(|entry| entry.key.as_str().to_string())
                 .collect::<Vec<_>>()
         );
 
-        let execution_event = SchemaBundle::require_entry("execution_event");
+        let execution_event = SchemaBundle::entry(SchemaBundleKey::ExecutionEvent);
         assert!(
             parsed_bundle
                 .schema_object_for_entry(execution_event)
