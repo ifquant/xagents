@@ -91,26 +91,29 @@ impl SchemaBundle {
     }
 
     #[must_use]
-    pub fn shape(key: &str) -> Option<SchemaBundleShape> {
-        Self::entry(key).map(|entry| entry.shape)
-    }
-
-    #[must_use]
     pub fn schema_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&Value> {
-        self.schema(entry.key)
+        match entry.key {
+            "execution_event" => Some(&self.execution_event),
+            "planner_context_packet" => Some(&self.planner_context_packet),
+            "tool_call" => Some(&self.tool_call),
+            "tool_result" => Some(&self.tool_result),
+            "session_snapshot" => Some(&self.session_snapshot),
+            "session_compaction" => Some(&self.session_compaction),
+            _ => None,
+        }
     }
 
     #[must_use]
     pub fn variant_schema_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&Value> {
         (entry.shape == SchemaBundleShape::VariantOneOf)
-            .then(|| self.variant_schema(entry.key))
+            .then(|| self.schema_for_entry(entry))
             .flatten()
     }
 
     #[must_use]
     pub fn object_schema_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&Value> {
         (entry.shape == SchemaBundleShape::Object)
-            .then(|| self.object_schema(entry.key))
+            .then(|| self.schema_for_entry(entry))
             .flatten()
     }
 
@@ -128,16 +131,10 @@ impl SchemaBundle {
         &self,
         entry: &SchemaBundleContractEntry,
     ) -> Option<&[Value]> {
-        (entry.shape == SchemaBundleShape::VariantOneOf)
-            .then(|| self.variant_schema_variants(entry.key))
-            .flatten()
-    }
-
-    #[must_use]
-    pub fn object_schema_properties(&self, key: &str) -> Option<&Map<String, Value>> {
-        self.object_schema(key)?
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+        self.variant_schema_for_entry(entry)?
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
     }
 
     #[must_use]
@@ -151,35 +148,10 @@ impl SchemaBundle {
     }
 
     #[must_use]
-    pub fn object_schema_type(&self, key: &str) -> Option<&str> {
-        self.object_schema(key)?
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-    }
-
-    #[must_use]
     pub fn object_schema_type_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&str> {
         self.object_schema_for_entry(entry)?
             .get("type")
             .and_then(serde_json::Value::as_str)
-    }
-
-    #[must_use]
-    pub fn object_schema_definitions(&self, key: &str) -> Option<&Map<String, Value>> {
-        self.object_schema(key)?
-            .get("definitions")
-            .and_then(serde_json::Value::as_object)
-    }
-
-    #[must_use]
-    pub fn object_schema_definition(
-        &self,
-        key: &str,
-        definition: &str,
-    ) -> Option<&Map<String, Value>> {
-        self.object_schema_definitions(key)?
-            .get(definition)
-            .and_then(serde_json::Value::as_object)
     }
 
     #[must_use]
@@ -188,19 +160,10 @@ impl SchemaBundle {
         entry: &SchemaBundleContractEntry,
         definition: &str,
     ) -> Option<&Map<String, Value>> {
-        self.object_schema_definitions(entry.key)?
+        self.object_schema_for_entry(entry)?
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)?
             .get(definition)
-            .and_then(serde_json::Value::as_object)
-    }
-
-    #[must_use]
-    pub fn object_schema_definition_properties(
-        &self,
-        key: &str,
-        definition: &str,
-    ) -> Option<&Map<String, Value>> {
-        self.object_schema_definition(key, definition)?
-            .get("properties")
             .and_then(serde_json::Value::as_object)
     }
 
@@ -216,18 +179,6 @@ impl SchemaBundle {
     }
 
     #[must_use]
-    pub fn object_schema_definition_enum_values(
-        &self,
-        key: &str,
-        definition: &str,
-    ) -> Option<&[Value]> {
-        self.object_schema_definition(key, definition)?
-            .get("enum")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::as_slice)
-    }
-
-    #[must_use]
     pub fn object_schema_definition_enum_values_for_entry(
         &self,
         entry: &SchemaBundleContractEntry,
@@ -240,42 +191,12 @@ impl SchemaBundle {
     }
 
     #[must_use]
-    pub fn schema(&self, key: &str) -> Option<&Value> {
-        match Self::shape(key)? {
-            SchemaBundleShape::VariantOneOf => Some(&self.execution_event),
-            SchemaBundleShape::Object => match key {
-                "planner_context_packet" => Some(&self.planner_context_packet),
-                "tool_call" => Some(&self.tool_call),
-                "tool_result" => Some(&self.tool_result),
-                "session_snapshot" => Some(&self.session_snapshot),
-                "session_compaction" => Some(&self.session_compaction),
-                _ => None,
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn variant_schema(&self, key: &str) -> Option<&Value> {
-        (Self::shape(key) == Some(SchemaBundleShape::VariantOneOf))
-            .then(|| self.schema(key))
-            .flatten()
-    }
-
-    #[must_use]
-    pub fn variant_schema_variants(&self, key: &str) -> Option<&[Value]> {
-        self.variant_schema(key)?
-            .get("oneOf")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::as_slice)
-    }
-
-    #[must_use]
-    pub fn variant_schema_properties(
+    pub fn variant_schema_properties_for_entry(
         &self,
-        key: &str,
+        entry: &SchemaBundleContractEntry,
         variant_name: &str,
     ) -> Option<&Map<String, Value>> {
-        self.variant_schema_variants(key)?
+        self.variant_schema_variants_for_entry(entry)?
             .iter()
             .find_map(|variant| {
                 variant
@@ -285,24 +206,6 @@ impl SchemaBundle {
                     .and_then(|inner| inner.get("properties"))
                     .and_then(serde_json::Value::as_object)
             })
-    }
-
-    #[must_use]
-    pub fn variant_schema_properties_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-        variant_name: &str,
-    ) -> Option<&Map<String, Value>> {
-        (entry.shape == SchemaBundleShape::VariantOneOf)
-            .then(|| self.variant_schema_properties(entry.key, variant_name))
-            .flatten()
-    }
-
-    #[must_use]
-    pub fn object_schema(&self, key: &str) -> Option<&Value> {
-        (Self::shape(key) == Some(SchemaBundleShape::Object))
-            .then(|| self.schema(key))
-            .flatten()
     }
 }
 
@@ -382,7 +285,7 @@ mod tests {
         );
         assert!(bundle.variant_schema_for_entry(planner_context).is_none());
         assert!(bundle.object_schema_for_entry(execution_event).is_none());
-        assert!(bundle.schema("missing_schema").is_none());
+        assert_eq!(SchemaBundle::entry("missing_schema"), None);
     }
 
     #[test]
@@ -429,7 +332,6 @@ mod tests {
             SchemaBundle::require_entry("tool_result").shape,
             SchemaBundleShape::Object
         );
-        assert_eq!(SchemaBundle::shape("missing_schema"), None);
     }
 
     #[test]
