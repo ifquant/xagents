@@ -1909,6 +1909,44 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_pretty_json_exposes_tool_error_kind_enum_values() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        let tool_result = object
+            .get("tool_result")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_result schema object");
+        let definitions = tool_result
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_result definitions");
+        let tool_error_kind_enum = definitions
+            .get("ToolErrorKind")
+            .and_then(|schema| schema.get("enum"))
+            .and_then(serde_json::Value::as_array)
+            .expect("ToolErrorKind enum");
+        let values: Vec<_> = tool_error_kind_enum
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+
+        assert_eq!(
+            values,
+            vec![
+                "Validation",
+                "PermissionDenied",
+                "ExecutionFailed",
+                "Timeout",
+                "Cancelled",
+                "NotImplemented",
+            ]
+        );
+    }
+
+    #[test]
     fn schema_bundle_pretty_json_exposes_session_snapshot_properties() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
