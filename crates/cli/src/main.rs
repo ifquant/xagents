@@ -8,8 +8,7 @@ use xagents_core::{
     ResumeProvenance, ResumeStopReason, SessionId,
 };
 use xagents_protocol::{
-    SchemaBundle, SchemaBundleContractEntry, SchemaBundleKey, SchemaBundleShape,
-    export_schema_bundle,
+    SchemaBundle, SchemaBundleContractEntry, SchemaBundleShape, export_schema_bundle,
 };
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -1858,8 +1857,8 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let planner_context = SchemaBundleKey::PlannerContextPacket.entry();
-        let session_compaction = SchemaBundleKey::SessionCompaction.entry();
+        let planner_context = SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET;
+        let session_compaction = SchemaBundleContractEntry::SESSION_COMPACTION;
 
         assert_eq!(
             planner_context.object_schema_type(&parsed_bundle),
@@ -1889,8 +1888,8 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_call = SchemaBundleKey::ToolCall.entry();
-        let tool_result = SchemaBundleKey::ToolResult.entry();
+        let tool_call = SchemaBundleContractEntry::TOOL_CALL;
+        let tool_result = SchemaBundleContractEntry::TOOL_RESULT;
 
         assert_eq!(tool_call.object_schema_type(&parsed_bundle), Some("object"));
         let tool_call_properties = tool_call
@@ -1917,7 +1916,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_result = SchemaBundleKey::ToolResult.entry();
+        let tool_result = SchemaBundleContractEntry::TOOL_RESULT;
 
         let tool_error_properties = tool_result
             .object_schema_definition_properties(&parsed_bundle, "ToolError")
@@ -1932,7 +1931,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_result = SchemaBundleKey::ToolResult.entry();
+        let tool_result = SchemaBundleContractEntry::TOOL_RESULT;
 
         let tool_error_kind_enum = tool_result
             .object_schema_definition_enum_values(&parsed_bundle, "ToolErrorKind")
@@ -1960,7 +1959,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let session_snapshot = SchemaBundleKey::SessionSnapshot.entry();
+        let session_snapshot = SchemaBundleContractEntry::SESSION_SNAPSHOT;
 
         assert_eq!(
             session_snapshot.object_schema_type(&parsed_bundle),
@@ -1980,7 +1979,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let execution_event = SchemaBundleKey::ExecutionEvent.entry();
+        let execution_event = SchemaBundleContractEntry::EXECUTION_EVENT;
 
         let _ = execution_event.schema_object(&parsed_bundle);
         let variants = execution_event
@@ -2350,7 +2349,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let execution_event = SchemaBundleKey::ExecutionEvent.entry();
+        let execution_event = SchemaBundleContractEntry::EXECUTION_EVENT;
         let _ = execution_event.schema_object(&parsed_bundle);
         assert!(
             execution_event
