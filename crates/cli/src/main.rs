@@ -8,8 +8,8 @@ use xagents_core::{
     ResumeProvenance, ResumeStopReason, SessionId,
 };
 use xagents_protocol::{
-    SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS, SCHEMA_BUNDLE_TOP_LEVEL_KEYS, SchemaBundle,
-    SchemaBundleShape, export_schema_bundle,
+    SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS, SCHEMA_BUNDLE_TOP_LEVEL_KEYS,
+    SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS, SchemaBundle, SchemaBundleShape, export_schema_bundle,
 };
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -2385,8 +2385,15 @@ mod tests {
             );
         }
 
-        assert!(readme.contains("`execution_event` 暴露 `oneOf` variant schema"));
-        assert!(readme.contains("以下顶层 schema 都保持 `type = object`"));
+        assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
+        for needle in SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS.map(|key| format!("`{key}`")) {
+            assert!(
+                readme.contains(&needle),
+                "README variant-shape section missing {needle}"
+            );
+        }
+
+        assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
         for needle in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.map(|key| format!("`{key}`")) {
             assert!(
                 readme.contains(&needle),

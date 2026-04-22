@@ -14,6 +14,8 @@ pub const SCHEMA_BUNDLE_TOP_LEVEL_KEYS: [&str; 6] = [
     "tool_result",
 ];
 
+pub const SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS: [&str; 1] = ["execution_event"];
+
 pub const SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS: [&str; 5] = [
     "planner_context_packet",
     "session_compaction",
@@ -53,14 +55,12 @@ pub struct SchemaBundle {
 impl SchemaBundle {
     #[must_use]
     pub fn shape(key: &str) -> Option<SchemaBundleShape> {
-        match key {
-            "execution_event" => Some(SchemaBundleShape::VariantOneOf),
-            "planner_context_packet"
-            | "tool_call"
-            | "tool_result"
-            | "session_snapshot"
-            | "session_compaction" => Some(SchemaBundleShape::Object),
-            _ => None,
+        if SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS.contains(&key) {
+            Some(SchemaBundleShape::VariantOneOf)
+        } else if SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.contains(&key) {
+            Some(SchemaBundleShape::Object)
+        } else {
+            None
         }
     }
 
@@ -141,16 +141,18 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
+        let mut variant_keys = Vec::new();
         let mut object_keys = Vec::new();
 
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             match SchemaBundle::shape(key) {
-                Some(SchemaBundleShape::VariantOneOf) => assert_eq!(key, "execution_event"),
+                Some(SchemaBundleShape::VariantOneOf) => variant_keys.push(key),
                 Some(SchemaBundleShape::Object) => object_keys.push(key),
                 None => panic!("missing schema shape for {key}"),
             }
         }
 
+        assert_eq!(variant_keys, SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS);
         assert_eq!(object_keys, SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS);
         assert_eq!(SchemaBundle::shape("missing_schema"), None);
     }

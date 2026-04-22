@@ -189,7 +189,9 @@ cargo run -p xagents-cli -- schema
 
 其中顶层 schema shape 约定为：
 
-- `execution_event` 暴露 `oneOf` variant schema
+以下顶层 schema 暴露 `oneOf` variant schema：
+
+- `execution_event`
 
 以下顶层 schema 都保持 `type = object`：
 
