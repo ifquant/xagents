@@ -5,6 +5,18 @@ use xagents_core::{
     ExecutionEvent, PlannerContextPacket, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
 };
 
+/// Top-level JSON schema bundle exported by the protocol layer.
+///
+/// Current top-level members are:
+/// - `execution_event`
+/// - `planner_context_packet`
+/// - `tool_call`
+/// - `tool_result`
+/// - `session_snapshot`
+/// - `session_compaction`
+///
+/// `execution_event` exports a variant-oriented schema via `oneOf`; the other
+/// top-level members export object schemas.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaBundle {
     pub execution_event: Value,
@@ -15,6 +27,9 @@ pub struct SchemaBundle {
     pub session_compaction: Value,
 }
 
+/// Export the current protocol schema bundle as JSON values ready for CLI output.
+///
+/// This is the source of truth consumed by `xagents-cli schema`.
 #[must_use]
 pub fn export_schema_bundle() -> SchemaBundle {
     SchemaBundle {
