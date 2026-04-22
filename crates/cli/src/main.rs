@@ -1950,16 +1950,8 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let definitions = parsed_bundle
-            .object_schema_definitions("tool_result")
-            .expect("tool_result definitions");
-        let tool_error = definitions
-            .get("ToolError")
-            .and_then(serde_json::Value::as_object)
-            .expect("ToolError definition");
-        let tool_error_properties = tool_error
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+        let tool_error_properties = parsed_bundle
+            .object_schema_definition_properties("tool_result", "ToolError")
             .expect("ToolError properties");
 
         assert!(tool_error_properties.contains_key("kind"));
@@ -1972,13 +1964,8 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let definitions = parsed_bundle
-            .object_schema_definitions("tool_result")
-            .expect("tool_result definitions");
-        let tool_error_kind_enum = definitions
-            .get("ToolErrorKind")
-            .and_then(|schema| schema.get("enum"))
-            .and_then(serde_json::Value::as_array)
+        let tool_error_kind_enum = parsed_bundle
+            .object_schema_definition_enum_values("tool_result", "ToolErrorKind")
             .expect("ToolErrorKind enum");
         let values: Vec<_> = tool_error_kind_enum
             .iter()
