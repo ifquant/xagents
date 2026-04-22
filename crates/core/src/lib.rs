@@ -1578,6 +1578,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_planner_context_packet_defaults_top_level_resumed_fields() {
+        let packet: PlannerContextPacket = serde_json::from_value(serde_json::json!({
+            "request": "inspect workspace",
+            "originating_request": null,
+            "observation": "InitialInput",
+            "memory_packet": null,
+            "remaining_steps": 8,
+            "remaining_tool_calls": 3,
+            "timeout_secs": 5,
+            "critic_review_mode": "OnFailure",
+            "control_plane_budget": {
+                "remaining_planner_rounds": 7,
+                "remaining_critic_reviews": 1,
+                "planner_timeout_secs": 5,
+                "critic_timeout_secs": 3
+            }
+        }))
+        .expect("deserialize legacy planner context packet");
+
+        assert_eq!(packet.request, "inspect workspace");
+        assert_eq!(packet.originating_request, None);
+        assert_eq!(packet.observation, PlannerObservation::InitialInput);
+        assert_eq!(packet.memory_packet, None);
+        assert_eq!(packet.status_answer_count, 0);
+        assert!(packet.resume_provenance_history.is_empty());
+        assert!(packet.resume_confirmation_source_history.is_empty());
+        assert!(packet.plan_control_kind_history.is_empty());
+        assert_eq!(packet.dominant_resume_confirmation_pattern, None);
+        assert_eq!(packet.dominant_resume_stop_reason, None);
+        assert_eq!(packet.resumed_append_state, ResumedAppendState::None);
+    }
+
+    #[test]
     fn legacy_session_memory_packet_defaults_typed_fields() {
         let packet: SessionMemoryPacket = serde_json::from_value(serde_json::json!({
             "session_goal": "inspect workspace",
