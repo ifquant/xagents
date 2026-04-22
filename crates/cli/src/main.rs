@@ -1865,24 +1865,28 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
+        let planner_context =
+            SchemaBundle::entry("planner_context_packet").expect("planner_context_packet entry");
+        let session_compaction =
+            SchemaBundle::entry("session_compaction").expect("session_compaction entry");
 
         assert_eq!(
-            parsed_bundle.object_schema_type("planner_context_packet"),
+            parsed_bundle.object_schema_type_for_entry(planner_context),
             Some("object")
         );
         let planner_context_properties = parsed_bundle
-            .object_schema_properties("planner_context_packet")
+            .object_schema_properties_for_entry(planner_context)
             .expect("planner_context_packet properties");
         assert!(planner_context_properties.contains_key("memory_packet"));
         assert!(planner_context_properties.contains_key("control_plane_budget"));
         assert!(planner_context_properties.contains_key("dominant_resume_stop_reason"));
 
         assert_eq!(
-            parsed_bundle.object_schema_type("session_compaction"),
+            parsed_bundle.object_schema_type_for_entry(session_compaction),
             Some("object")
         );
         let session_compaction_properties = parsed_bundle
-            .object_schema_properties("session_compaction")
+            .object_schema_properties_for_entry(session_compaction)
             .expect("session_compaction properties");
         assert!(session_compaction_properties.contains_key("summary"));
         assert!(session_compaction_properties.contains_key("memory_packet"));
@@ -1894,24 +1898,26 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
+        let tool_call = SchemaBundle::entry("tool_call").expect("tool_call entry");
+        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
 
         assert_eq!(
-            parsed_bundle.object_schema_type("tool_call"),
+            parsed_bundle.object_schema_type_for_entry(tool_call),
             Some("object")
         );
         let tool_call_properties = parsed_bundle
-            .object_schema_properties("tool_call")
+            .object_schema_properties_for_entry(tool_call)
             .expect("tool_call properties");
         assert!(tool_call_properties.contains_key("id"));
         assert!(tool_call_properties.contains_key("tool_name"));
         assert!(tool_call_properties.contains_key("arguments"));
 
         assert_eq!(
-            parsed_bundle.object_schema_type("tool_result"),
+            parsed_bundle.object_schema_type_for_entry(tool_result),
             Some("object")
         );
         let tool_result_properties = parsed_bundle
-            .object_schema_properties("tool_result")
+            .object_schema_properties_for_entry(tool_result)
             .expect("tool_result properties");
         assert!(tool_result_properties.contains_key("success"));
         assert!(tool_result_properties.contains_key("output"));
@@ -1964,13 +1970,15 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
+        let session_snapshot =
+            SchemaBundle::entry("session_snapshot").expect("session_snapshot entry");
 
         assert_eq!(
-            parsed_bundle.object_schema_type("session_snapshot"),
+            parsed_bundle.object_schema_type_for_entry(session_snapshot),
             Some("object")
         );
         let session_snapshot_properties = parsed_bundle
-            .object_schema_properties("session_snapshot")
+            .object_schema_properties_for_entry(session_snapshot)
             .expect("session_snapshot properties");
         assert!(session_snapshot_properties.contains_key("task_id"));
         assert!(session_snapshot_properties.contains_key("turns_completed"));

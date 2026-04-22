@@ -500,8 +500,10 @@ mod tests {
     #[test]
     fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
         let bundle = export_schema_bundle();
+        let planner_context =
+            SchemaBundle::entry("planner_context_packet").expect("planner_context_packet entry");
         let properties = bundle
-            .object_schema_properties("planner_context_packet")
+            .object_schema_properties_for_entry(planner_context)
             .expect("planner context schema properties");
 
         for key in [
@@ -522,8 +524,10 @@ mod tests {
     #[test]
     fn session_compaction_schema_exposes_summary_and_memory_packet_fields() {
         let bundle = export_schema_bundle();
+        let session_compaction =
+            SchemaBundle::entry("session_compaction").expect("session_compaction entry");
         let properties = bundle
-            .object_schema_properties("session_compaction")
+            .object_schema_properties_for_entry(session_compaction)
             .expect("session compaction schema properties");
 
         for key in [
@@ -545,8 +549,10 @@ mod tests {
     #[test]
     fn session_snapshot_schema_exposes_resume_recovery_fields() {
         let bundle = export_schema_bundle();
+        let session_snapshot =
+            SchemaBundle::entry("session_snapshot").expect("session_snapshot entry");
         let properties = bundle
-            .object_schema_properties("session_snapshot")
+            .object_schema_properties_for_entry(session_snapshot)
             .expect("session snapshot schema properties");
 
         for key in [
@@ -569,8 +575,9 @@ mod tests {
     #[test]
     fn tool_call_schema_exposes_invocation_fields() {
         let bundle = export_schema_bundle();
+        let tool_call = SchemaBundle::entry("tool_call").expect("tool_call entry");
         let properties = bundle
-            .object_schema_properties("tool_call")
+            .object_schema_properties_for_entry(tool_call)
             .expect("tool call schema properties");
 
         for key in ["id", "tool_name", "arguments", "requested_by"] {
@@ -584,8 +591,9 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_result_fields() {
         let bundle = export_schema_bundle();
+        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
         let properties = bundle
-            .object_schema_properties("tool_result")
+            .object_schema_properties_for_entry(tool_result)
             .expect("tool result schema properties");
 
         for key in ["success", "output", "error"] {
