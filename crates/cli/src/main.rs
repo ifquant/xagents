@@ -7,7 +7,10 @@ use xagents_core::{
     AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
     ResumeProvenance, ResumeStopReason, SessionId,
 };
-use xagents_protocol::{SchemaBundle, export_schema_bundle};
+use xagents_protocol::{
+    SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS, SCHEMA_BUNDLE_TOP_LEVEL_KEYS, SchemaBundle,
+    export_schema_bundle,
+};
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
@@ -1787,17 +1790,7 @@ mod tests {
         keys.sort_unstable();
 
         assert!(output.starts_with("{\n  \"execution_event\":"));
-        assert_eq!(
-            keys,
-            vec![
-                "execution_event",
-                "planner_context_packet",
-                "session_compaction",
-                "session_snapshot",
-                "tool_call",
-                "tool_result"
-            ]
-        );
+        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
     }
 
     #[test]
@@ -1807,14 +1800,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
         let object = value.as_object().expect("schema bundle object");
 
-        for key in [
-            "execution_event",
-            "planner_context_packet",
-            "session_compaction",
-            "session_snapshot",
-            "tool_call",
-            "tool_result",
-        ] {
+        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             assert!(
                 object
                     .get(key)
@@ -1843,13 +1829,7 @@ mod tests {
                 .is_some()
         );
 
-        for key in [
-            "planner_context_packet",
-            "session_compaction",
-            "session_snapshot",
-            "tool_call",
-            "tool_result",
-        ] {
+        for key in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
             let schema = object
                 .get(key)
                 .and_then(serde_json::Value::as_object)
@@ -2392,16 +2372,9 @@ mod tests {
             .join("README.md");
         let readme = std::fs::read_to_string(readme_path).expect("readme");
 
-        for needle in [
-            "`execution_event`",
-            "`planner_context_packet`",
-            "`tool_call`",
-            "`tool_result`",
-            "`session_snapshot`",
-            "`session_compaction`",
-        ] {
+        for needle in SCHEMA_BUNDLE_TOP_LEVEL_KEYS.map(|key| format!("`{key}`")) {
             assert!(
-                readme.contains(needle),
+                readme.contains(&needle),
                 "README schema section missing {needle}"
             );
         }
@@ -2418,17 +2391,7 @@ mod tests {
 
         let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec![
-                "execution_event",
-                "planner_context_packet",
-                "session_compaction",
-                "session_snapshot",
-                "tool_call",
-                "tool_result"
-            ]
-        );
+        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
 
         let execution_event = object
             .get("execution_event")

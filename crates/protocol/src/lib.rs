@@ -5,6 +5,23 @@ use xagents_core::{
     ExecutionEvent, PlannerContextPacket, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
 };
 
+pub const SCHEMA_BUNDLE_TOP_LEVEL_KEYS: [&str; 6] = [
+    "execution_event",
+    "planner_context_packet",
+    "session_compaction",
+    "session_snapshot",
+    "tool_call",
+    "tool_result",
+];
+
+pub const SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS: [&str; 5] = [
+    "planner_context_packet",
+    "session_compaction",
+    "session_snapshot",
+    "tool_call",
+    "tool_result",
+];
+
 /// Top-level JSON schema bundle exported by the protocol layer.
 ///
 /// Current top-level members are:
@@ -69,13 +86,17 @@ mod tests {
                 .is_some()
         );
 
-        for (name, schema) in [
-            ("planner_context_packet", &bundle.planner_context_packet),
-            ("tool_call", &bundle.tool_call),
-            ("tool_result", &bundle.tool_result),
-            ("session_snapshot", &bundle.session_snapshot),
-            ("session_compaction", &bundle.session_compaction),
-        ] {
+        for (name, schema) in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.into_iter().map(|name| {
+            let schema = match name {
+                "planner_context_packet" => &bundle.planner_context_packet,
+                "session_compaction" => &bundle.session_compaction,
+                "session_snapshot" => &bundle.session_snapshot,
+                "tool_call" => &bundle.tool_call,
+                "tool_result" => &bundle.tool_result,
+                _ => unreachable!("unexpected object schema key"),
+            };
+            (name, schema)
+        }) {
             assert_eq!(
                 schema.get("type").and_then(serde_json::Value::as_str),
                 Some("object"),
@@ -92,17 +113,7 @@ mod tests {
         let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
         keys.sort_unstable();
 
-        assert_eq!(
-            keys,
-            vec![
-                "execution_event",
-                "planner_context_packet",
-                "session_compaction",
-                "session_snapshot",
-                "tool_call",
-                "tool_result"
-            ]
-        );
+        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
     }
 
     #[test]
@@ -113,14 +124,7 @@ mod tests {
             .and_then(serde_json::Value::as_object)
             .expect("schema bundle schema properties");
 
-        for key in [
-            "execution_event",
-            "planner_context_packet",
-            "session_compaction",
-            "session_snapshot",
-            "tool_call",
-            "tool_result",
-        ] {
+        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             assert!(
                 properties.contains_key(key),
                 "missing schema bundle property: {key}"
@@ -138,17 +142,7 @@ mod tests {
         let mut keys: Vec<_> = properties.keys().map(String::as_str).collect();
         keys.sort_unstable();
 
-        assert_eq!(
-            keys,
-            vec![
-                "execution_event",
-                "planner_context_packet",
-                "session_compaction",
-                "session_snapshot",
-                "tool_call",
-                "tool_result",
-            ]
-        );
+        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
     }
 
     #[test]
@@ -164,17 +158,7 @@ mod tests {
             .collect();
         values.sort_unstable();
 
-        assert_eq!(
-            values,
-            vec![
-                "execution_event",
-                "planner_context_packet",
-                "session_compaction",
-                "session_snapshot",
-                "tool_call",
-                "tool_result",
-            ]
-        );
+        assert_eq!(values, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
     }
 
     #[test]
