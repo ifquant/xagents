@@ -13,7 +13,7 @@ pub enum SchemaBundleShape {
 
 impl SchemaBundleShape {
     pub fn entries(self) -> impl Iterator<Item = &'static SchemaBundleContractEntry> {
-        SchemaBundle::entries()
+        SchemaBundleContractEntry::all()
             .iter()
             .filter(move |entry| entry.shape == self)
     }
@@ -57,7 +57,10 @@ impl SchemaBundleKey {
 
     #[must_use]
     pub fn entry(self) -> &'static SchemaBundleContractEntry {
-        SchemaBundle::entry(self)
+        SchemaBundleContractEntry::all()
+            .iter()
+            .find(|entry| entry.key == self)
+            .unwrap_or_else(|| panic!("missing schema bundle entry: {}", self.as_str()))
     }
 
     #[must_use]
@@ -85,6 +88,17 @@ pub struct SchemaBundleContractEntry {
 }
 
 impl SchemaBundleContractEntry {
+    #[must_use]
+    pub fn all() -> &'static [Self] {
+        &SCHEMA_BUNDLE_CONTRACT
+    }
+
+    #[must_use]
+    pub fn named(key: &str) -> Option<&'static Self> {
+        let key = SchemaBundleKey::from_str(key)?;
+        Some(key.entry())
+    }
+
     #[must_use]
     pub const fn key_str(self) -> &'static str {
         self.key.as_str()
@@ -243,26 +257,7 @@ pub struct SchemaBundle {
     pub session_compaction: Value,
 }
 
-impl SchemaBundle {
-    #[must_use]
-    pub fn entries() -> &'static [SchemaBundleContractEntry] {
-        &SCHEMA_BUNDLE_CONTRACT
-    }
-
-    #[must_use]
-    pub fn entry(key: SchemaBundleKey) -> &'static SchemaBundleContractEntry {
-        Self::entries()
-            .iter()
-            .find(|entry| entry.key == key)
-            .unwrap_or_else(|| panic!("missing schema bundle entry: {}", key.as_str()))
-    }
-
-    #[must_use]
-    pub fn entry_named(key: &str) -> Option<&'static SchemaBundleContractEntry> {
-        let key = SchemaBundleKey::from_str(key)?;
-        Some(Self::entry(key))
-    }
-}
+impl SchemaBundle {}
 
 /// Export the current protocol schema bundle as JSON values ready for CLI output.
 ///
@@ -287,7 +282,7 @@ mod tests {
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
-        for entry in SchemaBundle::entries() {
+        for entry in SchemaBundleContractEntry::all() {
             assert!(
                 entry.schema(&bundle).is_some(),
                 "missing bundle schema: {}",
@@ -307,7 +302,7 @@ mod tests {
         let planner_context = SchemaBundleKey::PlannerContextPacket.entry();
         let execution_event = SchemaBundleKey::ExecutionEvent.entry();
 
-        for entry in SchemaBundle::entries() {
+        for entry in SchemaBundleContractEntry::all() {
             assert!(
                 entry.schema(&bundle).is_some(),
                 "missing bundle schema: {}",
@@ -336,7 +331,7 @@ mod tests {
         assert!(planner_context.variant_schema_variants(&bundle).is_none());
         assert!(planner_context.variant_schema(&bundle).is_none());
         assert!(execution_event.object_schema(&bundle).is_none());
-        assert_eq!(SchemaBundle::entry_named("missing_schema"), None);
+        assert_eq!(SchemaBundleContractEntry::named("missing_schema"), None);
     }
 
     #[test]
@@ -363,7 +358,7 @@ mod tests {
             SchemaBundleShape::VariantOneOf
         );
         assert_eq!(SchemaBundleKey::ToolCall.shape(), SchemaBundleShape::Object);
-        assert_eq!(SchemaBundle::entry_named("missing_schema"), None);
+        assert_eq!(SchemaBundleContractEntry::named("missing_schema"), None);
         assert_eq!(
             SchemaBundleKey::ToolResult.shape(),
             SchemaBundleShape::Object
@@ -373,7 +368,7 @@ mod tests {
     #[test]
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
-        for entry in SchemaBundle::entries() {
+        for entry in SchemaBundleContractEntry::all() {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => {
                     assert!(
@@ -409,7 +404,7 @@ mod tests {
 
         assert_eq!(
             keys,
-            SchemaBundle::entries()
+            SchemaBundleContractEntry::all()
                 .iter()
                 .map(|entry| entry.key.as_str())
                 .collect::<Vec<_>>()
@@ -424,7 +419,7 @@ mod tests {
             .and_then(serde_json::Value::as_object)
             .expect("schema bundle schema properties");
 
-        for key in SchemaBundle::entries()
+        for key in SchemaBundleContractEntry::all()
             .iter()
             .map(|entry| entry.key.as_str())
         {
@@ -447,7 +442,7 @@ mod tests {
 
         assert_eq!(
             keys,
-            SchemaBundle::entries()
+            SchemaBundleContractEntry::all()
                 .iter()
                 .map(|entry| entry.key.as_str())
                 .collect::<Vec<_>>()
@@ -469,7 +464,7 @@ mod tests {
 
         assert_eq!(
             values,
-            SchemaBundle::entries()
+            SchemaBundleContractEntry::all()
                 .iter()
                 .map(|entry| entry.key.as_str())
                 .collect::<Vec<_>>()
