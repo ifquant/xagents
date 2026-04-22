@@ -63,4 +63,28 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
+        let bundle = export_schema_bundle();
+        let properties = bundle
+            .planner_context_packet
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("planner context schema properties");
+
+        for key in [
+            "request",
+            "observation",
+            "memory_packet",
+            "control_plane_budget",
+            "dominant_resume_stop_reason",
+            "resumed_append_state",
+        ] {
+            assert!(
+                properties.contains_key(key),
+                "missing planner context schema key: {key}"
+            );
+        }
+    }
 }
