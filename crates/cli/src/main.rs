@@ -2391,9 +2391,7 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
-        for needle in SchemaBundle::entries()
-            .iter()
-            .filter(|entry| entry.shape == SchemaBundleShape::VariantOneOf)
+        for needle in SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf)
             .map(|entry| format!("`{}`", entry.key))
         {
             assert!(
@@ -2403,9 +2401,7 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
-        for needle in SchemaBundle::entries()
-            .iter()
-            .filter(|entry| entry.shape == SchemaBundleShape::Object)
+        for needle in SchemaBundle::entries_for_shape(SchemaBundleShape::Object)
             .map(|entry| format!("`{}`", entry.key))
         {
             assert!(

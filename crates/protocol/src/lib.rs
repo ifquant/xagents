@@ -92,6 +92,19 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn entry(key: &str) -> Option<&'static SchemaBundleContractEntry> {
+        Self::entries().iter().find(|entry| entry.key == key)
+    }
+
+    pub fn entries_for_shape(
+        shape: SchemaBundleShape,
+    ) -> impl Iterator<Item = &'static SchemaBundleContractEntry> {
+        Self::entries()
+            .iter()
+            .filter(move |entry| entry.shape == shape)
+    }
+
+    #[must_use]
     pub fn top_level_keys() -> &'static [&'static str] {
         &SCHEMA_BUNDLE_TOP_LEVEL_KEYS
     }
@@ -106,10 +119,7 @@ impl SchemaBundle {
 
     #[must_use]
     pub fn shape(key: &str) -> Option<SchemaBundleShape> {
-        Self::entries()
-            .iter()
-            .find(|entry| entry.key == key)
-            .map(|entry| entry.shape)
+        Self::entry(key).map(|entry| entry.shape)
     }
 
     #[must_use]
@@ -247,14 +257,10 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let variant_keys: Vec<_> = SchemaBundle::entries()
-            .iter()
-            .filter(|entry| entry.shape == SchemaBundleShape::VariantOneOf)
+        let variant_keys: Vec<_> = SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf)
             .map(|entry| entry.key)
             .collect();
-        let object_keys: Vec<_> = SchemaBundle::entries()
-            .iter()
-            .filter(|entry| entry.shape == SchemaBundleShape::Object)
+        let object_keys: Vec<_> = SchemaBundle::entries_for_shape(SchemaBundleShape::Object)
             .map(|entry| entry.key)
             .collect();
 
@@ -273,6 +279,15 @@ mod tests {
             object_keys,
             SchemaBundle::keys_for_shape(SchemaBundleShape::Object)
         );
+        assert_eq!(
+            SchemaBundle::entry("execution_event").map(|entry| entry.shape),
+            Some(SchemaBundleShape::VariantOneOf)
+        );
+        assert_eq!(
+            SchemaBundle::entry("tool_call").map(|entry| entry.shape),
+            Some(SchemaBundleShape::Object)
+        );
+        assert_eq!(SchemaBundle::entry("missing_schema"), None);
         assert_eq!(SchemaBundle::shape("missing_schema"), None);
     }
 
