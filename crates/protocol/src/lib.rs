@@ -281,6 +281,17 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn variant_schema_properties_for_entry(
+        &self,
+        entry: &SchemaBundleContractEntry,
+        variant_name: &str,
+    ) -> Option<&Map<String, Value>> {
+        (entry.shape == SchemaBundleShape::VariantOneOf)
+            .then(|| self.variant_schema_properties(entry.key, variant_name))
+            .flatten()
+    }
+
+    #[must_use]
     pub fn object_schema(&self, key: &str) -> Option<&Value> {
         (Self::shape(key) == Some(SchemaBundleShape::Object))
             .then(|| self.schema(key))
@@ -624,6 +635,8 @@ mod tests {
     #[test]
     fn execution_event_schema_exposes_planning_and_tool_fields() {
         let bundle = export_schema_bundle();
+        let execution_event =
+            SchemaBundle::entry("execution_event").expect("execution_event entry");
         for key in [
             "observation",
             "control_plane_budget",
@@ -631,7 +644,10 @@ mod tests {
         ] {
             assert!(
                 bundle
-                    .variant_schema_properties("execution_event", "CoordinatorObservationRecorded")
+                    .variant_schema_properties_for_entry(
+                        execution_event,
+                        "CoordinatorObservationRecorded",
+                    )
                     .is_some_and(|properties| properties.contains_key(key)),
                 "missing CoordinatorObservationRecorded schema key: {key}"
             );
@@ -644,7 +660,7 @@ mod tests {
         ] {
             assert!(
                 bundle
-                    .variant_schema_properties("execution_event", "TaskQueueRecorded")
+                    .variant_schema_properties_for_entry(execution_event, "TaskQueueRecorded")
                     .is_some_and(|properties| properties.contains_key(key)),
                 "missing TaskQueueRecorded schema key: {key}"
             );
@@ -653,7 +669,7 @@ mod tests {
         for key in ["call_id", "result"] {
             assert!(
                 bundle
-                    .variant_schema_properties("execution_event", "ToolCallCompleted")
+                    .variant_schema_properties_for_entry(execution_event, "ToolCallCompleted")
                     .is_some_and(|properties| properties.contains_key(key)),
                 "missing ToolCallCompleted schema key: {key}"
             );

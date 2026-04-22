@@ -1989,16 +1989,17 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
+        let execution_event =
+            SchemaBundle::entry("execution_event").expect("execution_event entry");
 
         assert!(
             parsed_bundle
-                .variant_schema("execution_event")
-                .and_then(serde_json::Value::as_object)
+                .schema_object_for_entry(execution_event)
                 .is_some(),
             "execution_event schema object"
         );
         let variants = parsed_bundle
-            .variant_schema_variants("execution_event")
+            .variant_schema_variants_for_entry(execution_event)
             .expect("execution_event oneOf variants");
         assert!(
             !variants.is_empty(),
@@ -2006,21 +2007,21 @@ mod tests {
         );
 
         let coordinator_observation_properties = parsed_bundle
-            .variant_schema_properties("execution_event", "CoordinatorObservationRecorded")
+            .variant_schema_properties_for_entry(execution_event, "CoordinatorObservationRecorded")
             .expect("CoordinatorObservationRecorded properties");
         assert!(coordinator_observation_properties.contains_key("observation"));
         assert!(coordinator_observation_properties.contains_key("control_plane_budget"));
         assert!(coordinator_observation_properties.contains_key("non_consuming_resumed"));
 
         let task_queue_properties = parsed_bundle
-            .variant_schema_properties("execution_event", "TaskQueueRecorded")
+            .variant_schema_properties_for_entry(execution_event, "TaskQueueRecorded")
             .expect("TaskQueueRecorded properties");
         assert!(task_queue_properties.contains_key("queue_update_action"));
         assert!(task_queue_properties.contains_key("resume_confirmation_source"));
         assert!(task_queue_properties.contains_key("resume_stop_reason"));
 
         let tool_call_completed_properties = parsed_bundle
-            .variant_schema_properties("execution_event", "ToolCallCompleted")
+            .variant_schema_properties_for_entry(execution_event, "ToolCallCompleted")
             .expect("ToolCallCompleted properties");
         assert!(tool_call_completed_properties.contains_key("call_id"));
         assert!(tool_call_completed_properties.contains_key("result"));
