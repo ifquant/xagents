@@ -88,6 +88,32 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_schema_requires_all_exported_schema_properties() {
+        let schema = serde_json::to_value(schema_for!(SchemaBundle)).expect("schema bundle schema");
+        let required = schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .expect("schema bundle required properties");
+        let mut values: Vec<_> = required
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        values.sort_unstable();
+
+        assert_eq!(
+            values,
+            vec![
+                "execution_event",
+                "planner_context_packet",
+                "session_compaction",
+                "session_snapshot",
+                "tool_call",
+                "tool_result",
+            ]
+        );
+    }
+
+    #[test]
     fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
         let bundle = export_schema_bundle();
         let properties = bundle
