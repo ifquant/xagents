@@ -1155,6 +1155,58 @@ mod tests {
     }
 
     #[test]
+    fn legacy_coordinator_observation_recorded_defaults_resumed_metadata() {
+        let json = r#"{
+          "CoordinatorObservationRecorded": {
+            "trace_id": "trace-legacy-observation",
+            "task_step_id": null,
+            "turn_index": 4,
+            "preplanned": false,
+            "observation": {
+              "ResumedInput": {
+                "memory_present": true,
+                "active_event_count": 2,
+                "prior_turns_completed": 1
+              }
+            },
+            "control_plane_budget": {
+              "remaining_planner_rounds": 5,
+              "remaining_critic_reviews": 1,
+              "planner_timeout_secs": 5,
+              "critic_timeout_secs": 3
+            }
+          }
+        }"#;
+
+        let decoded: ExecutionEvent = serde_json::from_str(json).expect("deserialize");
+        let ExecutionEvent::CoordinatorObservationRecorded {
+            non_consuming_resumed,
+            observation,
+            ..
+        } = decoded
+        else {
+            panic!("expected coordinator observation recorded");
+        };
+
+        assert!(!non_consuming_resumed);
+        assert_eq!(
+            observation,
+            PlannerObservation::ResumedInput {
+                memory_present: true,
+                active_event_count: 2,
+                prior_turns_completed: 1,
+                status_answer_count: 0,
+                resume_provenance_history: vec![],
+                resume_confirmation_source_history: vec![],
+                plan_control_kind_history: vec![],
+                dominant_resume_confirmation_pattern: None,
+                dominant_resume_stop_reason: None,
+                resumed_append_state: ResumedAppendState::None,
+            }
+        );
+    }
+
+    #[test]
     fn agent_profile_loads_from_json_file() {
         let dir = tempdir().expect("tempdir");
         let path = AgentProfile::path_in(dir.path(), "coding-default");
