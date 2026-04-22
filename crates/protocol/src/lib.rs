@@ -61,11 +61,13 @@ mod tests {
     #[test]
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
-        assert!(bundle
-            .execution_event
-            .get("oneOf")
-            .and_then(serde_json::Value::as_array)
-            .is_some());
+        assert!(
+            bundle
+                .execution_event
+                .get("oneOf")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+        );
 
         for (name, schema) in [
             ("planner_context_packet", &bundle.planner_context_packet),

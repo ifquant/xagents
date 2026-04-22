@@ -2385,6 +2385,32 @@ mod tests {
     }
 
     #[test]
+    fn readme_documents_current_schema_bundle_contract() {
+        let readme_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("README.md");
+        let readme = std::fs::read_to_string(readme_path).expect("readme");
+
+        for needle in [
+            "`execution_event`",
+            "`planner_context_packet`",
+            "`tool_call`",
+            "`tool_result`",
+            "`session_snapshot`",
+            "`session_compaction`",
+        ] {
+            assert!(
+                readme.contains(needle),
+                "README schema section missing {needle}"
+            );
+        }
+
+        assert!(readme.contains("`execution_event` 暴露 `oneOf` variant schema"));
+        assert!(readme.contains("这五个 schema 都保持 `type = object`"));
+    }
+
+    #[test]
     fn schema_command_output_preserves_schema_bundle_contract() {
         let output = schema_command_output().expect("schema command output");
         let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
