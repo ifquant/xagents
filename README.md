@@ -44,7 +44,7 @@
 - `JSONL event log + snapshot + compaction` 持久化
 - `shell`、`filesystem`、`search` 三个可执行基础工具，以及预留的 `web` stub
 - `ModelProvider` / `KnowledgeProvider` / `ActionProvider` 三类 provider trait、`BrainRegistry` binding registry，以及 planner / critic model binding 装配
-- event / tool call / tool result / snapshot / compaction schema 导出
+- execution event / planner context packet / tool call / tool result / snapshot / compaction schema bundle 导出
 
 当前还没有做的部分：
 
@@ -186,6 +186,17 @@ cargo run -p xagents-cli -- schema
 - `tool_result`
 - `session_snapshot`
 - `session_compaction`
+
+其中顶层 schema shape 约定为：
+
+- `execution_event` 暴露 `oneOf` variant schema
+- `planner_context_packet`
+- `tool_call`
+- `tool_result`
+- `session_snapshot`
+- `session_compaction`
+
+这五个 schema 都保持 `type = object`
 
 默认状态目录是：
 
