@@ -172,4 +172,57 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn execution_event_schema_exposes_planning_and_tool_fields() {
+        let bundle = export_schema_bundle();
+        let variants = bundle
+            .execution_event
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .expect("execution event schema variants");
+
+        let variant_properties = |variant_name: &str| {
+            variants
+                .iter()
+                .find_map(|variant| {
+                    variant
+                        .get("properties")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|properties| properties.get(variant_name))
+                        .and_then(|inner| inner.get("properties"))
+                        .and_then(serde_json::Value::as_object)
+                })
+                .unwrap_or_else(|| panic!("missing execution event variant schema: {variant_name}"))
+        };
+
+        for key in [
+            "observation",
+            "control_plane_budget",
+            "non_consuming_resumed",
+        ] {
+            assert!(
+                variant_properties("CoordinatorObservationRecorded").contains_key(key),
+                "missing CoordinatorObservationRecorded schema key: {key}"
+            );
+        }
+
+        for key in [
+            "queue_update_action",
+            "resume_confirmation_source",
+            "resume_stop_reason",
+        ] {
+            assert!(
+                variant_properties("TaskQueueRecorded").contains_key(key),
+                "missing TaskQueueRecorded schema key: {key}"
+            );
+        }
+
+        for key in ["call_id", "result"] {
+            assert!(
+                variant_properties("ToolCallCompleted").contains_key(key),
+                "missing ToolCallCompleted schema key: {key}"
+            );
+        }
+    }
 }
