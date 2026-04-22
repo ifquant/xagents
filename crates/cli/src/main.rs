@@ -1797,6 +1797,31 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_pretty_json_exposes_all_top_level_schema_objects() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        for key in [
+            "execution_event",
+            "planner_context_packet",
+            "session_compaction",
+            "session_snapshot",
+            "tool_call",
+            "tool_result",
+        ] {
+            assert!(
+                object
+                    .get(key)
+                    .and_then(serde_json::Value::as_object)
+                    .is_some(),
+                "missing schema bundle object key: {key}"
+            );
+        }
+    }
+
+    #[test]
     fn schema_bundle_pretty_json_exposes_schema_object_properties() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
