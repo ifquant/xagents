@@ -1872,14 +1872,8 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let planner_context = parsed_bundle
-            .object_schema("planner_context_packet")
-            .and_then(serde_json::Value::as_object)
-            .expect("planner_context_packet schema object");
         assert_eq!(
-            planner_context
-                .get("type")
-                .and_then(serde_json::Value::as_str),
+            parsed_bundle.object_schema_type("planner_context_packet"),
             Some("object")
         );
         let planner_context_properties = parsed_bundle
@@ -1889,14 +1883,8 @@ mod tests {
         assert!(planner_context_properties.contains_key("control_plane_budget"));
         assert!(planner_context_properties.contains_key("dominant_resume_stop_reason"));
 
-        let session_compaction = parsed_bundle
-            .object_schema("session_compaction")
-            .and_then(serde_json::Value::as_object)
-            .expect("session_compaction schema object");
         assert_eq!(
-            session_compaction
-                .get("type")
-                .and_then(serde_json::Value::as_str),
+            parsed_bundle.object_schema_type("session_compaction"),
             Some("object")
         );
         let session_compaction_properties = parsed_bundle
@@ -1913,12 +1901,8 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let tool_call = parsed_bundle
-            .object_schema("tool_call")
-            .and_then(serde_json::Value::as_object)
-            .expect("tool_call schema object");
         assert_eq!(
-            tool_call.get("type").and_then(serde_json::Value::as_str),
+            parsed_bundle.object_schema_type("tool_call"),
             Some("object")
         );
         let tool_call_properties = parsed_bundle
@@ -1928,12 +1912,8 @@ mod tests {
         assert!(tool_call_properties.contains_key("tool_name"));
         assert!(tool_call_properties.contains_key("arguments"));
 
-        let tool_result = parsed_bundle
-            .object_schema("tool_result")
-            .and_then(serde_json::Value::as_object)
-            .expect("tool_result schema object");
         assert_eq!(
-            tool_result.get("type").and_then(serde_json::Value::as_str),
+            parsed_bundle.object_schema_type("tool_result"),
             Some("object")
         );
         let tool_result_properties = parsed_bundle
@@ -1991,19 +1971,12 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let session_snapshot = parsed_bundle
-            .object_schema("session_snapshot")
-            .and_then(serde_json::Value::as_object)
-            .expect("session_snapshot schema object");
         assert_eq!(
-            session_snapshot
-                .get("type")
-                .and_then(serde_json::Value::as_str),
+            parsed_bundle.object_schema_type("session_snapshot"),
             Some("object")
         );
-        let session_snapshot_properties = session_snapshot
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+        let session_snapshot_properties = parsed_bundle
+            .object_schema_properties("session_snapshot")
             .expect("session_snapshot properties");
         assert!(session_snapshot_properties.contains_key("task_id"));
         assert!(session_snapshot_properties.contains_key("turns_completed"));

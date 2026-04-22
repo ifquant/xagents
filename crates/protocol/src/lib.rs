@@ -178,6 +178,20 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn object_schema_type(&self, key: &str) -> Option<&str> {
+        self.object_schema(key)?
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+    }
+
+    #[must_use]
+    pub fn object_schema_type_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&str> {
+        self.object_schema_for_entry(entry)?
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+    }
+
+    #[must_use]
     pub fn object_schema_definitions(&self, key: &str) -> Option<&Map<String, Value>> {
         self.object_schema(key)?
             .get("definitions")
@@ -402,11 +416,8 @@ mod tests {
                     );
                 }
                 SchemaBundleShape::Object => {
-                    let schema = bundle
-                        .schema_object_for_entry(entry)
-                        .unwrap_or_else(|| panic!("missing object schema: {}", entry.key));
                     assert_eq!(
-                        schema.get("type").and_then(serde_json::Value::as_str),
+                        bundle.object_schema_type_for_entry(entry),
                         Some("object"),
                         "expected object schema type for {}",
                         entry.key
