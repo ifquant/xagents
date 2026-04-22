@@ -1780,30 +1780,40 @@ mod tests {
         }
     }
 
+    fn parse_schema_bundle_output(output: &str) -> SchemaBundle {
+        serde_json::from_str(output).expect("valid schema bundle json")
+    }
+
+    fn schema_bundle_output_keys(output: &str) -> Vec<String> {
+        let value: serde_json::Value = serde_json::from_str(output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+        let mut keys: Vec<_> = object.keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    }
+
     #[test]
     fn schema_bundle_pretty_json_output_is_stable_json_object() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
-        let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
-        keys.sort_unstable();
 
         assert!(output.starts_with("{\n  \"execution_event\":"));
-        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
+        assert_eq!(
+            schema_bundle_output_keys(&output),
+            SCHEMA_BUNDLE_TOP_LEVEL_KEYS.map(str::to_string)
+        );
     }
 
     #[test]
     fn schema_bundle_pretty_json_exposes_all_top_level_schema_objects() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             assert!(
-                object
-                    .get(key)
+                parsed_bundle
+                    .schema(key)
                     .and_then(serde_json::Value::as_object)
                     .is_some(),
                 "missing schema bundle object key: {key}"
@@ -1815,11 +1825,10 @@ mod tests {
     fn schema_bundle_pretty_json_preserves_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let execution_event = object
-            .get("execution_event")
+        let execution_event = parsed_bundle
+            .schema("execution_event")
             .and_then(serde_json::Value::as_object)
             .expect("execution_event schema object");
         assert!(
@@ -1830,8 +1839,8 @@ mod tests {
         );
 
         for key in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
-            let schema = object
-                .get(key)
+            let schema = parsed_bundle
+                .object_schema(key)
                 .and_then(serde_json::Value::as_object)
                 .unwrap_or_else(|| panic!("missing schema bundle object key: {key}"));
             assert_eq!(
@@ -1846,11 +1855,10 @@ mod tests {
     fn schema_bundle_pretty_json_exposes_schema_object_properties() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let planner_context = object
-            .get("planner_context_packet")
+        let planner_context = parsed_bundle
+            .object_schema("planner_context_packet")
             .and_then(serde_json::Value::as_object)
             .expect("planner_context_packet schema object");
         assert_eq!(
@@ -1867,8 +1875,8 @@ mod tests {
         assert!(planner_context_properties.contains_key("control_plane_budget"));
         assert!(planner_context_properties.contains_key("dominant_resume_stop_reason"));
 
-        let session_compaction = object
-            .get("session_compaction")
+        let session_compaction = parsed_bundle
+            .object_schema("session_compaction")
             .and_then(serde_json::Value::as_object)
             .expect("session_compaction schema object");
         assert_eq!(
@@ -1890,11 +1898,10 @@ mod tests {
     fn schema_bundle_pretty_json_exposes_additional_schema_object_properties() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let tool_call = object
-            .get("tool_call")
+        let tool_call = parsed_bundle
+            .object_schema("tool_call")
             .and_then(serde_json::Value::as_object)
             .expect("tool_call schema object");
         assert_eq!(
@@ -1909,8 +1916,8 @@ mod tests {
         assert!(tool_call_properties.contains_key("tool_name"));
         assert!(tool_call_properties.contains_key("arguments"));
 
-        let tool_result = object
-            .get("tool_result")
+        let tool_result = parsed_bundle
+            .object_schema("tool_result")
             .and_then(serde_json::Value::as_object)
             .expect("tool_result schema object");
         assert_eq!(
@@ -1930,11 +1937,10 @@ mod tests {
     fn schema_bundle_pretty_json_exposes_tool_result_error_definition() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let tool_result = object
-            .get("tool_result")
+        let tool_result = parsed_bundle
+            .object_schema("tool_result")
             .and_then(serde_json::Value::as_object)
             .expect("tool_result schema object");
         let definitions = tool_result
@@ -1958,11 +1964,10 @@ mod tests {
     fn schema_bundle_pretty_json_exposes_tool_error_kind_enum_values() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let tool_result = object
-            .get("tool_result")
+        let tool_result = parsed_bundle
+            .object_schema("tool_result")
             .and_then(serde_json::Value::as_object)
             .expect("tool_result schema object");
         let definitions = tool_result
@@ -1996,11 +2001,10 @@ mod tests {
     fn schema_bundle_pretty_json_exposes_session_snapshot_properties() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let session_snapshot = object
-            .get("session_snapshot")
+        let session_snapshot = parsed_bundle
+            .object_schema("session_snapshot")
             .and_then(serde_json::Value::as_object)
             .expect("session_snapshot schema object");
         assert_eq!(
@@ -2023,11 +2027,10 @@ mod tests {
     fn schema_bundle_pretty_json_exposes_execution_event_variants() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let execution_event = object
-            .get("execution_event")
+        let execution_event = parsed_bundle
+            .schema("execution_event")
             .and_then(serde_json::Value::as_object)
             .expect("execution_event schema object");
         let variants = execution_event
@@ -2386,15 +2389,15 @@ mod tests {
     #[test]
     fn schema_command_output_preserves_schema_bundle_contract() {
         let output = schema_command_output().expect("schema command output");
-        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
+        let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
+        assert_eq!(
+            schema_bundle_output_keys(&output),
+            SCHEMA_BUNDLE_TOP_LEVEL_KEYS.map(str::to_string)
+        );
 
-        let execution_event = object
-            .get("execution_event")
+        let execution_event = parsed_bundle
+            .schema("execution_event")
             .and_then(serde_json::Value::as_object)
             .expect("execution_event schema object");
         assert!(

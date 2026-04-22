@@ -94,7 +94,10 @@ mod tests {
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
             assert!(
-                bundle.schema(key).and_then(serde_json::Value::as_object).is_some(),
+                bundle
+                    .schema(key)
+                    .and_then(serde_json::Value::as_object)
+                    .is_some(),
                 "bundle schema should serialize as object: {key}"
             );
         }
