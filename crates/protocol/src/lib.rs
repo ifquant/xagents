@@ -11,6 +11,14 @@ pub enum SchemaBundleShape {
     Object,
 }
 
+impl SchemaBundleShape {
+    pub fn entries(self) -> impl Iterator<Item = &'static SchemaBundleContractEntry> {
+        SchemaBundle::entries()
+            .iter()
+            .filter(move |entry| entry.shape == self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SchemaBundleKey {
     ExecutionEvent,
@@ -131,14 +139,6 @@ impl SchemaBundle {
     pub fn entry_named(key: &str) -> Option<&'static SchemaBundleContractEntry> {
         let key = SchemaBundleKey::from_str(key)?;
         Some(Self::entry(key))
-    }
-
-    pub fn entries_for_shape(
-        shape: SchemaBundleShape,
-    ) -> impl Iterator<Item = &'static SchemaBundleContractEntry> {
-        Self::entries()
-            .iter()
-            .filter(move |entry| entry.shape == shape)
     }
 
     #[must_use]
@@ -309,7 +309,7 @@ mod tests {
                 entry.key.as_str()
             );
         }
-        for entry in SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf) {
+        for entry in SchemaBundleShape::VariantOneOf.entries() {
             assert!(
                 bundle.variant_schema_for_entry(entry).is_some(),
                 "missing variant bundle schema: {}",
@@ -321,7 +321,7 @@ mod tests {
                 entry.key.as_str()
             );
         }
-        for entry in SchemaBundle::entries_for_shape(SchemaBundleShape::Object) {
+        for entry in SchemaBundleShape::Object.entries() {
             assert!(
                 bundle.object_schema_for_entry(entry).is_some(),
                 "missing object bundle schema: {}",
@@ -340,10 +340,8 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let variant_entries: Vec<_> =
-            SchemaBundle::entries_for_shape(SchemaBundleShape::VariantOneOf).collect();
-        let object_entries: Vec<_> =
-            SchemaBundle::entries_for_shape(SchemaBundleShape::Object).collect();
+        let variant_entries: Vec<_> = SchemaBundleShape::VariantOneOf.entries().collect();
+        let object_entries: Vec<_> = SchemaBundleShape::Object.entries().collect();
 
         assert_eq!(
             variant_entries,
