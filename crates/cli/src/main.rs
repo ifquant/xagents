@@ -1881,6 +1881,34 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_pretty_json_exposes_tool_result_error_definition() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        let tool_result = object
+            .get("tool_result")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_result schema object");
+        let definitions = tool_result
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool_result definitions");
+        let tool_error = definitions
+            .get("ToolError")
+            .and_then(serde_json::Value::as_object)
+            .expect("ToolError definition");
+        let tool_error_properties = tool_error
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("ToolError properties");
+
+        assert!(tool_error_properties.contains_key("kind"));
+        assert!(tool_error_properties.contains_key("message"));
+    }
+
+    #[test]
     fn schema_bundle_pretty_json_exposes_session_snapshot_properties() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
