@@ -65,6 +65,29 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_schema_exposes_all_exported_schema_properties() {
+        let schema = serde_json::to_value(schema_for!(SchemaBundle)).expect("schema bundle schema");
+        let properties = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("schema bundle schema properties");
+
+        for key in [
+            "execution_event",
+            "planner_context_packet",
+            "session_compaction",
+            "session_snapshot",
+            "tool_call",
+            "tool_result",
+        ] {
+            assert!(
+                properties.contains_key(key),
+                "missing schema bundle property: {key}"
+            );
+        }
+    }
+
+    #[test]
     fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
         let bundle = export_schema_bundle();
         let properties = bundle
