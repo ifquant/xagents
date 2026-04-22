@@ -1798,8 +1798,8 @@ mod tests {
         assert_eq!(
             schema_bundle_output_keys(&output),
             SchemaBundle::top_level_keys()
-                .iter()
-                .map(|key| (*key).to_string())
+                .into_iter()
+                .map(str::to_string)
                 .collect::<Vec<_>>()
         );
     }
@@ -2358,8 +2358,8 @@ mod tests {
         assert_eq!(
             schema_bundle_output_keys(&output),
             SchemaBundle::top_level_keys()
-                .iter()
-                .map(|key| (*key).to_string())
+                .into_iter()
+                .map(str::to_string)
                 .collect::<Vec<_>>()
         );
 

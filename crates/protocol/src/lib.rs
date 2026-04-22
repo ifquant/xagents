@@ -5,25 +5,6 @@ use xagents_core::{
     ExecutionEvent, PlannerContextPacket, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
 };
 
-pub const SCHEMA_BUNDLE_TOP_LEVEL_KEYS: [&str; 6] = [
-    "execution_event",
-    "planner_context_packet",
-    "session_compaction",
-    "session_snapshot",
-    "tool_call",
-    "tool_result",
-];
-
-pub const SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS: [&str; 1] = ["execution_event"];
-
-pub const SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS: [&str; 5] = [
-    "planner_context_packet",
-    "session_compaction",
-    "session_snapshot",
-    "tool_call",
-    "tool_result",
-];
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchemaBundleShape {
     VariantOneOf,
@@ -110,16 +91,15 @@ impl SchemaBundle {
     }
 
     #[must_use]
-    pub fn top_level_keys() -> &'static [&'static str] {
-        &SCHEMA_BUNDLE_TOP_LEVEL_KEYS
+    pub fn top_level_keys() -> Vec<&'static str> {
+        Self::entries().iter().map(|entry| entry.key).collect()
     }
 
     #[must_use]
-    pub fn keys_for_shape(shape: SchemaBundleShape) -> &'static [&'static str] {
-        match shape {
-            SchemaBundleShape::VariantOneOf => &SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS,
-            SchemaBundleShape::Object => &SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS,
-        }
+    pub fn keys_for_shape(shape: SchemaBundleShape) -> Vec<&'static str> {
+        Self::entries_for_shape(shape)
+            .map(|entry| entry.key)
+            .collect()
     }
 
     #[must_use]
@@ -509,7 +489,7 @@ mod tests {
             .and_then(serde_json::Value::as_object)
             .expect("schema bundle schema properties");
 
-        for &key in SchemaBundle::top_level_keys() {
+        for key in SchemaBundle::top_level_keys() {
             assert!(
                 properties.contains_key(key),
                 "missing schema bundle property: {key}"
