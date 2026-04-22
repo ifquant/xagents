@@ -96,6 +96,11 @@ impl SchemaBundle {
         Self::entries().iter().find(|entry| entry.key == key)
     }
 
+    #[must_use]
+    pub fn require_entry(key: &str) -> &'static SchemaBundleContractEntry {
+        Self::entry(key).unwrap_or_else(|| panic!("missing schema bundle entry: {key}"))
+    }
+
     pub fn entries_for_shape(
         shape: SchemaBundleShape,
     ) -> impl Iterator<Item = &'static SchemaBundleContractEntry> {
@@ -373,10 +378,8 @@ mod tests {
     #[test]
     fn schema_bundle_lookup_helpers_follow_top_level_contract() {
         let bundle = export_schema_bundle();
-        let planner_context =
-            SchemaBundle::entry("planner_context_packet").expect("planner_context_packet entry");
-        let execution_event =
-            SchemaBundle::entry("execution_event").expect("execution_event entry");
+        let planner_context = SchemaBundle::require_entry("planner_context_packet");
+        let execution_event = SchemaBundle::require_entry("execution_event");
 
         for entry in SchemaBundle::entries() {
             assert!(
@@ -447,6 +450,10 @@ mod tests {
             Some(SchemaBundleShape::Object)
         );
         assert_eq!(SchemaBundle::entry("missing_schema"), None);
+        assert_eq!(
+            SchemaBundle::require_entry("tool_result").shape,
+            SchemaBundleShape::Object
+        );
         assert_eq!(SchemaBundle::shape("missing_schema"), None);
     }
 
@@ -538,8 +545,7 @@ mod tests {
     #[test]
     fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
         let bundle = export_schema_bundle();
-        let planner_context =
-            SchemaBundle::entry("planner_context_packet").expect("planner_context_packet entry");
+        let planner_context = SchemaBundle::require_entry("planner_context_packet");
         let properties = bundle
             .object_schema_properties_for_entry(planner_context)
             .expect("planner context schema properties");
@@ -562,8 +568,7 @@ mod tests {
     #[test]
     fn session_compaction_schema_exposes_summary_and_memory_packet_fields() {
         let bundle = export_schema_bundle();
-        let session_compaction =
-            SchemaBundle::entry("session_compaction").expect("session_compaction entry");
+        let session_compaction = SchemaBundle::require_entry("session_compaction");
         let properties = bundle
             .object_schema_properties_for_entry(session_compaction)
             .expect("session compaction schema properties");
@@ -587,8 +592,7 @@ mod tests {
     #[test]
     fn session_snapshot_schema_exposes_resume_recovery_fields() {
         let bundle = export_schema_bundle();
-        let session_snapshot =
-            SchemaBundle::entry("session_snapshot").expect("session_snapshot entry");
+        let session_snapshot = SchemaBundle::require_entry("session_snapshot");
         let properties = bundle
             .object_schema_properties_for_entry(session_snapshot)
             .expect("session snapshot schema properties");
@@ -613,7 +617,7 @@ mod tests {
     #[test]
     fn tool_call_schema_exposes_invocation_fields() {
         let bundle = export_schema_bundle();
-        let tool_call = SchemaBundle::entry("tool_call").expect("tool_call entry");
+        let tool_call = SchemaBundle::require_entry("tool_call");
         let properties = bundle
             .object_schema_properties_for_entry(tool_call)
             .expect("tool call schema properties");
@@ -629,7 +633,7 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_result_fields() {
         let bundle = export_schema_bundle();
-        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
+        let tool_result = SchemaBundle::require_entry("tool_result");
         let properties = bundle
             .object_schema_properties_for_entry(tool_result)
             .expect("tool result schema properties");
@@ -645,7 +649,7 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_nested_error_fields() {
         let bundle = export_schema_bundle();
-        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
+        let tool_result = SchemaBundle::require_entry("tool_result");
         let error_schema = bundle
             .object_schema_definition_properties_for_entry(tool_result, "ToolError")
             .expect("tool result error schema properties");
@@ -661,7 +665,7 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_error_kind_enum_values() {
         let bundle = export_schema_bundle();
-        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
+        let tool_result = SchemaBundle::require_entry("tool_result");
         let error_kind_enum = bundle
             .object_schema_definition_enum_values_for_entry(tool_result, "ToolErrorKind")
             .expect("tool error kind enum");
@@ -686,8 +690,7 @@ mod tests {
     #[test]
     fn execution_event_schema_exposes_planning_and_tool_fields() {
         let bundle = export_schema_bundle();
-        let execution_event =
-            SchemaBundle::entry("execution_event").expect("execution_event entry");
+        let execution_event = SchemaBundle::require_entry("execution_event");
         for key in [
             "observation",
             "control_plane_budget",
