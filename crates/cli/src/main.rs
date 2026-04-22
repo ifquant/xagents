@@ -685,8 +685,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Schema => {
-            let bundle = export_schema_bundle();
-            println!("{}", schema_bundle_pretty_json(&bundle)?);
+            println!("{}", schema_command_output()?);
         }
     }
 
@@ -731,6 +730,11 @@ fn validate_profile_name(profile_name: &str) -> Result<()> {
 
 fn schema_bundle_pretty_json(bundle: &SchemaBundle) -> Result<String> {
     Ok(serde_json::to_string_pretty(bundle)?)
+}
+
+fn schema_command_output() -> Result<String> {
+    let bundle = export_schema_bundle();
+    schema_bundle_pretty_json(&bundle)
 }
 
 fn session_handle_lines(
@@ -2378,6 +2382,38 @@ mod tests {
         assert!(help.contains("schema"));
         assert!(help.contains("Print the pretty JSON schema bundle"));
         assert!(help.contains("execution, planner, tool, and session schemas"));
+    }
+
+    #[test]
+    fn schema_command_output_preserves_schema_bundle_contract() {
+        let output = schema_command_output().expect("schema command output");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        let object = value.as_object().expect("schema bundle object");
+
+        let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "execution_event",
+                "planner_context_packet",
+                "session_compaction",
+                "session_snapshot",
+                "tool_call",
+                "tool_result"
+            ]
+        );
+
+        let execution_event = object
+            .get("execution_event")
+            .and_then(serde_json::Value::as_object)
+            .expect("execution_event schema object");
+        assert!(
+            execution_event
+                .get("oneOf")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+        );
     }
 
     #[test]
