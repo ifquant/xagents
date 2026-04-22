@@ -2018,6 +2018,20 @@ mod tests {
         assert!(task_queue_properties.contains_key("queue_update_action"));
         assert!(task_queue_properties.contains_key("resume_confirmation_source"));
         assert!(task_queue_properties.contains_key("resume_stop_reason"));
+
+        let tool_call_completed_variant = variants.iter().find_map(|variant| {
+            variant
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|properties| properties.get("ToolCallCompleted"))
+                .and_then(serde_json::Value::as_object)
+        });
+        let tool_call_completed_properties = tool_call_completed_variant
+            .and_then(|variant| variant.get("properties"))
+            .and_then(serde_json::Value::as_object)
+            .expect("ToolCallCompleted properties");
+        assert!(tool_call_completed_properties.contains_key("call_id"));
+        assert!(tool_call_completed_properties.contains_key("result"));
     }
 
     #[test]
