@@ -1310,6 +1310,59 @@ mod tests {
     }
 
     #[test]
+    fn legacy_plan_control_metadata_defaults_optional_fields() {
+        let control: PlanControlMetadata = serde_json::from_value(serde_json::json!({
+            "kind": "ResumedHistoryConfirmationFollowUp"
+        }))
+        .expect("deserialize legacy plan control metadata");
+
+        assert_eq!(
+            control.kind,
+            PlanControlKind::ResumedHistoryConfirmationFollowUp
+        );
+        assert!(!control.frontloaded);
+        assert_eq!(control.follow_up_goal, None);
+        assert_eq!(control.delegation_result_kind, None);
+        assert_eq!(control.confirmation_source, None);
+        assert_eq!(control.status_answer_count, None);
+        assert_eq!(control.resume_stop_reason, None);
+    }
+
+    #[test]
+    fn legacy_planning_artifact_defaults_queue_update_action() {
+        let artifact: PlanningArtifact = serde_json::from_value(serde_json::json!({
+            "goal": "look up docs",
+            "queue": {
+                "steps": [{
+                    "id": "step-legacy-plan",
+                    "kind": "Knowledge",
+                    "instruction": "knowledge:docs",
+                    "status": "Planned",
+                    "delegatable": false
+                }]
+            },
+            "decision": {
+                "path": "Knowledge",
+                "instruction": "knowledge:docs",
+                "reason": "legacy planner output",
+                "confidence": 0.9,
+                "payload": {}
+            },
+            "done_condition": "queue exhausted",
+            "replan_reason": "legacy"
+        }))
+        .expect("deserialize legacy planning artifact");
+
+        assert_eq!(artifact.goal, "look up docs");
+        assert_eq!(artifact.queue.steps.len(), 1);
+        assert_eq!(artifact.queue_update_action, None);
+        assert_eq!(artifact.decision.path, PlannedExecutionPath::Knowledge);
+        assert_eq!(artifact.decision.control, None);
+        assert_eq!(artifact.done_condition, "queue exhausted");
+        assert_eq!(artifact.replan_reason, "legacy");
+    }
+
+    #[test]
     fn external_observation_request_round_trips() {
         let request = ExternalObservationRequest {
             kind: "tool".to_string(),
