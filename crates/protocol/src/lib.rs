@@ -30,6 +30,39 @@ pub enum SchemaBundleShape {
     Object,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SchemaBundleContractEntry {
+    pub key: &'static str,
+    pub shape: SchemaBundleShape,
+}
+
+pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 6] = [
+    SchemaBundleContractEntry {
+        key: "execution_event",
+        shape: SchemaBundleShape::VariantOneOf,
+    },
+    SchemaBundleContractEntry {
+        key: "planner_context_packet",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "session_compaction",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "session_snapshot",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "tool_call",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "tool_result",
+        shape: SchemaBundleShape::Object,
+    },
+];
+
 /// Top-level JSON schema bundle exported by the protocol layer.
 ///
 /// Current top-level members are:
@@ -54,6 +87,11 @@ pub struct SchemaBundle {
 
 impl SchemaBundle {
     #[must_use]
+    pub fn entries() -> &'static [SchemaBundleContractEntry] {
+        &SCHEMA_BUNDLE_CONTRACT
+    }
+
+    #[must_use]
     pub fn top_level_keys() -> &'static [&'static str] {
         &SCHEMA_BUNDLE_TOP_LEVEL_KEYS
     }
@@ -68,13 +106,10 @@ impl SchemaBundle {
 
     #[must_use]
     pub fn shape(key: &str) -> Option<SchemaBundleShape> {
-        if Self::keys_for_shape(SchemaBundleShape::VariantOneOf).contains(&key) {
-            Some(SchemaBundleShape::VariantOneOf)
-        } else if Self::keys_for_shape(SchemaBundleShape::Object).contains(&key) {
-            Some(SchemaBundleShape::Object)
-        } else {
-            None
-        }
+        Self::entries()
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.shape)
     }
 
     #[must_use]
@@ -156,14 +191,19 @@ mod tests {
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
-        for &key in SchemaBundle::top_level_keys() {
-            assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
+        for entry in SchemaBundle::entries() {
+            assert!(
+                bundle.schema(entry.key).is_some(),
+                "missing bundle schema: {}",
+                entry.key
+            );
             assert!(
                 bundle
-                    .schema(key)
+                    .schema(entry.key)
                     .and_then(serde_json::Value::as_object)
                     .is_some(),
-                "bundle schema should serialize as object: {key}"
+                "bundle schema should serialize as object: {}",
+                entry.key
             );
         }
     }
@@ -172,8 +212,12 @@ mod tests {
     fn schema_bundle_lookup_helpers_follow_top_level_contract() {
         let bundle = export_schema_bundle();
 
-        for &key in SchemaBundle::top_level_keys() {
-            assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
+        for entry in SchemaBundle::entries() {
+            assert!(
+                bundle.schema(entry.key).is_some(),
+                "missing bundle schema: {}",
+                entry.key
+            );
         }
         for &key in SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf) {
             assert!(
@@ -203,17 +247,24 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let mut variant_keys = Vec::new();
-        let mut object_keys = Vec::new();
+        let variant_keys: Vec<_> = SchemaBundle::entries()
+            .iter()
+            .filter(|entry| entry.shape == SchemaBundleShape::VariantOneOf)
+            .map(|entry| entry.key)
+            .collect();
+        let object_keys: Vec<_> = SchemaBundle::entries()
+            .iter()
+            .filter(|entry| entry.shape == SchemaBundleShape::Object)
+            .map(|entry| entry.key)
+            .collect();
 
-        for &key in SchemaBundle::top_level_keys() {
-            match SchemaBundle::shape(key) {
-                Some(SchemaBundleShape::VariantOneOf) => variant_keys.push(key),
-                Some(SchemaBundleShape::Object) => object_keys.push(key),
-                None => panic!("missing schema shape for {key}"),
-            }
-        }
-
+        assert_eq!(
+            SchemaBundle::entries()
+                .iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>(),
+            SchemaBundle::top_level_keys()
+        );
         assert_eq!(
             variant_keys,
             SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf)
@@ -228,25 +279,26 @@ mod tests {
     #[test]
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
-        for &key in SchemaBundle::top_level_keys() {
-            match SchemaBundle::shape(key) {
-                Some(SchemaBundleShape::VariantOneOf) => {
+        for entry in SchemaBundle::entries() {
+            match entry.shape {
+                SchemaBundleShape::VariantOneOf => {
                     assert!(
-                        bundle.variant_schema_variants(key).is_some(),
-                        "expected oneOf schema shape for {key}"
+                        bundle.variant_schema_variants(entry.key).is_some(),
+                        "expected oneOf schema shape for {}",
+                        entry.key
                     );
                 }
-                Some(SchemaBundleShape::Object) => {
+                SchemaBundleShape::Object => {
                     let schema = bundle
-                        .object_schema(key)
-                        .unwrap_or_else(|| panic!("missing object schema: {key}"));
+                        .object_schema(entry.key)
+                        .unwrap_or_else(|| panic!("missing object schema: {}", entry.key));
                     assert_eq!(
                         schema.get("type").and_then(serde_json::Value::as_str),
                         Some("object"),
-                        "expected object schema type for {key}"
+                        "expected object schema type for {}",
+                        entry.key
                     );
                 }
-                None => panic!("missing schema shape for {key}"),
             }
         }
     }
