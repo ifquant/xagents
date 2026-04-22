@@ -359,10 +359,11 @@ mod tests {
                 entry.key
             );
         }
-        for &key in SchemaBundle::keys_for_shape(SchemaBundleShape::Object) {
+        for entry in SchemaBundle::entries_for_shape(SchemaBundleShape::Object) {
             assert!(
-                bundle.object_schema(key).is_some(),
-                "missing object bundle schema: {key}"
+                bundle.object_schema_for_entry(entry).is_some(),
+                "missing object bundle schema: {}",
+                entry.key
             );
         }
         assert!(

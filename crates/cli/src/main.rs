@@ -1849,14 +1849,8 @@ mod tests {
                     );
                 }
                 SchemaBundleShape::Object => {
-                    let schema =
-                        parsed_bundle
-                            .schema_object_for_entry(entry)
-                            .unwrap_or_else(|| {
-                                panic!("missing object schema bundle object key: {}", entry.key)
-                            });
                     assert_eq!(
-                        schema.get("type").and_then(serde_json::Value::as_str),
+                        parsed_bundle.object_schema_type_for_entry(entry),
                         Some("object"),
                         "expected object schema type for {}",
                         entry.key
