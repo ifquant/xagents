@@ -43,19 +43,6 @@ impl SchemaBundleKey {
     }
 
     #[must_use]
-    pub fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "execution_event" => Some(Self::ExecutionEvent),
-            "planner_context_packet" => Some(Self::PlannerContextPacket),
-            "session_compaction" => Some(Self::SessionCompaction),
-            "session_snapshot" => Some(Self::SessionSnapshot),
-            "tool_call" => Some(Self::ToolCall),
-            "tool_result" => Some(Self::ToolResult),
-            _ => None,
-        }
-    }
-
-    #[must_use]
     pub const fn entry(self) -> SchemaBundleContractEntry {
         match self {
             Self::ExecutionEvent => SchemaBundleContractEntry::EXECUTION_EVENT,
@@ -129,8 +116,15 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn named(key: &str) -> Option<Self> {
-        let key = SchemaBundleKey::from_str(key)?;
-        Some(key.entry())
+        match key {
+            "execution_event" => Some(Self::EXECUTION_EVENT),
+            "planner_context_packet" => Some(Self::PLANNER_CONTEXT_PACKET),
+            "session_compaction" => Some(Self::SESSION_COMPACTION),
+            "session_snapshot" => Some(Self::SESSION_SNAPSHOT),
+            "tool_call" => Some(Self::TOOL_CALL),
+            "tool_result" => Some(Self::TOOL_RESULT),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -372,6 +366,34 @@ mod tests {
         assert_eq!(
             SchemaBundleKey::ToolResult.shape(),
             SchemaBundleShape::Object
+        );
+    }
+
+    #[test]
+    fn schema_bundle_entry_named_returns_contract_entry_constants() {
+        assert_eq!(
+            SchemaBundleContractEntry::named("execution_event"),
+            Some(SchemaBundleContractEntry::EXECUTION_EVENT)
+        );
+        assert_eq!(
+            SchemaBundleContractEntry::named("planner_context_packet"),
+            Some(SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET)
+        );
+        assert_eq!(
+            SchemaBundleContractEntry::named("session_compaction"),
+            Some(SchemaBundleContractEntry::SESSION_COMPACTION)
+        );
+        assert_eq!(
+            SchemaBundleContractEntry::named("session_snapshot"),
+            Some(SchemaBundleContractEntry::SESSION_SNAPSHOT)
+        );
+        assert_eq!(
+            SchemaBundleContractEntry::named("tool_call"),
+            Some(SchemaBundleContractEntry::TOOL_CALL)
+        );
+        assert_eq!(
+            SchemaBundleContractEntry::named("tool_result"),
+            Some(SchemaBundleContractEntry::TOOL_RESULT)
         );
     }
 
