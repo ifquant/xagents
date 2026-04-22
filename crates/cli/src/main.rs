@@ -7,10 +7,7 @@ use xagents_core::{
     AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
     ResumeProvenance, ResumeStopReason, SessionId,
 };
-use xagents_protocol::{
-    SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS, SCHEMA_BUNDLE_TOP_LEVEL_KEYS,
-    SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS, SchemaBundle, SchemaBundleShape, export_schema_bundle,
-};
+use xagents_protocol::{SchemaBundle, SchemaBundleShape, export_schema_bundle};
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
@@ -1800,7 +1797,10 @@ mod tests {
         assert!(output.starts_with("{\n  \"execution_event\":"));
         assert_eq!(
             schema_bundle_output_keys(&output),
-            SCHEMA_BUNDLE_TOP_LEVEL_KEYS.map(str::to_string)
+            SchemaBundle::top_level_keys()
+                .iter()
+                .map(|key| (*key).to_string())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1810,7 +1810,7 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+        for key in SchemaBundle::top_level_keys() {
             match SchemaBundle::shape(key) {
                 Some(SchemaBundleShape::VariantOneOf) => assert!(
                     parsed_bundle
@@ -1837,7 +1837,7 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+        for key in SchemaBundle::top_level_keys() {
             match SchemaBundle::shape(key) {
                 Some(SchemaBundleShape::VariantOneOf) => {
                     let schema = parsed_bundle
@@ -2378,7 +2378,10 @@ mod tests {
             .join("README.md");
         let readme = std::fs::read_to_string(readme_path).expect("readme");
 
-        for needle in SCHEMA_BUNDLE_TOP_LEVEL_KEYS.map(|key| format!("`{key}`")) {
+        for needle in SchemaBundle::top_level_keys()
+            .iter()
+            .map(|key| format!("`{key}`"))
+        {
             assert!(
                 readme.contains(&needle),
                 "README schema section missing {needle}"
@@ -2386,7 +2389,10 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
-        for needle in SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS.map(|key| format!("`{key}`")) {
+        for needle in SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf)
+            .iter()
+            .map(|key| format!("`{key}`"))
+        {
             assert!(
                 readme.contains(&needle),
                 "README variant-shape section missing {needle}"
@@ -2394,7 +2400,10 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
-        for needle in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.map(|key| format!("`{key}`")) {
+        for needle in SchemaBundle::keys_for_shape(SchemaBundleShape::Object)
+            .iter()
+            .map(|key| format!("`{key}`"))
+        {
             assert!(
                 readme.contains(&needle),
                 "README object-shape section missing {needle}"
@@ -2409,7 +2418,10 @@ mod tests {
 
         assert_eq!(
             schema_bundle_output_keys(&output),
-            SCHEMA_BUNDLE_TOP_LEVEL_KEYS.map(str::to_string)
+            SchemaBundle::top_level_keys()
+                .iter()
+                .map(|key| (*key).to_string())
+                .collect::<Vec<_>>()
         );
 
         let execution_event = parsed_bundle

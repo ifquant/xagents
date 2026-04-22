@@ -54,10 +54,23 @@ pub struct SchemaBundle {
 
 impl SchemaBundle {
     #[must_use]
+    pub fn top_level_keys() -> &'static [&'static str] {
+        &SCHEMA_BUNDLE_TOP_LEVEL_KEYS
+    }
+
+    #[must_use]
+    pub fn keys_for_shape(shape: SchemaBundleShape) -> &'static [&'static str] {
+        match shape {
+            SchemaBundleShape::VariantOneOf => &SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS,
+            SchemaBundleShape::Object => &SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS,
+        }
+    }
+
+    #[must_use]
     pub fn shape(key: &str) -> Option<SchemaBundleShape> {
-        if SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS.contains(&key) {
+        if Self::keys_for_shape(SchemaBundleShape::VariantOneOf).contains(&key) {
             Some(SchemaBundleShape::VariantOneOf)
-        } else if SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.contains(&key) {
+        } else if Self::keys_for_shape(SchemaBundleShape::Object).contains(&key) {
             Some(SchemaBundleShape::Object)
         } else {
             None
@@ -143,7 +156,7 @@ mod tests {
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
-        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+        for &key in SchemaBundle::top_level_keys() {
             assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
             assert!(
                 bundle
@@ -159,10 +172,10 @@ mod tests {
     fn schema_bundle_lookup_helpers_follow_top_level_contract() {
         let bundle = export_schema_bundle();
 
-        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+        for &key in SchemaBundle::top_level_keys() {
             assert!(bundle.schema(key).is_some(), "missing bundle schema: {key}");
         }
-        for key in SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS {
+        for &key in SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf) {
             assert!(
                 bundle.variant_schema(key).is_some(),
                 "missing variant bundle schema: {key}"
@@ -172,7 +185,7 @@ mod tests {
                 "missing variant schema variants: {key}"
             );
         }
-        for key in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
+        for &key in SchemaBundle::keys_for_shape(SchemaBundleShape::Object) {
             assert!(
                 bundle.object_schema(key).is_some(),
                 "missing object bundle schema: {key}"
@@ -193,7 +206,7 @@ mod tests {
         let mut variant_keys = Vec::new();
         let mut object_keys = Vec::new();
 
-        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+        for &key in SchemaBundle::top_level_keys() {
             match SchemaBundle::shape(key) {
                 Some(SchemaBundleShape::VariantOneOf) => variant_keys.push(key),
                 Some(SchemaBundleShape::Object) => object_keys.push(key),
@@ -201,15 +214,21 @@ mod tests {
             }
         }
 
-        assert_eq!(variant_keys, SCHEMA_BUNDLE_VARIANT_SCHEMA_KEYS);
-        assert_eq!(object_keys, SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS);
+        assert_eq!(
+            variant_keys,
+            SchemaBundle::keys_for_shape(SchemaBundleShape::VariantOneOf)
+        );
+        assert_eq!(
+            object_keys,
+            SchemaBundle::keys_for_shape(SchemaBundleShape::Object)
+        );
         assert_eq!(SchemaBundle::shape("missing_schema"), None);
     }
 
     #[test]
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
-        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+        for &key in SchemaBundle::top_level_keys() {
             match SchemaBundle::shape(key) {
                 Some(SchemaBundleShape::VariantOneOf) => {
                     assert!(
@@ -240,7 +259,7 @@ mod tests {
         let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
         keys.sort_unstable();
 
-        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
+        assert_eq!(keys, SchemaBundle::top_level_keys());
     }
 
     #[test]
@@ -251,7 +270,7 @@ mod tests {
             .and_then(serde_json::Value::as_object)
             .expect("schema bundle schema properties");
 
-        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+        for &key in SchemaBundle::top_level_keys() {
             assert!(
                 properties.contains_key(key),
                 "missing schema bundle property: {key}"
@@ -269,7 +288,7 @@ mod tests {
         let mut keys: Vec<_> = properties.keys().map(String::as_str).collect();
         keys.sort_unstable();
 
-        assert_eq!(keys, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
+        assert_eq!(keys, SchemaBundle::top_level_keys());
     }
 
     #[test]
@@ -285,7 +304,7 @@ mod tests {
             .collect();
         values.sort_unstable();
 
-        assert_eq!(values, SCHEMA_BUNDLE_TOP_LEVEL_KEYS);
+        assert_eq!(values, SchemaBundle::top_level_keys());
     }
 
     #[test]
