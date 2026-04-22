@@ -2050,55 +2050,37 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let execution_event = parsed_bundle
-            .variant_schema("execution_event")
-            .and_then(serde_json::Value::as_object)
-            .expect("execution_event schema object");
-        let variants = execution_event
-            .get("oneOf")
-            .and_then(serde_json::Value::as_array)
+        assert!(
+            parsed_bundle
+                .variant_schema("execution_event")
+                .and_then(serde_json::Value::as_object)
+                .is_some(),
+            "execution_event schema object"
+        );
+        let variants = parsed_bundle
+            .variant_schema_variants("execution_event")
             .expect("execution_event oneOf variants");
+        assert!(
+            !variants.is_empty(),
+            "execution_event should expose variants"
+        );
 
-        let coordinator_observation_variant = variants.iter().find_map(|variant| {
-            variant
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|properties| properties.get("CoordinatorObservationRecorded"))
-                .and_then(serde_json::Value::as_object)
-        });
-        let coordinator_observation_properties = coordinator_observation_variant
-            .and_then(|variant| variant.get("properties"))
-            .and_then(serde_json::Value::as_object)
+        let coordinator_observation_properties = parsed_bundle
+            .variant_schema_properties("execution_event", "CoordinatorObservationRecorded")
             .expect("CoordinatorObservationRecorded properties");
         assert!(coordinator_observation_properties.contains_key("observation"));
         assert!(coordinator_observation_properties.contains_key("control_plane_budget"));
         assert!(coordinator_observation_properties.contains_key("non_consuming_resumed"));
 
-        let task_queue_variant = variants.iter().find_map(|variant| {
-            variant
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|properties| properties.get("TaskQueueRecorded"))
-                .and_then(serde_json::Value::as_object)
-        });
-        let task_queue_properties = task_queue_variant
-            .and_then(|variant| variant.get("properties"))
-            .and_then(serde_json::Value::as_object)
+        let task_queue_properties = parsed_bundle
+            .variant_schema_properties("execution_event", "TaskQueueRecorded")
             .expect("TaskQueueRecorded properties");
         assert!(task_queue_properties.contains_key("queue_update_action"));
         assert!(task_queue_properties.contains_key("resume_confirmation_source"));
         assert!(task_queue_properties.contains_key("resume_stop_reason"));
 
-        let tool_call_completed_variant = variants.iter().find_map(|variant| {
-            variant
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|properties| properties.get("ToolCallCompleted"))
-                .and_then(serde_json::Value::as_object)
-        });
-        let tool_call_completed_properties = tool_call_completed_variant
-            .and_then(|variant| variant.get("properties"))
-            .and_then(serde_json::Value::as_object)
+        let tool_call_completed_properties = parsed_bundle
+            .variant_schema_properties("execution_event", "ToolCallCompleted")
             .expect("ToolCallCompleted properties");
         assert!(tool_call_completed_properties.contains_key("call_id"));
         assert!(tool_call_completed_properties.contains_key("result"));

@@ -1,6 +1,6 @@
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use xagents_core::{
     ExecutionEvent, PlannerContextPacket, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
 };
@@ -87,6 +87,32 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn variant_schema_variants(&self, key: &str) -> Option<&[Value]> {
+        self.variant_schema(key)?
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn variant_schema_properties(
+        &self,
+        key: &str,
+        variant_name: &str,
+    ) -> Option<&Map<String, Value>> {
+        self.variant_schema_variants(key)?
+            .iter()
+            .find_map(|variant| {
+                variant
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|properties| properties.get(variant_name))
+                    .and_then(|inner| inner.get("properties"))
+                    .and_then(serde_json::Value::as_object)
+            })
+    }
+
+    #[must_use]
     pub fn object_schema(&self, key: &str) -> Option<&Value> {
         (Self::shape(key) == Some(SchemaBundleShape::Object))
             .then(|| self.schema(key))
@@ -141,6 +167,10 @@ mod tests {
                 bundle.variant_schema(key).is_some(),
                 "missing variant bundle schema: {key}"
             );
+            assert!(
+                bundle.variant_schema_variants(key).is_some(),
+                "missing variant schema variants: {key}"
+            );
         }
         for key in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
             assert!(
@@ -148,6 +178,11 @@ mod tests {
                 "missing object bundle schema: {key}"
             );
         }
+        assert!(
+            bundle
+                .variant_schema_variants("planner_context_packet")
+                .is_none()
+        );
         assert!(bundle.variant_schema("planner_context_packet").is_none());
         assert!(bundle.object_schema("execution_event").is_none());
         assert!(bundle.schema("missing_schema").is_none());
@@ -177,14 +212,8 @@ mod tests {
         for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             match SchemaBundle::shape(key) {
                 Some(SchemaBundleShape::VariantOneOf) => {
-                    let schema = bundle
-                        .variant_schema(key)
-                        .unwrap_or_else(|| panic!("missing variant schema: {key}"));
                     assert!(
-                        schema
-                            .get("oneOf")
-                            .and_then(serde_json::Value::as_array)
-                            .is_some(),
+                        bundle.variant_schema_variants(key).is_some(),
                         "expected oneOf schema shape for {key}"
                     );
                 }
@@ -424,34 +453,15 @@ mod tests {
     #[test]
     fn execution_event_schema_exposes_planning_and_tool_fields() {
         let bundle = export_schema_bundle();
-        let variants = bundle
-            .variant_schema("execution_event")
-            .expect("execution_event schema")
-            .get("oneOf")
-            .and_then(serde_json::Value::as_array)
-            .expect("execution event schema variants");
-
-        let variant_properties = |variant_name: &str| {
-            variants
-                .iter()
-                .find_map(|variant| {
-                    variant
-                        .get("properties")
-                        .and_then(serde_json::Value::as_object)
-                        .and_then(|properties| properties.get(variant_name))
-                        .and_then(|inner| inner.get("properties"))
-                        .and_then(serde_json::Value::as_object)
-                })
-                .unwrap_or_else(|| panic!("missing execution event variant schema: {variant_name}"))
-        };
-
         for key in [
             "observation",
             "control_plane_budget",
             "non_consuming_resumed",
         ] {
             assert!(
-                variant_properties("CoordinatorObservationRecorded").contains_key(key),
+                bundle
+                    .variant_schema_properties("execution_event", "CoordinatorObservationRecorded")
+                    .is_some_and(|properties| properties.contains_key(key)),
                 "missing CoordinatorObservationRecorded schema key: {key}"
             );
         }
@@ -462,14 +472,18 @@ mod tests {
             "resume_stop_reason",
         ] {
             assert!(
-                variant_properties("TaskQueueRecorded").contains_key(key),
+                bundle
+                    .variant_schema_properties("execution_event", "TaskQueueRecorded")
+                    .is_some_and(|properties| properties.contains_key(key)),
                 "missing TaskQueueRecorded schema key: {key}"
             );
         }
 
         for key in ["call_id", "result"] {
             assert!(
-                variant_properties("ToolCallCompleted").contains_key(key),
+                bundle
+                    .variant_schema_properties("execution_event", "ToolCallCompleted")
+                    .is_some_and(|properties| properties.contains_key(key)),
                 "missing ToolCallCompleted schema key: {key}"
             );
         }
