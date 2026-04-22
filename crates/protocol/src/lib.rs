@@ -142,6 +142,25 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn schema_object_for_entry(
+        &self,
+        entry: &SchemaBundleContractEntry,
+    ) -> Option<&Map<String, Value>> {
+        self.schema_for_entry(entry)
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
+    pub fn variant_schema_variants_for_entry(
+        &self,
+        entry: &SchemaBundleContractEntry,
+    ) -> Option<&[Value]> {
+        (entry.shape == SchemaBundleShape::VariantOneOf)
+            .then(|| self.variant_schema_variants(entry.key))
+            .flatten()
+    }
+
+    #[must_use]
     pub fn schema(&self, key: &str) -> Option<&Value> {
         match Self::shape(key)? {
             SchemaBundleShape::VariantOneOf => Some(&self.execution_event),
@@ -227,10 +246,7 @@ mod tests {
                 entry.key
             );
             assert!(
-                bundle
-                    .schema_for_entry(entry)
-                    .and_then(serde_json::Value::as_object)
-                    .is_some(),
+                bundle.schema_object_for_entry(entry).is_some(),
                 "bundle schema should serialize as object: {}",
                 entry.key
             );
@@ -317,19 +333,19 @@ mod tests {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => {
                     assert!(
-                        bundle.variant_schema_for_entry(entry).is_some(),
+                        bundle.schema_object_for_entry(entry).is_some(),
                         "missing variant schema for {}",
                         entry.key
                     );
                     assert!(
-                        bundle.variant_schema_variants(entry.key).is_some(),
+                        bundle.variant_schema_variants_for_entry(entry).is_some(),
                         "expected oneOf schema shape for {}",
                         entry.key
                     );
                 }
                 SchemaBundleShape::Object => {
                     let schema = bundle
-                        .object_schema_for_entry(entry)
+                        .schema_object_for_entry(entry)
                         .unwrap_or_else(|| panic!("missing object schema: {}", entry.key));
                     assert_eq!(
                         schema.get("type").and_then(serde_json::Value::as_str),
