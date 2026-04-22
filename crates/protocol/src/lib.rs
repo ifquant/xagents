@@ -87,4 +87,29 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn session_compaction_schema_exposes_summary_and_memory_packet_fields() {
+        let bundle = export_schema_bundle();
+        let properties = bundle
+            .session_compaction
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("session compaction schema properties");
+
+        for key in [
+            "session_id",
+            "seq",
+            "source_event_count",
+            "active_events_from_seq",
+            "turns_compacted",
+            "summary",
+            "memory_packet",
+        ] {
+            assert!(
+                properties.contains_key(key),
+                "missing session compaction schema key: {key}"
+            );
+        }
+    }
 }
