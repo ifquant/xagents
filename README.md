@@ -181,6 +181,7 @@ cargo run -p xagents-cli -- schema
 当前 bundle 顶层包含：
 
 - `execution_event`
+- `planner_context_packet`
 - `tool_call`
 - `tool_result`
 - `session_snapshot`

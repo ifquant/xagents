@@ -1,11 +1,14 @@
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use xagents_core::{ExecutionEvent, SessionCompaction, SessionSnapshot, ToolCall, ToolResult};
+use xagents_core::{
+    ExecutionEvent, PlannerContextPacket, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaBundle {
     pub execution_event: Value,
+    pub planner_context_packet: Value,
     pub tool_call: Value,
     pub tool_result: Value,
     pub session_snapshot: Value,
@@ -16,6 +19,8 @@ pub struct SchemaBundle {
 pub fn export_schema_bundle() -> SchemaBundle {
     SchemaBundle {
         execution_event: serde_json::to_value(schema_for!(ExecutionEvent)).expect("schema"),
+        planner_context_packet: serde_json::to_value(schema_for!(PlannerContextPacket))
+            .expect("schema"),
         tool_call: serde_json::to_value(schema_for!(ToolCall)).expect("schema"),
         tool_result: serde_json::to_value(schema_for!(ToolResult)).expect("schema"),
         session_snapshot: serde_json::to_value(schema_for!(SessionSnapshot)).expect("schema"),
@@ -31,6 +36,7 @@ mod tests {
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
         assert!(bundle.execution_event.is_object());
+        assert!(bundle.planner_context_packet.is_object());
         assert!(bundle.tool_call.is_object());
         assert!(bundle.tool_result.is_object());
         assert!(bundle.session_snapshot.is_object());
@@ -49,6 +55,7 @@ mod tests {
             keys,
             vec![
                 "execution_event",
+                "planner_context_packet",
                 "session_compaction",
                 "session_snapshot",
                 "tool_call",
