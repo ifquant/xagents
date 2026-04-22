@@ -3102,6 +3102,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_accepts_legacy_stop_task_queue_without_stop_reason() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let trace_id = PlanningTraceId("trace-legacy-stop-queue".to_string());
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&serde_json::json!({
+                    "TaskQueueRecorded": {
+                        "trace_id": trace_id,
+                        "turn_index": 4,
+                        "preplanned": false,
+                        "queue_update_action": "Stop",
+                        "queue": { "steps": [] },
+                        "goal": "finish resumed flow",
+                        "done_condition": "stop immediately",
+                        "replan_reason": "legacy stop queue artifact"
+                    }
+                }))
+                .expect("legacy stop task queue event json")
+            ),
+        )
+        .await
+        .expect("write legacy event");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events.len(), 1);
+        let ExecutionEvent::TaskQueueRecorded {
+            queue_update_action,
+            resume_provenance,
+            resume_confirmation_source,
+            plan_control_kind,
+            resume_stop_reason,
+            ..
+        } = &resumed.events[0]
+        else {
+            panic!("expected task queue event");
+        };
+        assert_eq!(*queue_update_action, QueueUpdateAction::Stop);
+        assert_eq!(*resume_provenance, None);
+        assert_eq!(*resume_confirmation_source, None);
+        assert_eq!(*plan_control_kind, None);
+        assert_eq!(*resume_stop_reason, None);
+
+        let trace = resumed.planning_trace(&trace_id).expect("trace");
+        let nodes = trace.nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::Plan);
+        assert!(nodes[0].summary.contains("resume_stop_reason=None"));
+        assert!(nodes[0].summary.contains("stop_outcome=none"));
+
+        let summary = PlanningTraceSummary::from_trace(&trace);
+        assert_eq!(summary.resume_provenance, None);
+        assert_eq!(summary.resume_confirmation_source, None);
+        assert_eq!(summary.plan_control_kind, None);
+        assert_eq!(summary.resume_stop_reason, None);
+        assert_eq!(summary.outcome, None);
+        assert_eq!(summary.event_count, 1);
+    }
+
+    #[tokio::test]
     async fn file_session_store_rejects_path_traversal_session_ids() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
