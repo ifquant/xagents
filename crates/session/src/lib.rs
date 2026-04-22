@@ -2797,6 +2797,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_accepts_legacy_coordinator_planned_without_non_consuming_resumed() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&serde_json::json!({
+                    "CoordinatorPlanned": {
+                        "trace_id": null,
+                        "task_step_id": null,
+                        "turn_index": 3,
+                        "preplanned": true,
+                        "next_actor": "Worker",
+                        "instruction": "resume work",
+                        "reason": "legacy event"
+                    }
+                }))
+                .expect("legacy coordinator planned json")
+            ),
+        )
+        .await
+        .expect("write legacy event");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events.len(), 1);
+        let ExecutionEvent::CoordinatorPlanned {
+            non_consuming_resumed,
+            ..
+        } = &resumed.events[0]
+        else {
+            panic!("expected coordinator planned event");
+        };
+        assert!(!non_consuming_resumed);
+
+        let (_, event_name, summary) = describe_trace_event(&resumed.events[0]);
+        assert_eq!(event_name, "CoordinatorPlanned");
+        assert!(summary.contains("non_consuming_resumed=false"));
+        assert!(summary.contains("instruction=resume work"));
+    }
+
+    #[tokio::test]
     async fn file_session_store_rejects_path_traversal_session_ids() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
