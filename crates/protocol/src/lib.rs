@@ -210,6 +210,17 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn object_schema_definition_for_entry(
+        &self,
+        entry: &SchemaBundleContractEntry,
+        definition: &str,
+    ) -> Option<&Map<String, Value>> {
+        self.object_schema_definitions(entry.key)?
+            .get(definition)
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
     pub fn object_schema_definition_properties(
         &self,
         key: &str,
@@ -221,12 +232,35 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn object_schema_definition_properties_for_entry(
+        &self,
+        entry: &SchemaBundleContractEntry,
+        definition: &str,
+    ) -> Option<&Map<String, Value>> {
+        self.object_schema_definition_for_entry(entry, definition)?
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
     pub fn object_schema_definition_enum_values(
         &self,
         key: &str,
         definition: &str,
     ) -> Option<&[Value]> {
         self.object_schema_definition(key, definition)?
+            .get("enum")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn object_schema_definition_enum_values_for_entry(
+        &self,
+        entry: &SchemaBundleContractEntry,
+        definition: &str,
+    ) -> Option<&[Value]> {
+        self.object_schema_definition_for_entry(entry, definition)?
             .get("enum")
             .and_then(serde_json::Value::as_array)
             .map(Vec::as_slice)
@@ -607,8 +641,9 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_nested_error_fields() {
         let bundle = export_schema_bundle();
+        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
         let error_schema = bundle
-            .object_schema_definition_properties("tool_result", "ToolError")
+            .object_schema_definition_properties_for_entry(tool_result, "ToolError")
             .expect("tool result error schema properties");
 
         for key in ["kind", "message"] {
@@ -622,8 +657,9 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_error_kind_enum_values() {
         let bundle = export_schema_bundle();
+        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
         let error_kind_enum = bundle
-            .object_schema_definition_enum_values("tool_result", "ToolErrorKind")
+            .object_schema_definition_enum_values_for_entry(tool_result, "ToolErrorKind")
             .expect("tool error kind enum");
         let values: Vec<_> = error_kind_enum
             .iter()

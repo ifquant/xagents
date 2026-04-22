@@ -1929,9 +1929,10 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
+        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
 
         let tool_error_properties = parsed_bundle
-            .object_schema_definition_properties("tool_result", "ToolError")
+            .object_schema_definition_properties_for_entry(tool_result, "ToolError")
             .expect("ToolError properties");
 
         assert!(tool_error_properties.contains_key("kind"));
@@ -1943,9 +1944,10 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
+        let tool_result = SchemaBundle::entry("tool_result").expect("tool_result entry");
 
         let tool_error_kind_enum = parsed_bundle
-            .object_schema_definition_enum_values("tool_result", "ToolErrorKind")
+            .object_schema_definition_enum_values_for_entry(tool_result, "ToolErrorKind")
             .expect("ToolErrorKind enum");
         let values: Vec<_> = tool_error_kind_enum
             .iter()
