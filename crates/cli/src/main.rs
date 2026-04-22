@@ -220,7 +220,7 @@ enum Commands {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Print the JSON schema bundle to stdout.
+    /// Print the pretty JSON schema bundle with execution, planner, tool, and session schemas.
     Schema,
 }
 
