@@ -1814,7 +1814,7 @@ mod tests {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => assert!(
                     parsed_bundle
-                        .variant_schema(entry.key)
+                        .variant_schema_for_entry(entry)
                         .and_then(serde_json::Value::as_object)
                         .is_some(),
                     "missing variant schema bundle object key: {}",
@@ -1822,7 +1822,7 @@ mod tests {
                 ),
                 SchemaBundleShape::Object => assert!(
                     parsed_bundle
-                        .object_schema(entry.key)
+                        .object_schema_for_entry(entry)
                         .and_then(serde_json::Value::as_object)
                         .is_some(),
                     "missing object schema bundle object key: {}",
@@ -1842,7 +1842,7 @@ mod tests {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => {
                     let schema = parsed_bundle
-                        .variant_schema(entry.key)
+                        .variant_schema_for_entry(entry)
                         .and_then(serde_json::Value::as_object)
                         .unwrap_or_else(|| {
                             panic!("missing variant schema bundle object key: {}", entry.key)
@@ -1858,7 +1858,7 @@ mod tests {
                 }
                 SchemaBundleShape::Object => {
                     let schema = parsed_bundle
-                        .object_schema(entry.key)
+                        .object_schema_for_entry(entry)
                         .and_then(serde_json::Value::as_object)
                         .unwrap_or_else(|| {
                             panic!("missing object schema bundle object key: {}", entry.key)
