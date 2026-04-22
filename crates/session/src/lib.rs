@@ -2934,6 +2934,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_accepts_legacy_planner_decision_without_control_metadata() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let trace_id = PlanningTraceId("trace-legacy-plan".to_string());
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&serde_json::json!({
+                    "PlannerDecisionRecorded": {
+                        "trace_id": trace_id,
+                        "turn_index": 2,
+                        "preplanned": false,
+                        "consumed_planner_round": true,
+                        "request": "look up docs",
+                        "planning_artifact": {
+                            "goal": "look up docs",
+                            "queue": {
+                                "steps": [{
+                                    "id": "step-legacy-plan",
+                                    "kind": "Knowledge",
+                                    "instruction": "knowledge:docs",
+                                    "status": "Planned",
+                                    "delegatable": false
+                                }]
+                            },
+                            "decision": {
+                                "path": "Knowledge",
+                                "instruction": "knowledge:docs",
+                                "reason": "legacy planner output",
+                                "confidence": 0.9,
+                                "payload": {}
+                            },
+                            "done_condition": "queue exhausted",
+                            "replan_reason": "legacy"
+                        },
+                        "decision": {
+                            "path": "Knowledge",
+                            "instruction": "knowledge:docs",
+                            "reason": "legacy planner output",
+                            "confidence": 0.9,
+                            "payload": {}
+                        },
+                        "control_plane_budget": {
+                            "remaining_planner_rounds": 5,
+                            "remaining_critic_reviews": 1,
+                            "planner_timeout_secs": 5,
+                            "critic_timeout_secs": 3
+                        }
+                    }
+                }))
+                .expect("legacy planner decision event json")
+            ),
+        )
+        .await
+        .expect("write legacy event");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events.len(), 1);
+        let ExecutionEvent::PlannerDecisionRecorded {
+            non_consuming_resumed,
+            decision,
+            planning_artifact,
+            ..
+        } = &resumed.events[0]
+        else {
+            panic!("expected planner decision event");
+        };
+        assert!(!non_consuming_resumed);
+        assert_eq!(decision.control, None);
+        assert_eq!(planning_artifact.queue_update_action, None);
+
+        let (_, event_name, summary) = describe_trace_event(&resumed.events[0]);
+        assert_eq!(event_name, "PlannerDecisionRecorded");
+        assert!(summary.contains("control=none"));
+        assert!(summary.contains("non_consuming_resumed=false"));
+
+        let trace = resumed.planning_trace(&trace_id).expect("trace");
+        let summary = PlanningTraceSummary::from_trace(&trace);
+        assert_eq!(summary.path, Some(PlannedExecutionPath::Knowledge));
+        assert_eq!(summary.plan_control_kind, None);
+        assert_eq!(summary.non_consuming_resumed_count, 0);
+        assert_eq!(summary.planner_rounds_consumed, 1);
+    }
+
+    #[tokio::test]
     async fn file_session_store_rejects_path_traversal_session_ids() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
