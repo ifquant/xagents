@@ -105,20 +105,20 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        Some(self.key.schema(bundle))
+    pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
+        self.key.schema(bundle)
     }
 
     #[must_use]
-    pub fn schema_object<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Map<String, Value>> {
-        self.schema(bundle).and_then(serde_json::Value::as_object)
+    pub fn schema_object<'a>(self, bundle: &'a SchemaBundle) -> &'a Map<String, Value> {
+        self.schema(bundle)
+            .as_object()
+            .expect("schema bundle entry should serialize as object")
     }
 
     #[must_use]
     pub fn variant_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        (self.shape == SchemaBundleShape::VariantOneOf)
-            .then(|| self.schema(bundle))
-            .flatten()
+        (self.shape == SchemaBundleShape::VariantOneOf).then_some(self.schema(bundle))
     }
 
     #[must_use]
@@ -149,9 +149,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn object_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        (self.shape == SchemaBundleShape::Object)
-            .then(|| self.schema(bundle))
-            .flatten()
+        (self.shape == SchemaBundleShape::Object).then_some(self.schema(bundle))
     }
 
     #[must_use]
@@ -283,16 +281,8 @@ mod tests {
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
         for entry in SchemaBundleContractEntry::all() {
-            assert!(
-                entry.schema(&bundle).is_some(),
-                "missing bundle schema: {}",
-                entry.key_str()
-            );
-            assert!(
-                entry.schema_object(&bundle).is_some(),
-                "bundle schema should serialize as object: {}",
-                entry.key_str()
-            );
+            let _ = entry.schema(&bundle);
+            let _ = entry.schema_object(&bundle);
         }
     }
 
@@ -303,11 +293,7 @@ mod tests {
         let execution_event = SchemaBundleKey::ExecutionEvent.entry();
 
         for entry in SchemaBundleContractEntry::all() {
-            assert!(
-                entry.schema(&bundle).is_some(),
-                "missing bundle schema: {}",
-                entry.key_str()
-            );
+            let _ = entry.schema(&bundle);
         }
         for entry in SchemaBundleShape::VariantOneOf.entries() {
             assert!(
@@ -371,11 +357,7 @@ mod tests {
         for entry in SchemaBundleContractEntry::all() {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => {
-                    assert!(
-                        entry.schema_object(&bundle).is_some(),
-                        "missing variant schema for {}",
-                        entry.key_str()
-                    );
+                    let _ = entry.schema_object(&bundle);
                     assert!(
                         entry.variant_schema_variants(&bundle).is_some(),
                         "expected oneOf schema shape for {}",
