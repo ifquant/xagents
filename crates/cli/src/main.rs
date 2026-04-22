@@ -9,7 +9,7 @@ use xagents_core::{
 };
 use xagents_protocol::{
     SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS, SCHEMA_BUNDLE_TOP_LEVEL_KEYS, SchemaBundle,
-    export_schema_bundle,
+    SchemaBundleShape, export_schema_bundle,
 };
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -1827,27 +1827,30 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let execution_event = parsed_bundle
-            .schema("execution_event")
-            .and_then(serde_json::Value::as_object)
-            .expect("execution_event schema object");
-        assert!(
-            execution_event
-                .get("oneOf")
-                .and_then(serde_json::Value::as_array)
-                .is_some()
-        );
-
-        for key in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
+        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             let schema = parsed_bundle
-                .object_schema(key)
+                .schema(key)
                 .and_then(serde_json::Value::as_object)
                 .unwrap_or_else(|| panic!("missing schema bundle object key: {key}"));
-            assert_eq!(
-                schema.get("type").and_then(serde_json::Value::as_str),
-                Some("object"),
-                "expected object schema type for {key}"
-            );
+            match SchemaBundle::shape(key) {
+                Some(SchemaBundleShape::VariantOneOf) => {
+                    assert!(
+                        schema
+                            .get("oneOf")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some(),
+                        "expected oneOf schema shape for {key}"
+                    );
+                }
+                Some(SchemaBundleShape::Object) => {
+                    assert_eq!(
+                        schema.get("type").and_then(serde_json::Value::as_str),
+                        Some("object"),
+                        "expected object schema type for {key}"
+                    );
+                }
+                None => panic!("missing schema shape for {key}"),
+            }
         }
     }
 

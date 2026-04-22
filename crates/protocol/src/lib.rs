@@ -22,6 +22,12 @@ pub const SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS: [&str; 5] = [
     "tool_result",
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchemaBundleShape {
+    VariantOneOf,
+    Object,
+}
+
 /// Top-level JSON schema bundle exported by the protocol layer.
 ///
 /// Current top-level members are:
@@ -46,25 +52,38 @@ pub struct SchemaBundle {
 
 impl SchemaBundle {
     #[must_use]
-    pub fn schema(&self, key: &str) -> Option<&Value> {
+    pub fn shape(key: &str) -> Option<SchemaBundleShape> {
         match key {
-            "execution_event" => Some(&self.execution_event),
-            "planner_context_packet" => Some(&self.planner_context_packet),
-            "tool_call" => Some(&self.tool_call),
-            "tool_result" => Some(&self.tool_result),
-            "session_snapshot" => Some(&self.session_snapshot),
-            "session_compaction" => Some(&self.session_compaction),
+            "execution_event" => Some(SchemaBundleShape::VariantOneOf),
+            "planner_context_packet"
+            | "tool_call"
+            | "tool_result"
+            | "session_snapshot"
+            | "session_compaction" => Some(SchemaBundleShape::Object),
             _ => None,
         }
     }
 
     #[must_use]
-    pub fn object_schema(&self, key: &str) -> Option<&Value> {
-        if SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.contains(&key) {
-            self.schema(key)
-        } else {
-            None
+    pub fn schema(&self, key: &str) -> Option<&Value> {
+        match Self::shape(key)? {
+            SchemaBundleShape::VariantOneOf => Some(&self.execution_event),
+            SchemaBundleShape::Object => match key {
+                "planner_context_packet" => Some(&self.planner_context_packet),
+                "tool_call" => Some(&self.tool_call),
+                "tool_result" => Some(&self.tool_result),
+                "session_snapshot" => Some(&self.session_snapshot),
+                "session_compaction" => Some(&self.session_compaction),
+                _ => None,
+            },
         }
+    }
+
+    #[must_use]
+    pub fn object_schema(&self, key: &str) -> Option<&Value> {
+        (Self::shape(key) == Some(SchemaBundleShape::Object))
+            .then(|| self.schema(key))
+            .flatten()
     }
 }
 
@@ -121,25 +140,47 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_shape_contract_matches_top_level_keys() {
+        let mut object_keys = Vec::new();
+
+        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
+            match SchemaBundle::shape(key) {
+                Some(SchemaBundleShape::VariantOneOf) => assert_eq!(key, "execution_event"),
+                Some(SchemaBundleShape::Object) => object_keys.push(key),
+                None => panic!("missing schema shape for {key}"),
+            }
+        }
+
+        assert_eq!(object_keys, SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS);
+        assert_eq!(SchemaBundle::shape("missing_schema"), None);
+    }
+
+    #[test]
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
-        assert!(
-            bundle
-                .execution_event
-                .get("oneOf")
-                .and_then(serde_json::Value::as_array)
-                .is_some()
-        );
-
-        for name in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS {
+        for key in SCHEMA_BUNDLE_TOP_LEVEL_KEYS {
             let schema = bundle
-                .object_schema(name)
-                .unwrap_or_else(|| panic!("missing object schema: {name}"));
-            assert_eq!(
-                schema.get("type").and_then(serde_json::Value::as_str),
-                Some("object"),
-                "expected object schema type for {name}"
-            );
+                .schema(key)
+                .unwrap_or_else(|| panic!("missing bundle schema: {key}"));
+            match SchemaBundle::shape(key) {
+                Some(SchemaBundleShape::VariantOneOf) => {
+                    assert!(
+                        schema
+                            .get("oneOf")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some(),
+                        "expected oneOf schema shape for {key}"
+                    );
+                }
+                Some(SchemaBundleShape::Object) => {
+                    assert_eq!(
+                        schema.get("type").and_then(serde_json::Value::as_str),
+                        Some("object"),
+                        "expected object schema type for {key}"
+                    );
+                }
+                None => panic!("missing schema shape for {key}"),
+            }
         }
     }
 
