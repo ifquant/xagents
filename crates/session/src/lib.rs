@@ -2844,6 +2844,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_accepts_legacy_resumed_input_observation_without_typed_fields() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let trace_id = PlanningTraceId("trace-legacy".to_string());
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&serde_json::json!({
+                    "CoordinatorObservationRecorded": {
+                        "trace_id": trace_id,
+                        "task_step_id": null,
+                        "turn_index": 4,
+                        "preplanned": false,
+                        "observation": {
+                            "ResumedInput": {
+                                "memory_present": true,
+                                "active_event_count": 2,
+                                "prior_turns_completed": 1
+                            }
+                        },
+                        "control_plane_budget": {
+                            "remaining_planner_rounds": 5,
+                            "remaining_critic_reviews": 1,
+                            "planner_timeout_secs": 5,
+                            "critic_timeout_secs": 3
+                        }
+                    }
+                }))
+                .expect("legacy resumed input event json")
+            ),
+        )
+        .await
+        .expect("write legacy event");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events.len(), 1);
+        let ExecutionEvent::CoordinatorObservationRecorded {
+            observation,
+            non_consuming_resumed,
+            ..
+        } = &resumed.events[0]
+        else {
+            panic!("expected coordinator observation event");
+        };
+        assert!(!non_consuming_resumed);
+        let PlannerObservation::ResumedInput {
+            status_answer_count,
+            resume_provenance_history,
+            resume_confirmation_source_history,
+            plan_control_kind_history,
+            dominant_resume_confirmation_pattern,
+            dominant_resume_stop_reason,
+            resumed_append_state,
+            ..
+        } = observation
+        else {
+            panic!("expected resumed input observation");
+        };
+        assert_eq!(*status_answer_count, 0);
+        assert!(resume_provenance_history.is_empty());
+        assert!(resume_confirmation_source_history.is_empty());
+        assert!(plan_control_kind_history.is_empty());
+        assert_eq!(*dominant_resume_confirmation_pattern, None);
+        assert_eq!(*dominant_resume_stop_reason, None);
+        assert_eq!(
+            *resumed_append_state,
+            xagents_core::ResumedAppendState::None
+        );
+
+        let description = describe_planner_observation(observation);
+        assert!(description.contains("status_answers=0"));
+        assert!(description.contains("resume_history=0"));
+        assert!(description.contains("confirmation_history=0"));
+        assert!(description.contains("control_history=0"));
+        assert!(description.contains("dominant_resume_stop_reason=none"));
+
+        let trace = resumed.planning_trace(&trace_id).expect("trace");
+        let summary = PlanningTraceSummary::from_trace(&trace);
+        assert_eq!(summary.non_consuming_resumed_count, 0);
+        assert_eq!(summary.status_answer_count, 0);
+        assert_eq!(summary.dominant_resume_stop_reason, None);
+    }
+
+    #[tokio::test]
     async fn file_session_store_rejects_path_traversal_session_ids() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
