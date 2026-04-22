@@ -1801,7 +1801,7 @@ mod tests {
             schema_bundle_output_keys(&output),
             SchemaBundleContractEntry::all()
                 .iter()
-                .map(|entry| entry.key.as_str().to_string())
+                .map(|entry| entry.key_str().to_string())
                 .collect::<Vec<_>>()
         );
     }
@@ -2305,7 +2305,7 @@ mod tests {
 
         for needle in SchemaBundleContractEntry::all()
             .iter()
-            .map(|entry| format!("`{}`", entry.key.as_str()))
+            .map(|entry| format!("`{}`", entry.key_str()))
         {
             assert!(
                 readme.contains(&needle),
@@ -2316,7 +2316,7 @@ mod tests {
         assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
         for needle in SchemaBundleShape::VariantOneOf
             .entries()
-            .map(|entry| format!("`{}`", entry.key.as_str()))
+            .map(|entry| format!("`{}`", entry.key_str()))
         {
             assert!(
                 readme.contains(&needle),
@@ -2327,7 +2327,7 @@ mod tests {
         assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
         for needle in SchemaBundleShape::Object
             .entries()
-            .map(|entry| format!("`{}`", entry.key.as_str()))
+            .map(|entry| format!("`{}`", entry.key_str()))
         {
             assert!(
                 readme.contains(&needle),
@@ -2345,7 +2345,7 @@ mod tests {
             schema_bundle_output_keys(&output),
             SchemaBundleContractEntry::all()
                 .iter()
-                .map(|entry| entry.key.as_str().to_string())
+                .map(|entry| entry.key_str().to_string())
                 .collect::<Vec<_>>()
         );
 

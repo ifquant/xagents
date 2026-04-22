@@ -412,7 +412,7 @@ mod tests {
             keys,
             SchemaBundleContractEntry::all()
                 .iter()
-                .map(|entry| entry.key.as_str())
+                .map(|entry| entry.key_str())
                 .collect::<Vec<_>>()
         );
     }
@@ -427,7 +427,7 @@ mod tests {
 
         for key in SchemaBundleContractEntry::all()
             .iter()
-            .map(|entry| entry.key.as_str())
+            .map(|entry| entry.key_str())
         {
             assert!(
                 properties.contains_key(key),
@@ -450,7 +450,7 @@ mod tests {
             keys,
             SchemaBundleContractEntry::all()
                 .iter()
-                .map(|entry| entry.key.as_str())
+                .map(|entry| entry.key_str())
                 .collect::<Vec<_>>()
         );
     }
@@ -472,7 +472,7 @@ mod tests {
             values,
             SchemaBundleContractEntry::all()
                 .iter()
-                .map(|entry| entry.key.as_str())
+                .map(|entry| entry.key_str())
                 .collect::<Vec<_>>()
         );
     }
