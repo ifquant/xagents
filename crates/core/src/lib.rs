@@ -1343,6 +1343,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_plan_decision_defaults_control_metadata() {
+        let decision: PlanDecision = serde_json::from_value(serde_json::json!({
+            "path": "Knowledge",
+            "instruction": "knowledge:docs",
+            "reason": "legacy planner output",
+            "confidence": 0.9,
+            "payload": {}
+        }))
+        .expect("deserialize legacy plan decision");
+
+        assert_eq!(decision.path, PlannedExecutionPath::Knowledge);
+        assert_eq!(decision.instruction.as_deref(), Some("knowledge:docs"));
+        assert_eq!(decision.reason, "legacy planner output");
+        assert_eq!(decision.confidence, 0.9);
+        assert_eq!(decision.control, None);
+        assert_eq!(decision.payload, serde_json::json!({}));
+    }
+
+    #[test]
     fn legacy_plan_control_metadata_defaults_optional_fields() {
         let control: PlanControlMetadata = serde_json::from_value(serde_json::json!({
             "kind": "ResumedHistoryConfirmationFollowUp"
