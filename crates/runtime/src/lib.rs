@@ -5519,10 +5519,13 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Mutex;
     use tempfile::tempdir;
+    use tokio::fs;
     use xagents_brains::{
         ActionProvider, BrainRegistry, KnowledgeProvider, ModelProvider, NullBrainProvider,
     };
-    use xagents_core::{ExecutionState, PlanControlKindHistoryEntry, PlanControlMetadata};
+    use xagents_core::{
+        ExecutionState, PlanControlKindHistoryEntry, PlanControlMetadata, ResumedAppendState,
+    };
     use xagents_session::FileSessionStore;
     use xagents_tools::BasicToolExecutor;
 
@@ -11612,6 +11615,94 @@ mod tests {
         assert!(planner_prompt.contains("trace_id="));
         assert!(planner_prompt.contains("action=Some(Replace)"));
         assert!(planner_prompt.contains("preplanned=Some(false)"));
+    }
+
+    #[tokio::test]
+    async fn resume_context_accepts_legacy_compaction_with_nested_legacy_memory_packet() {
+        let dir = tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let store = Arc::new(FileSessionStore::new(&state_dir));
+        let runtime = AgentRuntime::new(
+            store.clone(),
+            Arc::new(BasicToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        );
+
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "continue old state".to_string(),
+                },
+            )
+            .await
+            .expect("append");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id,
+                seq: 1,
+                turns_completed: 1,
+                last_compaction_seq: Some(1),
+                state: ExecutionState::Running,
+                final_output: None,
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
+
+        let compaction_dir = state_dir.join("compactions").join(session_id.0.as_str());
+        fs::create_dir_all(&compaction_dir)
+            .await
+            .expect("compaction dir");
+        fs::write(
+            compaction_dir.join("00000000000000000001.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "session_id": session_id,
+                "seq": 1,
+                "source_event_count": 1,
+                "active_events_from_seq": 1,
+                "turns_compacted": 1,
+                "summary": "legacy summary",
+                "memory_packet": {
+                    "session_goal": "inspect workspace",
+                    "completed_steps": ["search workspace"],
+                    "open_steps": ["summarize findings"],
+                    "important_outputs": ["planner file found"]
+                }
+            }))
+            .expect("legacy compaction json"),
+        )
+        .await
+        .expect("write legacy compaction");
+
+        let context = runtime
+            .resume_context(&session_id)
+            .await
+            .expect("resume context");
+        let packet = context.memory_packet.as_ref().expect("memory packet");
+
+        assert_eq!(context.summary.as_deref(), Some("legacy summary"));
+        assert_eq!(packet.session_goal.as_deref(), Some("inspect workspace"));
+        assert_eq!(packet.completed_steps, vec!["search workspace"]);
+        assert_eq!(packet.open_steps, vec!["summarize findings"]);
+        assert_eq!(packet.important_outputs, vec!["planner file found"]);
+        assert_eq!(packet.status_answer_count, 0);
+        assert_eq!(packet.resumed_append_state, ResumedAppendState::None);
+        assert!(packet.resume_provenance_history.is_empty());
+        assert!(packet.resume_confirmation_source_history.is_empty());
+        assert!(packet.plan_control_kind_history.is_empty());
+        assert_eq!(packet.dominant_resume_confirmation_pattern, None);
+        assert_eq!(packet.dominant_resume_stop_reason, None);
+
+        let planner_prompt = context.planner_prompt_for("continue");
+        assert!(planner_prompt.contains("\"session_goal\":\"inspect workspace\""));
+        assert!(planner_prompt.contains("summary: legacy summary"));
     }
 
     #[tokio::test]
