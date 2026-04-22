@@ -1882,9 +1882,8 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("object")
         );
-        let planner_context_properties = planner_context
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+        let planner_context_properties = parsed_bundle
+            .object_schema_properties("planner_context_packet")
             .expect("planner_context_packet properties");
         assert!(planner_context_properties.contains_key("memory_packet"));
         assert!(planner_context_properties.contains_key("control_plane_budget"));
@@ -1900,9 +1899,8 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("object")
         );
-        let session_compaction_properties = session_compaction
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+        let session_compaction_properties = parsed_bundle
+            .object_schema_properties("session_compaction")
             .expect("session_compaction properties");
         assert!(session_compaction_properties.contains_key("summary"));
         assert!(session_compaction_properties.contains_key("memory_packet"));
@@ -1923,9 +1921,8 @@ mod tests {
             tool_call.get("type").and_then(serde_json::Value::as_str),
             Some("object")
         );
-        let tool_call_properties = tool_call
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+        let tool_call_properties = parsed_bundle
+            .object_schema_properties("tool_call")
             .expect("tool_call properties");
         assert!(tool_call_properties.contains_key("id"));
         assert!(tool_call_properties.contains_key("tool_name"));
@@ -1939,9 +1936,8 @@ mod tests {
             tool_result.get("type").and_then(serde_json::Value::as_str),
             Some("object")
         );
-        let tool_result_properties = tool_result
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+        let tool_result_properties = parsed_bundle
+            .object_schema_properties("tool_result")
             .expect("tool_result properties");
         assert!(tool_result_properties.contains_key("success"));
         assert!(tool_result_properties.contains_key("output"));
@@ -1954,13 +1950,8 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let tool_result = parsed_bundle
-            .object_schema("tool_result")
-            .and_then(serde_json::Value::as_object)
-            .expect("tool_result schema object");
-        let definitions = tool_result
-            .get("definitions")
-            .and_then(serde_json::Value::as_object)
+        let definitions = parsed_bundle
+            .object_schema_definitions("tool_result")
             .expect("tool_result definitions");
         let tool_error = definitions
             .get("ToolError")
@@ -1981,13 +1972,8 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        let tool_result = parsed_bundle
-            .object_schema("tool_result")
-            .and_then(serde_json::Value::as_object)
-            .expect("tool_result schema object");
-        let definitions = tool_result
-            .get("definitions")
-            .and_then(serde_json::Value::as_object)
+        let definitions = parsed_bundle
+            .object_schema_definitions("tool_result")
             .expect("tool_result definitions");
         let tool_error_kind_enum = definitions
             .get("ToolErrorKind")

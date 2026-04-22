@@ -161,6 +161,30 @@ impl SchemaBundle {
     }
 
     #[must_use]
+    pub fn object_schema_properties(&self, key: &str) -> Option<&Map<String, Value>> {
+        self.object_schema(key)?
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
+    pub fn object_schema_properties_for_entry(
+        &self,
+        entry: &SchemaBundleContractEntry,
+    ) -> Option<&Map<String, Value>> {
+        self.object_schema_for_entry(entry)?
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
+    pub fn object_schema_definitions(&self, key: &str) -> Option<&Map<String, Value>> {
+        self.object_schema(key)?
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
     pub fn schema(&self, key: &str) -> Option<&Value> {
         match Self::shape(key)? {
             SchemaBundleShape::VariantOneOf => Some(&self.execution_event),
@@ -418,9 +442,7 @@ mod tests {
     fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
         let bundle = export_schema_bundle();
         let properties = bundle
-            .planner_context_packet
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+            .object_schema_properties("planner_context_packet")
             .expect("planner context schema properties");
 
         for key in [
@@ -442,9 +464,7 @@ mod tests {
     fn session_compaction_schema_exposes_summary_and_memory_packet_fields() {
         let bundle = export_schema_bundle();
         let properties = bundle
-            .session_compaction
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+            .object_schema_properties("session_compaction")
             .expect("session compaction schema properties");
 
         for key in [
@@ -467,9 +487,7 @@ mod tests {
     fn session_snapshot_schema_exposes_resume_recovery_fields() {
         let bundle = export_schema_bundle();
         let properties = bundle
-            .session_snapshot
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+            .object_schema_properties("session_snapshot")
             .expect("session snapshot schema properties");
 
         for key in [
@@ -493,9 +511,7 @@ mod tests {
     fn tool_call_schema_exposes_invocation_fields() {
         let bundle = export_schema_bundle();
         let properties = bundle
-            .tool_call
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+            .object_schema_properties("tool_call")
             .expect("tool call schema properties");
 
         for key in ["id", "tool_name", "arguments", "requested_by"] {
@@ -510,9 +526,7 @@ mod tests {
     fn tool_result_schema_exposes_result_fields() {
         let bundle = export_schema_bundle();
         let properties = bundle
-            .tool_result
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
+            .object_schema_properties("tool_result")
             .expect("tool result schema properties");
 
         for key in ["success", "output", "error"] {
@@ -527,9 +541,7 @@ mod tests {
     fn tool_result_schema_exposes_nested_error_fields() {
         let bundle = export_schema_bundle();
         let definitions = bundle
-            .tool_result
-            .get("definitions")
-            .and_then(serde_json::Value::as_object)
+            .object_schema_definitions("tool_result")
             .expect("tool result schema definitions");
         let error_schema = definitions
             .get("ToolError")
@@ -549,9 +561,7 @@ mod tests {
     fn tool_result_schema_exposes_error_kind_enum_values() {
         let bundle = export_schema_bundle();
         let definitions = bundle
-            .tool_result
-            .get("definitions")
-            .and_then(serde_json::Value::as_object)
+            .object_schema_definitions("tool_result")
             .expect("tool result schema definitions");
         let error_kind_enum = definitions
             .get("ToolErrorKind")
