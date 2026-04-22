@@ -1234,6 +1234,39 @@ mod tests {
     }
 
     #[test]
+    fn legacy_agent_profile_defaults_new_control_plane_and_brain_fields() {
+        let profile: AgentProfile = serde_json::from_value(serde_json::json!({
+            "name": "legacy-coding",
+            "role_policy": ["Coordinator", "Worker", "Critic"],
+            "sub_agent_policy": {
+                "worker_spawn_strategy": "ToolCalls",
+                "critic_review_mode": "OnFailure",
+                "max_children_per_task": 2
+            },
+            "planner_router_binding": "model-backed",
+            "tool_allowlist": ["shell", "filesystem", "search"],
+            "brain_bindings": ["model.stub"],
+            "budget": {
+                "max_tool_calls": 4,
+                "max_steps": 12,
+                "max_spawn_depth": 1
+            },
+            "timeout_secs": 5,
+            "result_schema": "text/plain",
+            "permission_policy": {
+                "allowlist": ["filesystem", "search"],
+                "auto_allow": true
+            }
+        }))
+        .expect("deserialize legacy agent profile");
+
+        assert_eq!(profile.name, "legacy-coding");
+        assert_eq!(profile.control_plane_policy, ControlPlanePolicy::default());
+        assert_eq!(profile.planner_brain_binding, None);
+        assert_eq!(profile.critic_brain_binding, None);
+    }
+
+    #[test]
     fn checked_in_coding_profile_matches_constructor() {
         let profile: AgentProfile =
             serde_json::from_str(include_str!("../../../profiles/coding-default.json"))
