@@ -2738,6 +2738,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_accepts_legacy_tool_failure_observation_without_typed_fields() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let events_path = store.events_path(&session_id).expect("events path");
+        FileSessionStore::ensure_parent(&events_path)
+            .await
+            .expect("events parent");
+        fs::write(
+            &events_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&serde_json::json!({
+                    "CoordinatorObservationRecorded": {
+                        "trace_id": null,
+                        "task_step_id": null,
+                        "turn_index": 1,
+                        "preplanned": false,
+                        "observation": {
+                            "ToolFailure": {
+                                "originating_request": "shell:false",
+                                "failure_kind": "tool",
+                                "error_message": "legacy shell failure"
+                            }
+                        },
+                        "control_plane_budget": {
+                            "remaining_planner_rounds": 5,
+                            "remaining_critic_reviews": 1,
+                            "planner_timeout_secs": 5,
+                            "critic_timeout_secs": 3
+                        }
+                    }
+                }))
+                .expect("legacy tool failure event json")
+            ),
+        )
+        .await
+        .expect("write legacy event");
+
+        let resumed = store.resume(&session_id).await.expect("resume");
+        assert_eq!(resumed.events.len(), 1);
+        let ExecutionEvent::CoordinatorObservationRecorded { observation, .. } = &resumed.events[0]
+        else {
+            panic!("expected coordinator observation event");
+        };
+        let PlannerObservation::ToolFailure(failure) = observation else {
+            panic!("expected tool failure observation");
+        };
+        assert_eq!(failure.tool_name, None);
+        assert_eq!(failure.error_kind, None);
+
+        let description = describe_planner_observation(observation);
+        assert!(description.contains("tool_failure kind=tool"));
+        assert!(description.contains("tool=none"));
+        assert!(description.contains("error_kind=none"));
+        assert!(description.contains("request=shell:false"));
+    }
+
+    #[tokio::test]
     async fn file_session_store_rejects_path_traversal_session_ids() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
