@@ -59,6 +59,30 @@ mod tests {
     }
 
     #[test]
+    fn schema_bundle_exposes_expected_top_level_schema_shapes() {
+        let bundle = export_schema_bundle();
+        assert!(bundle
+            .execution_event
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .is_some());
+
+        for (name, schema) in [
+            ("planner_context_packet", &bundle.planner_context_packet),
+            ("tool_call", &bundle.tool_call),
+            ("tool_result", &bundle.tool_result),
+            ("session_snapshot", &bundle.session_snapshot),
+            ("session_compaction", &bundle.session_compaction),
+        ] {
+            assert_eq!(
+                schema.get("type").and_then(serde_json::Value::as_str),
+                Some("object"),
+                "expected object schema type for {name}"
+            );
+        }
+    }
+
+    #[test]
     fn schema_bundle_serializes_expected_top_level_keys() {
         let bundle = export_schema_bundle();
         let value = serde_json::to_value(bundle).expect("schema bundle serializes");
