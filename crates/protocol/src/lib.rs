@@ -155,4 +155,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn tool_result_schema_exposes_result_fields() {
+        let bundle = export_schema_bundle();
+        let properties = bundle
+            .tool_result
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool result schema properties");
+
+        for key in ["success", "output", "error"] {
+            assert!(
+                properties.contains_key(key),
+                "missing tool result schema key: {key}"
+            );
+        }
+    }
 }
