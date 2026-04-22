@@ -96,13 +96,6 @@ impl SchemaBundle {
     }
 
     #[must_use]
-    pub fn keys_for_shape(shape: SchemaBundleShape) -> Vec<&'static str> {
-        Self::entries_for_shape(shape)
-            .map(|entry| entry.key)
-            .collect()
-    }
-
-    #[must_use]
     pub fn shape(key: &str) -> Option<SchemaBundleShape> {
         Self::entry(key).map(|entry| entry.shape)
     }
