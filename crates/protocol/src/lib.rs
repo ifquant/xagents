@@ -373,6 +373,10 @@ mod tests {
     #[test]
     fn schema_bundle_lookup_helpers_follow_top_level_contract() {
         let bundle = export_schema_bundle();
+        let planner_context =
+            SchemaBundle::entry("planner_context_packet").expect("planner_context_packet entry");
+        let execution_event =
+            SchemaBundle::entry("execution_event").expect("execution_event entry");
 
         for entry in SchemaBundle::entries() {
             assert!(
@@ -402,11 +406,11 @@ mod tests {
         }
         assert!(
             bundle
-                .variant_schema_variants("planner_context_packet")
+                .variant_schema_variants_for_entry(planner_context)
                 .is_none()
         );
-        assert!(bundle.variant_schema("planner_context_packet").is_none());
-        assert!(bundle.object_schema("execution_event").is_none());
+        assert!(bundle.variant_schema_for_entry(planner_context).is_none());
+        assert!(bundle.object_schema_for_entry(execution_event).is_none());
         assert!(bundle.schema("missing_schema").is_none());
     }
 
