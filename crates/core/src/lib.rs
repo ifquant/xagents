@@ -1829,6 +1829,56 @@ mod tests {
     }
 
     #[test]
+    fn legacy_planner_context_packet_defaults_nested_memory_packet_fields() {
+        let packet: PlannerContextPacket = serde_json::from_value(serde_json::json!({
+            "request": "inspect workspace",
+            "originating_request": null,
+            "observation": "InitialInput",
+            "memory_packet": {
+                "session_goal": "inspect workspace",
+                "completed_steps": ["search workspace"],
+                "open_steps": ["summarize findings"],
+                "important_outputs": ["planner file found"]
+            },
+            "remaining_steps": 8,
+            "remaining_tool_calls": 3,
+            "timeout_secs": 5,
+            "critic_review_mode": "OnFailure",
+            "control_plane_budget": {
+                "remaining_planner_rounds": 7,
+                "remaining_critic_reviews": 1,
+                "planner_timeout_secs": 5,
+                "critic_timeout_secs": 3
+            }
+        }))
+        .expect("deserialize legacy planner context packet with nested legacy memory packet");
+
+        assert_eq!(packet.request, "inspect workspace");
+        let memory_packet = packet.memory_packet.expect("memory packet");
+        assert_eq!(
+            memory_packet.session_goal.as_deref(),
+            Some("inspect workspace")
+        );
+        assert_eq!(memory_packet.completed_steps, vec!["search workspace"]);
+        assert_eq!(memory_packet.open_steps, vec!["summarize findings"]);
+        assert_eq!(memory_packet.important_outputs, vec!["planner file found"]);
+        assert!(memory_packet.tool_findings.is_empty());
+        assert!(memory_packet.critic_findings.is_empty());
+        assert!(memory_packet.pending_questions.is_empty());
+        assert_eq!(memory_packet.last_user_intent, None);
+        assert_eq!(memory_packet.active_queue, None);
+        assert_eq!(memory_packet.last_queue_update_action, None);
+        assert_eq!(memory_packet.status_answer_count, 0);
+        assert!(memory_packet.resume_provenance_history.is_empty());
+        assert!(memory_packet.resume_confirmation_source_history.is_empty());
+        assert!(memory_packet.plan_control_kind_history.is_empty());
+        assert_eq!(memory_packet.dominant_resume_confirmation_pattern, None);
+        assert_eq!(memory_packet.dominant_resume_stop_reason, None);
+        assert_eq!(memory_packet.resumed_append_state, ResumedAppendState::None);
+        assert!(memory_packet.delegation_history.is_empty());
+    }
+
+    #[test]
     fn legacy_session_memory_packet_defaults_typed_fields() {
         let packet: SessionMemoryPacket = serde_json::from_value(serde_json::json!({
             "session_goal": "inspect workspace",
