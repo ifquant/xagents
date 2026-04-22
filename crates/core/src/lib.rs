@@ -1052,6 +1052,109 @@ mod tests {
     }
 
     #[test]
+    fn legacy_planner_decision_recorded_defaults_non_consuming_resumed_to_false() {
+        let json = r#"{
+          "PlannerDecisionRecorded": {
+            "trace_id": "trace-legacy-plan",
+            "turn_index": 2,
+            "preplanned": false,
+            "consumed_planner_round": true,
+            "request": "look up docs",
+            "planning_artifact": {
+              "goal": "look up docs",
+              "queue": {
+                "steps": [{
+                  "id": "step-legacy-plan",
+                  "kind": "Knowledge",
+                  "instruction": "knowledge:docs",
+                  "status": "Planned",
+                  "delegatable": false
+                }]
+              },
+              "decision": {
+                "path": "Knowledge",
+                "instruction": "knowledge:docs",
+                "reason": "legacy planner output",
+                "confidence": 0.9,
+                "payload": {}
+              },
+              "done_condition": "queue exhausted",
+              "replan_reason": "legacy"
+            },
+            "decision": {
+              "path": "Knowledge",
+              "instruction": "knowledge:docs",
+              "reason": "legacy planner output",
+              "confidence": 0.9,
+              "payload": {}
+            },
+            "control_plane_budget": {
+              "remaining_planner_rounds": 5,
+              "remaining_critic_reviews": 1,
+              "planner_timeout_secs": 5,
+              "critic_timeout_secs": 3
+            }
+          }
+        }"#;
+
+        let decoded: ExecutionEvent = serde_json::from_str(json).expect("deserialize");
+        let ExecutionEvent::PlannerDecisionRecorded {
+            non_consuming_resumed,
+            decision,
+            planning_artifact,
+            ..
+        } = decoded
+        else {
+            panic!("expected planner decision recorded");
+        };
+
+        assert!(!non_consuming_resumed);
+        assert_eq!(decision.control, None);
+        assert_eq!(planning_artifact.queue_update_action, None);
+    }
+
+    #[test]
+    fn legacy_task_queue_recorded_defaults_resume_metadata() {
+        let json = r#"{
+          "TaskQueueRecorded": {
+            "trace_id": "trace-legacy-queue",
+            "turn_index": 3,
+            "preplanned": false,
+            "queue_update_action": "Resume",
+            "queue": {
+              "steps": [{
+                "id": "step-legacy-queue",
+                "kind": "Knowledge",
+                "instruction": "continue resumed flow",
+                "status": "Planned",
+                "delegatable": false
+              }]
+            },
+            "goal": "continue resumed flow",
+            "done_condition": "queue exhausted",
+            "replan_reason": "legacy resume queue artifact"
+          }
+        }"#;
+
+        let decoded: ExecutionEvent = serde_json::from_str(json).expect("deserialize");
+        let ExecutionEvent::TaskQueueRecorded {
+            resume_provenance,
+            resume_confirmation_source,
+            plan_control_kind,
+            resume_stop_reason,
+            ..
+        } = decoded
+        else {
+            panic!("expected task queue recorded");
+        };
+
+        assert_eq!(resume_provenance, None);
+        assert_eq!(resume_confirmation_source, None);
+        assert_eq!(plan_control_kind, None);
+        assert_eq!(resume_stop_reason, None);
+    }
+
+    #[test]
     fn agent_profile_loads_from_json_file() {
         let dir = tempdir().expect("tempdir");
         let path = AgentProfile::path_in(dir.path(), "coding-default");
