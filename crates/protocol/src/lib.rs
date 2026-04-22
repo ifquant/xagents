@@ -138,4 +138,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn tool_call_schema_exposes_invocation_fields() {
+        let bundle = export_schema_bundle();
+        let properties = bundle
+            .tool_call
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("tool call schema properties");
+
+        for key in ["id", "tool_name", "arguments", "requested_by"] {
+            assert!(
+                properties.contains_key(key),
+                "missing tool call schema key: {key}"
+            );
+        }
+    }
 }
