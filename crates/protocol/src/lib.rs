@@ -64,6 +64,18 @@ impl SchemaBundleKey {
     pub fn shape(self) -> SchemaBundleShape {
         self.entry().shape
     }
+
+    #[must_use]
+    pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
+        match self {
+            Self::ExecutionEvent => &bundle.execution_event,
+            Self::PlannerContextPacket => &bundle.planner_context_packet,
+            Self::SessionCompaction => &bundle.session_compaction,
+            Self::SessionSnapshot => &bundle.session_snapshot,
+            Self::ToolCall => &bundle.tool_call,
+            Self::ToolResult => &bundle.tool_result,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,7 +92,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        bundle.schema_for_entry(&self)
+        Some(self.key.schema(bundle))
     }
 
     #[must_use]
@@ -249,18 +261,6 @@ impl SchemaBundle {
     pub fn entry_named(key: &str) -> Option<&'static SchemaBundleContractEntry> {
         let key = SchemaBundleKey::from_str(key)?;
         Some(Self::entry(key))
-    }
-
-    #[must_use]
-    pub fn schema_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&Value> {
-        match entry.key {
-            SchemaBundleKey::ExecutionEvent => Some(&self.execution_event),
-            SchemaBundleKey::PlannerContextPacket => Some(&self.planner_context_packet),
-            SchemaBundleKey::ToolCall => Some(&self.tool_call),
-            SchemaBundleKey::ToolResult => Some(&self.tool_result),
-            SchemaBundleKey::SessionSnapshot => Some(&self.session_snapshot),
-            SchemaBundleKey::SessionCompaction => Some(&self.session_compaction),
-        }
     }
 }
 
