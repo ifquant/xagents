@@ -1813,14 +1813,14 @@ mod tests {
         for entry in SchemaBundle::entries() {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => assert!(
-                    parsed_bundle.schema_object_for_entry(entry).is_some(),
+                    entry.schema_object(&parsed_bundle).is_some(),
                     "missing variant schema bundle object key: {}",
-                    entry.key.as_str()
+                    entry.key_str()
                 ),
                 SchemaBundleShape::Object => assert!(
-                    parsed_bundle.schema_object_for_entry(entry).is_some(),
+                    entry.schema_object(&parsed_bundle).is_some(),
                     "missing object schema bundle object key: {}",
-                    entry.key.as_str()
+                    entry.key_str()
                 ),
             }
         }
@@ -1836,24 +1836,22 @@ mod tests {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => {
                     assert!(
-                        parsed_bundle.schema_object_for_entry(entry).is_some(),
+                        entry.schema_object(&parsed_bundle).is_some(),
                         "missing variant schema bundle object key: {}",
-                        entry.key.as_str()
+                        entry.key_str()
                     );
                     assert!(
-                        parsed_bundle
-                            .variant_schema_variants_for_entry(entry)
-                            .is_some(),
+                        entry.variant_schema_variants(&parsed_bundle).is_some(),
                         "expected oneOf schema shape for {}",
-                        entry.key.as_str()
+                        entry.key_str()
                     );
                 }
                 SchemaBundleShape::Object => {
                     assert_eq!(
-                        parsed_bundle.object_schema_type_for_entry(entry),
+                        entry.object_schema_type(&parsed_bundle),
                         Some("object"),
                         "expected object schema type for {}",
-                        entry.key.as_str()
+                        entry.key_str()
                     );
                 }
             }
@@ -1869,22 +1867,22 @@ mod tests {
         let session_compaction = SchemaBundleKey::SessionCompaction.entry();
 
         assert_eq!(
-            parsed_bundle.object_schema_type_for_entry(planner_context),
+            planner_context.object_schema_type(&parsed_bundle),
             Some("object")
         );
-        let planner_context_properties = parsed_bundle
-            .object_schema_properties_for_entry(planner_context)
+        let planner_context_properties = planner_context
+            .object_schema_properties(&parsed_bundle)
             .expect("planner_context_packet properties");
         assert!(planner_context_properties.contains_key("memory_packet"));
         assert!(planner_context_properties.contains_key("control_plane_budget"));
         assert!(planner_context_properties.contains_key("dominant_resume_stop_reason"));
 
         assert_eq!(
-            parsed_bundle.object_schema_type_for_entry(session_compaction),
+            session_compaction.object_schema_type(&parsed_bundle),
             Some("object")
         );
-        let session_compaction_properties = parsed_bundle
-            .object_schema_properties_for_entry(session_compaction)
+        let session_compaction_properties = session_compaction
+            .object_schema_properties(&parsed_bundle)
             .expect("session_compaction properties");
         assert!(session_compaction_properties.contains_key("summary"));
         assert!(session_compaction_properties.contains_key("memory_packet"));
@@ -1899,23 +1897,20 @@ mod tests {
         let tool_call = SchemaBundleKey::ToolCall.entry();
         let tool_result = SchemaBundleKey::ToolResult.entry();
 
-        assert_eq!(
-            parsed_bundle.object_schema_type_for_entry(tool_call),
-            Some("object")
-        );
-        let tool_call_properties = parsed_bundle
-            .object_schema_properties_for_entry(tool_call)
+        assert_eq!(tool_call.object_schema_type(&parsed_bundle), Some("object"));
+        let tool_call_properties = tool_call
+            .object_schema_properties(&parsed_bundle)
             .expect("tool_call properties");
         assert!(tool_call_properties.contains_key("id"));
         assert!(tool_call_properties.contains_key("tool_name"));
         assert!(tool_call_properties.contains_key("arguments"));
 
         assert_eq!(
-            parsed_bundle.object_schema_type_for_entry(tool_result),
+            tool_result.object_schema_type(&parsed_bundle),
             Some("object")
         );
-        let tool_result_properties = parsed_bundle
-            .object_schema_properties_for_entry(tool_result)
+        let tool_result_properties = tool_result
+            .object_schema_properties(&parsed_bundle)
             .expect("tool_result properties");
         assert!(tool_result_properties.contains_key("success"));
         assert!(tool_result_properties.contains_key("output"));
@@ -1929,8 +1924,8 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
         let tool_result = SchemaBundleKey::ToolResult.entry();
 
-        let tool_error_properties = parsed_bundle
-            .object_schema_definition_properties_for_entry(tool_result, "ToolError")
+        let tool_error_properties = tool_result
+            .object_schema_definition_properties(&parsed_bundle, "ToolError")
             .expect("ToolError properties");
 
         assert!(tool_error_properties.contains_key("kind"));
@@ -1944,8 +1939,8 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
         let tool_result = SchemaBundleKey::ToolResult.entry();
 
-        let tool_error_kind_enum = parsed_bundle
-            .object_schema_definition_enum_values_for_entry(tool_result, "ToolErrorKind")
+        let tool_error_kind_enum = tool_result
+            .object_schema_definition_enum_values(&parsed_bundle, "ToolErrorKind")
             .expect("ToolErrorKind enum");
         let values: Vec<_> = tool_error_kind_enum
             .iter()
@@ -1973,11 +1968,11 @@ mod tests {
         let session_snapshot = SchemaBundleKey::SessionSnapshot.entry();
 
         assert_eq!(
-            parsed_bundle.object_schema_type_for_entry(session_snapshot),
+            session_snapshot.object_schema_type(&parsed_bundle),
             Some("object")
         );
-        let session_snapshot_properties = parsed_bundle
-            .object_schema_properties_for_entry(session_snapshot)
+        let session_snapshot_properties = session_snapshot
+            .object_schema_properties(&parsed_bundle)
             .expect("session_snapshot properties");
         assert!(session_snapshot_properties.contains_key("task_id"));
         assert!(session_snapshot_properties.contains_key("turns_completed"));
@@ -1993,35 +1988,33 @@ mod tests {
         let execution_event = SchemaBundleKey::ExecutionEvent.entry();
 
         assert!(
-            parsed_bundle
-                .schema_object_for_entry(execution_event)
-                .is_some(),
+            execution_event.schema_object(&parsed_bundle).is_some(),
             "execution_event schema object"
         );
-        let variants = parsed_bundle
-            .variant_schema_variants_for_entry(execution_event)
+        let variants = execution_event
+            .variant_schema_variants(&parsed_bundle)
             .expect("execution_event oneOf variants");
         assert!(
             !variants.is_empty(),
             "execution_event should expose variants"
         );
 
-        let coordinator_observation_properties = parsed_bundle
-            .variant_schema_properties_for_entry(execution_event, "CoordinatorObservationRecorded")
+        let coordinator_observation_properties = execution_event
+            .variant_schema_properties(&parsed_bundle, "CoordinatorObservationRecorded")
             .expect("CoordinatorObservationRecorded properties");
         assert!(coordinator_observation_properties.contains_key("observation"));
         assert!(coordinator_observation_properties.contains_key("control_plane_budget"));
         assert!(coordinator_observation_properties.contains_key("non_consuming_resumed"));
 
-        let task_queue_properties = parsed_bundle
-            .variant_schema_properties_for_entry(execution_event, "TaskQueueRecorded")
+        let task_queue_properties = execution_event
+            .variant_schema_properties(&parsed_bundle, "TaskQueueRecorded")
             .expect("TaskQueueRecorded properties");
         assert!(task_queue_properties.contains_key("queue_update_action"));
         assert!(task_queue_properties.contains_key("resume_confirmation_source"));
         assert!(task_queue_properties.contains_key("resume_stop_reason"));
 
-        let tool_call_completed_properties = parsed_bundle
-            .variant_schema_properties_for_entry(execution_event, "ToolCallCompleted")
+        let tool_call_completed_properties = execution_event
+            .variant_schema_properties(&parsed_bundle, "ToolCallCompleted")
             .expect("ToolCallCompleted properties");
         assert!(tool_call_completed_properties.contains_key("call_id"));
         assert!(tool_call_completed_properties.contains_key("result"));
@@ -2366,14 +2359,10 @@ mod tests {
         );
 
         let execution_event = SchemaBundleKey::ExecutionEvent.entry();
+        assert!(execution_event.schema_object(&parsed_bundle).is_some());
         assert!(
-            parsed_bundle
-                .schema_object_for_entry(execution_event)
-                .is_some()
-        );
-        assert!(
-            parsed_bundle
-                .variant_schema_variants_for_entry(execution_event)
+            execution_event
+                .variant_schema_variants(&parsed_bundle)
                 .is_some()
         );
     }

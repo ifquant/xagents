@@ -72,6 +72,116 @@ pub struct SchemaBundleContractEntry {
     pub shape: SchemaBundleShape,
 }
 
+impl SchemaBundleContractEntry {
+    #[must_use]
+    pub const fn key_str(self) -> &'static str {
+        self.key.as_str()
+    }
+
+    #[must_use]
+    pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
+        bundle.schema_for_entry(&self)
+    }
+
+    #[must_use]
+    pub fn schema_object<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Map<String, Value>> {
+        self.schema(bundle).and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
+    pub fn variant_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
+        (self.shape == SchemaBundleShape::VariantOneOf)
+            .then(|| self.schema(bundle))
+            .flatten()
+    }
+
+    #[must_use]
+    pub fn variant_schema_variants<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a [Value]> {
+        self.variant_schema(bundle)?
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn variant_schema_properties<'a>(
+        self,
+        bundle: &'a SchemaBundle,
+        variant_name: &str,
+    ) -> Option<&'a Map<String, Value>> {
+        self.variant_schema_variants(bundle)?
+            .iter()
+            .find_map(|variant| {
+                variant
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|properties| properties.get(variant_name))
+                    .and_then(|inner| inner.get("properties"))
+                    .and_then(serde_json::Value::as_object)
+            })
+    }
+
+    #[must_use]
+    pub fn object_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
+        (self.shape == SchemaBundleShape::Object)
+            .then(|| self.schema(bundle))
+            .flatten()
+    }
+
+    #[must_use]
+    pub fn object_schema_properties<'a>(
+        self,
+        bundle: &'a SchemaBundle,
+    ) -> Option<&'a Map<String, Value>> {
+        self.object_schema(bundle)?
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
+    pub fn object_schema_type<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a str> {
+        self.object_schema(bundle)?
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+    }
+
+    #[must_use]
+    pub fn object_schema_definition<'a>(
+        self,
+        bundle: &'a SchemaBundle,
+        definition: &str,
+    ) -> Option<&'a Map<String, Value>> {
+        self.object_schema(bundle)?
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)?
+            .get(definition)
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
+    pub fn object_schema_definition_properties<'a>(
+        self,
+        bundle: &'a SchemaBundle,
+        definition: &str,
+    ) -> Option<&'a Map<String, Value>> {
+        self.object_schema_definition(bundle, definition)?
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+    }
+
+    #[must_use]
+    pub fn object_schema_definition_enum_values<'a>(
+        self,
+        bundle: &'a SchemaBundle,
+        definition: &str,
+    ) -> Option<&'a [Value]> {
+        self.object_schema_definition(bundle, definition)?
+            .get("enum")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+    }
+}
+
 pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 6] = [
     SchemaBundleContractEntry {
         key: SchemaBundleKey::ExecutionEvent,
@@ -152,111 +262,6 @@ impl SchemaBundle {
             SchemaBundleKey::SessionCompaction => Some(&self.session_compaction),
         }
     }
-
-    #[must_use]
-    pub fn variant_schema_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&Value> {
-        (entry.shape == SchemaBundleShape::VariantOneOf)
-            .then(|| self.schema_for_entry(entry))
-            .flatten()
-    }
-
-    #[must_use]
-    pub fn object_schema_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&Value> {
-        (entry.shape == SchemaBundleShape::Object)
-            .then(|| self.schema_for_entry(entry))
-            .flatten()
-    }
-
-    #[must_use]
-    pub fn schema_object_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-    ) -> Option<&Map<String, Value>> {
-        self.schema_for_entry(entry)
-            .and_then(serde_json::Value::as_object)
-    }
-
-    #[must_use]
-    pub fn variant_schema_variants_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-    ) -> Option<&[Value]> {
-        self.variant_schema_for_entry(entry)?
-            .get("oneOf")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::as_slice)
-    }
-
-    #[must_use]
-    pub fn object_schema_properties_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-    ) -> Option<&Map<String, Value>> {
-        self.object_schema_for_entry(entry)?
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-    }
-
-    #[must_use]
-    pub fn object_schema_type_for_entry(&self, entry: &SchemaBundleContractEntry) -> Option<&str> {
-        self.object_schema_for_entry(entry)?
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-    }
-
-    #[must_use]
-    pub fn object_schema_definition_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-        definition: &str,
-    ) -> Option<&Map<String, Value>> {
-        self.object_schema_for_entry(entry)?
-            .get("definitions")
-            .and_then(serde_json::Value::as_object)?
-            .get(definition)
-            .and_then(serde_json::Value::as_object)
-    }
-
-    #[must_use]
-    pub fn object_schema_definition_properties_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-        definition: &str,
-    ) -> Option<&Map<String, Value>> {
-        self.object_schema_definition_for_entry(entry, definition)?
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-    }
-
-    #[must_use]
-    pub fn object_schema_definition_enum_values_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-        definition: &str,
-    ) -> Option<&[Value]> {
-        self.object_schema_definition_for_entry(entry, definition)?
-            .get("enum")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::as_slice)
-    }
-
-    #[must_use]
-    pub fn variant_schema_properties_for_entry(
-        &self,
-        entry: &SchemaBundleContractEntry,
-        variant_name: &str,
-    ) -> Option<&Map<String, Value>> {
-        self.variant_schema_variants_for_entry(entry)?
-            .iter()
-            .find_map(|variant| {
-                variant
-                    .get("properties")
-                    .and_then(serde_json::Value::as_object)
-                    .and_then(|properties| properties.get(variant_name))
-                    .and_then(|inner| inner.get("properties"))
-                    .and_then(serde_json::Value::as_object)
-            })
-    }
 }
 
 /// Export the current protocol schema bundle as JSON values ready for CLI output.
@@ -284,14 +289,14 @@ mod tests {
         let bundle = export_schema_bundle();
         for entry in SchemaBundle::entries() {
             assert!(
-                bundle.schema_for_entry(entry).is_some(),
+                entry.schema(&bundle).is_some(),
                 "missing bundle schema: {}",
-                entry.key.as_str()
+                entry.key_str()
             );
             assert!(
-                bundle.schema_object_for_entry(entry).is_some(),
+                entry.schema_object(&bundle).is_some(),
                 "bundle schema should serialize as object: {}",
-                entry.key.as_str()
+                entry.key_str()
             );
         }
     }
@@ -304,37 +309,33 @@ mod tests {
 
         for entry in SchemaBundle::entries() {
             assert!(
-                bundle.schema_for_entry(entry).is_some(),
+                entry.schema(&bundle).is_some(),
                 "missing bundle schema: {}",
-                entry.key.as_str()
+                entry.key_str()
             );
         }
         for entry in SchemaBundleShape::VariantOneOf.entries() {
             assert!(
-                bundle.variant_schema_for_entry(entry).is_some(),
+                entry.variant_schema(&bundle).is_some(),
                 "missing variant bundle schema: {}",
-                entry.key.as_str()
+                entry.key_str()
             );
             assert!(
-                bundle.variant_schema_variants_for_entry(entry).is_some(),
+                entry.variant_schema_variants(&bundle).is_some(),
                 "missing variant schema variants: {}",
-                entry.key.as_str()
+                entry.key_str()
             );
         }
         for entry in SchemaBundleShape::Object.entries() {
             assert!(
-                bundle.object_schema_for_entry(entry).is_some(),
+                entry.object_schema(&bundle).is_some(),
                 "missing object bundle schema: {}",
-                entry.key.as_str()
+                entry.key_str()
             );
         }
-        assert!(
-            bundle
-                .variant_schema_variants_for_entry(planner_context)
-                .is_none()
-        );
-        assert!(bundle.variant_schema_for_entry(planner_context).is_none());
-        assert!(bundle.object_schema_for_entry(execution_event).is_none());
+        assert!(planner_context.variant_schema_variants(&bundle).is_none());
+        assert!(planner_context.variant_schema(&bundle).is_none());
+        assert!(execution_event.object_schema(&bundle).is_none());
         assert_eq!(SchemaBundle::entry_named("missing_schema"), None);
     }
 
@@ -376,22 +377,22 @@ mod tests {
             match entry.shape {
                 SchemaBundleShape::VariantOneOf => {
                     assert!(
-                        bundle.schema_object_for_entry(entry).is_some(),
+                        entry.schema_object(&bundle).is_some(),
                         "missing variant schema for {}",
-                        entry.key.as_str()
+                        entry.key_str()
                     );
                     assert!(
-                        bundle.variant_schema_variants_for_entry(entry).is_some(),
+                        entry.variant_schema_variants(&bundle).is_some(),
                         "expected oneOf schema shape for {}",
-                        entry.key.as_str()
+                        entry.key_str()
                     );
                 }
                 SchemaBundleShape::Object => {
                     assert_eq!(
-                        bundle.object_schema_type_for_entry(entry),
+                        entry.object_schema_type(&bundle),
                         Some("object"),
                         "expected object schema type for {}",
-                        entry.key.as_str()
+                        entry.key_str()
                     );
                 }
             }
@@ -479,8 +480,8 @@ mod tests {
     fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
         let bundle = export_schema_bundle();
         let planner_context = SchemaBundleKey::PlannerContextPacket.entry();
-        let properties = bundle
-            .object_schema_properties_for_entry(planner_context)
+        let properties = planner_context
+            .object_schema_properties(&bundle)
             .expect("planner context schema properties");
 
         for key in [
@@ -502,8 +503,8 @@ mod tests {
     fn session_compaction_schema_exposes_summary_and_memory_packet_fields() {
         let bundle = export_schema_bundle();
         let session_compaction = SchemaBundleKey::SessionCompaction.entry();
-        let properties = bundle
-            .object_schema_properties_for_entry(session_compaction)
+        let properties = session_compaction
+            .object_schema_properties(&bundle)
             .expect("session compaction schema properties");
 
         for key in [
@@ -526,8 +527,8 @@ mod tests {
     fn session_snapshot_schema_exposes_resume_recovery_fields() {
         let bundle = export_schema_bundle();
         let session_snapshot = SchemaBundleKey::SessionSnapshot.entry();
-        let properties = bundle
-            .object_schema_properties_for_entry(session_snapshot)
+        let properties = session_snapshot
+            .object_schema_properties(&bundle)
             .expect("session snapshot schema properties");
 
         for key in [
@@ -551,8 +552,8 @@ mod tests {
     fn tool_call_schema_exposes_invocation_fields() {
         let bundle = export_schema_bundle();
         let tool_call = SchemaBundleKey::ToolCall.entry();
-        let properties = bundle
-            .object_schema_properties_for_entry(tool_call)
+        let properties = tool_call
+            .object_schema_properties(&bundle)
             .expect("tool call schema properties");
 
         for key in ["id", "tool_name", "arguments", "requested_by"] {
@@ -567,8 +568,8 @@ mod tests {
     fn tool_result_schema_exposes_result_fields() {
         let bundle = export_schema_bundle();
         let tool_result = SchemaBundleKey::ToolResult.entry();
-        let properties = bundle
-            .object_schema_properties_for_entry(tool_result)
+        let properties = tool_result
+            .object_schema_properties(&bundle)
             .expect("tool result schema properties");
 
         for key in ["success", "output", "error"] {
@@ -583,8 +584,8 @@ mod tests {
     fn tool_result_schema_exposes_nested_error_fields() {
         let bundle = export_schema_bundle();
         let tool_result = SchemaBundleKey::ToolResult.entry();
-        let error_schema = bundle
-            .object_schema_definition_properties_for_entry(tool_result, "ToolError")
+        let error_schema = tool_result
+            .object_schema_definition_properties(&bundle, "ToolError")
             .expect("tool result error schema properties");
 
         for key in ["kind", "message"] {
@@ -599,8 +600,8 @@ mod tests {
     fn tool_result_schema_exposes_error_kind_enum_values() {
         let bundle = export_schema_bundle();
         let tool_result = SchemaBundleKey::ToolResult.entry();
-        let error_kind_enum = bundle
-            .object_schema_definition_enum_values_for_entry(tool_result, "ToolErrorKind")
+        let error_kind_enum = tool_result
+            .object_schema_definition_enum_values(&bundle, "ToolErrorKind")
             .expect("tool error kind enum");
         let values: Vec<_> = error_kind_enum
             .iter()
@@ -630,11 +631,8 @@ mod tests {
             "non_consuming_resumed",
         ] {
             assert!(
-                bundle
-                    .variant_schema_properties_for_entry(
-                        execution_event,
-                        "CoordinatorObservationRecorded",
-                    )
+                execution_event
+                    .variant_schema_properties(&bundle, "CoordinatorObservationRecorded")
                     .is_some_and(|properties| properties.contains_key(key)),
                 "missing CoordinatorObservationRecorded schema key: {key}"
             );
@@ -646,8 +644,8 @@ mod tests {
             "resume_stop_reason",
         ] {
             assert!(
-                bundle
-                    .variant_schema_properties_for_entry(execution_event, "TaskQueueRecorded")
+                execution_event
+                    .variant_schema_properties(&bundle, "TaskQueueRecorded")
                     .is_some_and(|properties| properties.contains_key(key)),
                 "missing TaskQueueRecorded schema key: {key}"
             );
@@ -655,8 +653,8 @@ mod tests {
 
         for key in ["call_id", "result"] {
             assert!(
-                bundle
-                    .variant_schema_properties_for_entry(execution_event, "ToolCallCompleted")
+                execution_event
+                    .variant_schema_properties(&bundle, "ToolCallCompleted")
                     .is_some_and(|properties| properties.contains_key(key)),
                 "missing ToolCallCompleted schema key: {key}"
             );
