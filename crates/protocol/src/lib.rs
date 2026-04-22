@@ -112,4 +112,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn session_snapshot_schema_exposes_resume_recovery_fields() {
+        let bundle = export_schema_bundle();
+        let properties = bundle
+            .session_snapshot
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("session snapshot schema properties");
+
+        for key in [
+            "session_id",
+            "task_id",
+            "seq",
+            "turns_completed",
+            "last_compaction_seq",
+            "state",
+            "final_output",
+            "events_written",
+        ] {
+            assert!(
+                properties.contains_key(key),
+                "missing session snapshot schema key: {key}"
+            );
+        }
+    }
 }
