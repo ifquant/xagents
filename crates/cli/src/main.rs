@@ -2383,7 +2383,13 @@ mod tests {
         }
 
         assert!(readme.contains("`execution_event` 暴露 `oneOf` variant schema"));
-        assert!(readme.contains("这五个 schema 都保持 `type = object`"));
+        assert!(readme.contains("以下顶层 schema 都保持 `type = object`"));
+        for needle in SCHEMA_BUNDLE_OBJECT_SCHEMA_KEYS.map(|key| format!("`{key}`")) {
+            assert!(
+                readme.contains(&needle),
+                "README object-shape section missing {needle}"
+            );
+        }
     }
 
     #[test]
