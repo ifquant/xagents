@@ -37,13 +37,9 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub fn variant_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        self.is_variant().then_some(self.schema(bundle))
-    }
-
-    #[must_use]
     pub fn variant_schema_variants<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a [Value]> {
-        self.variant_schema(bundle)?
+        self.is_variant()
+            .then_some(self.schema(bundle))?
             .get("oneOf")
             .and_then(serde_json::Value::as_array)
             .map(Vec::as_slice)
@@ -68,23 +64,20 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub fn object_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        (!self.is_variant()).then_some(self.schema(bundle))
-    }
-
-    #[must_use]
     pub fn object_schema_properties<'a>(
         self,
         bundle: &'a SchemaBundle,
     ) -> Option<&'a Map<String, Value>> {
-        self.object_schema(bundle)?
+        (!self.is_variant())
+            .then_some(self.schema(bundle))?
             .get("properties")
             .and_then(serde_json::Value::as_object)
     }
 
     #[must_use]
     pub fn object_schema_type<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a str> {
-        self.object_schema(bundle)?
+        (!self.is_variant())
+            .then_some(self.schema(bundle))?
             .get("type")
             .and_then(serde_json::Value::as_str)
     }
@@ -95,7 +88,8 @@ impl SchemaBundleContractEntry {
         bundle: &'a SchemaBundle,
         definition: &str,
     ) -> Option<&'a Map<String, Value>> {
-        self.object_schema(bundle)?
+        (!self.is_variant())
+            .then_some(self.schema(bundle))?
             .get("definitions")
             .and_then(serde_json::Value::as_object)?
             .get(definition)
@@ -253,11 +247,6 @@ mod tests {
         }
         for entry in variant_contract_entries() {
             assert!(
-                entry.variant_schema(&bundle).is_some(),
-                "missing variant bundle schema: {}",
-                entry.key_str()
-            );
-            assert!(
                 entry.variant_schema_variants(&bundle).is_some(),
                 "missing variant schema variants: {}",
                 entry.key_str()
@@ -265,14 +254,13 @@ mod tests {
         }
         for entry in object_contract_entries() {
             assert!(
-                entry.object_schema(&bundle).is_some(),
-                "missing object bundle schema: {}",
+                entry.object_schema_type(&bundle).is_some(),
+                "missing object schema type: {}",
                 entry.key_str()
             );
         }
         assert!(planner_context.variant_schema_variants(&bundle).is_none());
-        assert!(planner_context.variant_schema(&bundle).is_none());
-        assert!(execution_event.object_schema(&bundle).is_none());
+        assert!(execution_event.object_schema_type(&bundle).is_none());
         assert_eq!(contract_entry_named("missing_schema"), None);
     }
 
