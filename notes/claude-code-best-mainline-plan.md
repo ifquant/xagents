@@ -128,15 +128,16 @@ cargo fmt --check
 
 ### Phase 4: 被动配套层
 
-- [ ] 只有主线行为新增 first-class contract 后，才更新 `protocol/schema`。
-- [ ] 只有主线行为需要用户入口或可见性后，才更新 `cli` / README。
-- [ ] 每次配套更新必须在提交说明里写明对应的主线行为来源。
-- [ ] 补中文教程并提交。
+- [x] 只有主线行为新增 first-class contract 后，才更新 `protocol/schema`。本轮 explorer audit 已确认 Phase 1-3 的 runtime / session / tool surfaces 够用，Phase 4 只做 closeout，不再补下游契约。
+- [x] 只有主线行为需要用户入口或可见性后，才更新 `cli` / README。本轮没有新增可见性需求，现有 CLI / README 已覆盖 Phase 1-3 的暴露面。
+- [x] 每次配套更新必须在提交说明里写明对应的主线行为来源。本轮 closeout 已把“来源于已落地主线行为”写回计划和教程，后续继续沿用这个约束。
+- [x] 补中文教程并提交。本轮新增 `0426` 教程，专门说明为什么没有继续扩展 downstream schema/query。
 
 完成标准：
 
 - `protocol/cli` 不再作为主线第一落点。
 - 所有配套层改动都能反向指向已落地的 runtime/session/tool 行为。
+- Phase 4 已完成收口，不再对 `protocol/schema`、`cli`、README 做无主线来源的扩张。
 
 ## 冻结规则
 
