@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
 use xagents_brains::{
@@ -28,7 +28,9 @@ use xagents_core::{
     ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
-use xagents_tools::{ToolContext, ToolExecutor, ToolOutputStream};
+use xagents_tools::{
+    ToolCancellation, ToolCancellationHandle, ToolContext, ToolExecutor, ToolOutputStream,
+};
 
 #[derive(Clone, Debug)]
 pub struct SessionHandle {
@@ -726,6 +728,7 @@ pub struct AgentRuntime {
     planner_router: Arc<dyn PlannerRouter>,
     brain_registry: BrainRegistry,
     working_dir: PathBuf,
+    running_cancellations: Arc<Mutex<HashMap<SessionId, ToolCancellationHandle>>>,
 }
 
 struct RuntimeToolOutputStream<'a> {
@@ -775,6 +778,7 @@ impl AgentRuntime {
             planner_router: Arc::new(HeuristicPlannerRouter),
             brain_registry: BrainRegistry::with_builtins(),
             working_dir: working_dir.into(),
+            running_cancellations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -832,6 +836,33 @@ impl AgentRuntime {
             .specs()
             .iter()
             .any(|spec| spec.name == tool_name && spec.streaming)
+    }
+
+    fn register_running_tool_cancellation(
+        &self,
+        session_id: &SessionId,
+    ) -> (ToolCancellationHandle, ToolCancellation) {
+        let (handle, cancellation) = ToolCancellation::new_pair();
+        self.running_cancellations
+            .lock()
+            .expect("running cancellation registry")
+            .insert(session_id.clone(), handle.clone());
+        (handle, cancellation)
+    }
+
+    fn clear_running_tool_cancellation(&self, session_id: &SessionId) {
+        self.running_cancellations
+            .lock()
+            .expect("running cancellation registry")
+            .remove(session_id);
+    }
+
+    fn running_tool_cancellation(&self, session_id: &SessionId) -> Option<ToolCancellationHandle> {
+        self.running_cancellations
+            .lock()
+            .expect("running cancellation registry")
+            .get(session_id)
+            .cloned()
     }
 
     #[must_use]
@@ -5361,9 +5392,10 @@ impl AgentRuntime {
             )
             .await?;
 
-            let tool_context = ToolContext {
-                working_dir: self.working_dir.clone(),
-            };
+            let (tool_cancellation_handle, tool_cancellation) =
+                self.register_running_tool_cancellation(&session_id);
+            let tool_context =
+                ToolContext::new(self.working_dir.clone()).with_cancellation(tool_cancellation);
             let streaming_tool = self.tool_supports_streaming(&tool_call.tool_name);
             let tool_executor = Arc::clone(&self.tool_executor);
             let execution_result = if streaming_tool {
@@ -5387,6 +5419,10 @@ impl AgentRuntime {
                 )
                 .await
             };
+            self.clear_running_tool_cancellation(&session_id);
+            if tool_cancellation_handle.is_cancelled() {
+                return self.cancelled_handle_from_store(&session_id).await;
+            }
             tool_calls_used += 1;
 
             let mut should_continue = false;
@@ -5499,6 +5535,14 @@ impl AgentRuntime {
                         }
                     }
                     false
+                }
+                Ok(Ok(tool_result))
+                    if tool_result
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
+                {
+                    return self.cancelled_handle_from_store(&session_id).await;
                 }
                 Ok(Ok(tool_result)) => {
                     let error = tool_result.error.unwrap_or(ToolError {
@@ -5838,12 +5882,30 @@ impl AgentRuntime {
         Ok(record.resumed_context())
     }
 
+    async fn cancelled_handle_from_store(&self, session_id: &SessionId) -> Result<SessionHandle> {
+        let record = self.session_store.resume(session_id).await?;
+        let snapshot = record
+            .latest_snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow!("cancelled session is missing snapshot"))?;
+        Ok(SessionHandle {
+            session_id: session_id.clone(),
+            task_id: snapshot.task_id.clone(),
+            final_output: snapshot
+                .final_output
+                .clone()
+                .unwrap_or_else(|| "session cancelled".to_string()),
+            state: ExecutionState::Cancelled,
+        })
+    }
+
     #[instrument(skip(self))]
     pub async fn cancel_session(
         &self,
         session_id: SessionId,
         reason: String,
     ) -> Result<SessionHandle> {
+        let running_cancellation = self.running_tool_cancellation(&session_id);
         let record = self.session_store.resume(&session_id).await?;
         let snapshot = record
             .latest_snapshot
@@ -5864,7 +5926,8 @@ impl AgentRuntime {
         if matches!(
             snapshot.state,
             ExecutionState::Completed | ExecutionState::Failed | ExecutionState::TimedOut
-        ) {
+        ) && running_cancellation.is_none()
+        {
             bail!(
                 "cannot cancel terminal session in state {:?}",
                 snapshot.state
@@ -5896,6 +5959,9 @@ impl AgentRuntime {
             .await?;
         let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
         self.session_store.append(&session_id, &snapshotted).await?;
+        if let Some(running_cancellation) = running_cancellation {
+            running_cancellation.cancel();
+        }
         Ok(SessionHandle {
             session_id,
             task_id,
@@ -5984,9 +6050,10 @@ impl AgentRuntime {
         )
         .await?;
 
-        let tool_context = ToolContext {
-            working_dir: self.working_dir.clone(),
-        };
+        let (tool_cancellation_handle, tool_cancellation) =
+            self.register_running_tool_cancellation(&session_id);
+        let tool_context =
+            ToolContext::new(self.working_dir.clone()).with_cancellation(tool_cancellation);
         let streaming_tool = self.tool_supports_streaming(&call.tool_name);
         let tool_executor = Arc::clone(&self.tool_executor);
         let execution_result = if streaming_tool {
@@ -6010,6 +6077,10 @@ impl AgentRuntime {
             )
             .await
         };
+        self.clear_running_tool_cancellation(&session_id);
+        if tool_cancellation_handle.is_cancelled() {
+            return self.cancelled_handle_from_store(&session_id).await;
+        }
 
         let (final_output, final_state, outcome) = match execution_result {
             Ok(Ok(tool_result)) if tool_result.success => {
@@ -6067,6 +6138,14 @@ impl AgentRuntime {
                     .await?;
                 }
                 (merged, ExecutionState::Completed, "completed")
+            }
+            Ok(Ok(tool_result))
+                if tool_result
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
+            {
+                return self.cancelled_handle_from_store(&session_id).await;
             }
             Ok(Ok(tool_result)) => {
                 let error = tool_result.error.unwrap_or(ToolError {
@@ -7475,6 +7554,79 @@ mod tests {
                 ))
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_session_interrupts_in_flight_approved_tool_call() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("live-cancel-marker");
+        let runtime = Arc::new(runtime_for(&dir));
+        let mut pending_profile = shell_auto_approved_profile();
+        pending_profile.permission_policy.auto_allow = false;
+
+        let pending_handle = runtime
+            .start_task(
+                "shell:printf 'started\\n'; sleep 1; printf done > live-cancel-marker".to_string(),
+                pending_profile.clone(),
+            )
+            .await
+            .expect("start task");
+        assert_eq!(pending_handle.state, ExecutionState::WaitingForApproval);
+        let pending_call_id = runtime
+            .resume_context(&pending_handle.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .call
+            .id;
+
+        let runtime_for_approval = Arc::clone(&runtime);
+        let approved_session_id = pending_handle.session_id.clone();
+        let approval_profile = pending_profile.clone();
+        let approval = tokio::spawn(async move {
+            runtime_for_approval
+                .approve_pending_tool_call(approved_session_id, pending_call_id, approval_profile)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cancelled = runtime
+            .cancel_session(
+                pending_handle.session_id.clone(),
+                "user interrupt".to_string(),
+            )
+            .await
+            .expect("cancel running tool");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        let approved = approval.await.expect("join").expect("approval result");
+        assert_eq!(approved.state, ExecutionState::Cancelled);
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "cancelled in-flight shell command should not keep running"
+        );
+
+        let resumed = runtime
+            .resume_session(&pending_handle.session_id)
+            .await
+            .expect("resume");
+        assert_eq!(
+            resumed.latest_snapshot.as_ref().expect("snapshot").state,
+            ExecutionState::Cancelled
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "started\n"
+        )));
+        assert!(
+            !resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. }))
         );
     }
 

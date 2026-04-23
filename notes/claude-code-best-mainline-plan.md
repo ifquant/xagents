@@ -303,6 +303,20 @@ cargo fmt --check
 - `TimedOut` 是一次执行的终态，不是整个 session 的不可重入终态。
 - timeout 后继续同一 session 只能执行 fresh turn，不能继续旧 shell 副作用。
 
+### Phase 17: Live In-flight Tool Cancellation
+
+- [x] 对照 `claude-code-best` abort controller / tool context 主线，选择最小 API：把 cancellation 放入 `ToolContext`，不改 `ToolExecutor` trait 签名。
+- [x] 增加 runtime 内部 per-session running tool cancellation registry，让 `cancel_session(...)` 能命中正在执行的 tool future。
+- [x] 让 shell execute / execute_streaming 在收到 cancellation 时返回 `ToolErrorKind::Cancelled`，并保持 `kill_on_drop` 兜底。
+- [x] 覆盖 pending approval 后 approve 执行中的 live cancel：已输出 stdout chunk 保留，但不会写入 completed event，也不会继续产生 shell 副作用。
+- [x] 补 tools / runtime 回归测试。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- 已知 session id 的 running tool 可以被 `cancel_session(...)` 中断，而不是只能等 timeout 或 tool 自己结束。
+- 本阶段不新增 start_task 外部预分配 session id / CLI 入口；start_task 首轮 live cancel 需要后续公开运行句柄设计。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

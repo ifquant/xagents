@@ -1,15 +1,79 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::future::pending;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::watch;
 use xagents_core::{ToolCall, ToolError, ToolErrorKind, ToolPermissionLevel, ToolResult, ToolSpec};
 
 #[derive(Clone, Debug)]
 pub struct ToolContext {
     pub working_dir: PathBuf,
+    pub cancellation: Option<ToolCancellation>,
+}
+
+impl ToolContext {
+    #[must_use]
+    pub fn new(working_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            working_dir: working_dir.into(),
+            cancellation: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_cancellation(mut self, cancellation: ToolCancellation) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolCancellation {
+    receiver: watch::Receiver<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolCancellationHandle {
+    sender: watch::Sender<bool>,
+}
+
+impl ToolCancellation {
+    #[must_use]
+    pub fn new_pair() -> (ToolCancellationHandle, Self) {
+        let (sender, receiver) = watch::channel(false);
+        (ToolCancellationHandle { sender }, Self { receiver })
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.receiver.borrow()
+    }
+
+    pub async fn cancelled(&mut self) {
+        if self.is_cancelled() {
+            return;
+        }
+        while self.receiver.changed().await.is_ok() {
+            if self.is_cancelled() {
+                return;
+            }
+        }
+    }
+}
+
+impl ToolCancellationHandle {
+    pub fn cancel(&self) {
+        let _ = self.sender.send(true);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.sender.borrow()
+    }
 }
 
 #[async_trait]
@@ -66,6 +130,21 @@ impl BasicToolExecutor {
             error: Some(ToolError {
                 kind: ToolErrorKind::Validation,
                 message: message.into(),
+            }),
+        }
+    }
+
+    fn cancelled_result(stdout: &[u8], stderr: &[u8]) -> ToolResult {
+        ToolResult {
+            success: false,
+            output: json!({
+                "stdout": String::from_utf8_lossy(stdout).to_string(),
+                "stderr": String::from_utf8_lossy(stderr).to_string(),
+                "status": null,
+            }),
+            error: Some(ToolError {
+                kind: ToolErrorKind::Cancelled,
+                message: "tool execution cancelled".to_string(),
             }),
         }
     }
@@ -143,13 +222,27 @@ impl BasicToolExecutor {
         Ok(Ok(canonical))
     }
 
-    async fn run_shell(&self, command: &str, working_dir: &Path) -> Result<ToolResult> {
+    async fn run_shell(
+        &self,
+        command: &str,
+        working_dir: &Path,
+        cancellation: Option<ToolCancellation>,
+    ) -> Result<ToolResult> {
         let root = self.canonical_workspace_root(working_dir).await?;
-        let output = Self::kill_on_drop_command("sh")
-            .args(["-lc", command])
-            .current_dir(root)
-            .output()
-            .await?;
+        let mut process = Self::kill_on_drop_command("sh");
+        process.args(["-lc", command]).current_dir(root);
+        let output = tokio::select! {
+            () = async {
+                if let Some(mut cancellation) = cancellation {
+                    cancellation.cancelled().await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => {
+                return Ok(Self::cancelled_result(&[], &[]));
+            }
+            output = process.output() => output?,
+        };
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         if output.status.success() {
@@ -223,6 +316,7 @@ impl BasicToolExecutor {
         &self,
         command: &str,
         working_dir: &Path,
+        cancellation: Option<ToolCancellation>,
         output: &mut dyn ToolOutputStream,
     ) -> Result<ToolResult> {
         let root = self.canonical_workspace_root(working_dir).await?;
@@ -249,9 +343,20 @@ impl BasicToolExecutor {
         let mut stderr_buffer = [0_u8; 8192];
         let mut stdout_open = true;
         let mut stderr_open = true;
+        let mut cancellation = cancellation;
 
         while stdout_open || stderr_open {
             tokio::select! {
+                () = async {
+                    if let Some(cancellation) = cancellation.as_mut() {
+                        cancellation.cancelled().await;
+                    } else {
+                        pending::<()>().await;
+                    }
+                } => {
+                    let _ = child.kill().await;
+                    return Ok(Self::cancelled_result(&stdout, &stderr));
+                }
                 read = stdout_pipe.read(&mut stdout_buffer), if stdout_open => {
                     let read = read?;
                     if read == 0 {
@@ -452,7 +557,8 @@ impl ToolExecutor for BasicToolExecutor {
                     Ok(command) => command,
                     Err(error) => return Ok(error),
                 };
-                self.run_shell(command, &context.working_dir).await
+                self.run_shell(command, &context.working_dir, context.cancellation.clone())
+                    .await
             }
             "filesystem" => {
                 self.run_filesystem(&call.arguments, &context.working_dir)
@@ -487,8 +593,13 @@ impl ToolExecutor for BasicToolExecutor {
                     Ok(command) => command,
                     Err(error) => return Ok(error),
                 };
-                self.run_shell_streaming(command, &context.working_dir, output)
-                    .await
+                self.run_shell_streaming(
+                    command,
+                    &context.working_dir,
+                    context.cancellation.clone(),
+                    output,
+                )
+                .await
             }
             _ => {
                 let result = self.execute(call, context).await?;
@@ -519,6 +630,7 @@ impl ToolExecutor for BasicToolExecutor {
                     ToolErrorKind::Validation,
                     ToolErrorKind::ExecutionFailed,
                     ToolErrorKind::Timeout,
+                    ToolErrorKind::Cancelled,
                 ],
             },
             ToolSpec {
@@ -645,6 +757,7 @@ mod tests {
         assert_eq!(shell.input_schema["properties"]["command"]["minLength"], 1);
         assert!(shell.error_kinds.contains(&ToolErrorKind::Validation));
         assert!(shell.error_kinds.contains(&ToolErrorKind::Timeout));
+        assert!(shell.error_kinds.contains(&ToolErrorKind::Cancelled));
 
         let filesystem = find_spec("filesystem");
         assert_eq!(
@@ -686,12 +799,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: working_dir.to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(working_dir.to_path_buf()))
             .await
             .expect("execute");
 
@@ -720,9 +828,7 @@ mod tests {
         let result = executor
             .execute_streaming(
                 &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
+                &ToolContext::new(dir.path().to_path_buf()),
                 &mut output,
             )
             .await
@@ -750,9 +856,7 @@ mod tests {
         let result = executor
             .execute_streaming(
                 &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
+                &ToolContext::new(dir.path().to_path_buf()),
                 &mut output,
             )
             .await
@@ -783,9 +887,7 @@ mod tests {
             Duration::from_secs(5),
             executor.execute_streaming(
                 &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
+                &ToolContext::new(dir.path().to_path_buf()),
                 &mut output,
             ),
         )
@@ -819,9 +921,7 @@ mod tests {
             requested_by: AgentId::new(),
         };
 
-        let result = executor
-            .execute(&call, &ToolContext { working_dir: file })
-            .await;
+        let result = executor.execute(&call, &ToolContext::new(file)).await;
 
         assert!(result.is_err());
     }
@@ -838,12 +938,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -865,12 +960,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -894,12 +984,7 @@ mod tests {
 
         timeout(
             Duration::from_millis(50),
-            executor.execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            ),
+            executor.execute(&call, &ToolContext::new(dir.path().to_path_buf())),
         )
         .await
         .expect_err("execution future should be dropped by timeout");
@@ -908,6 +993,77 @@ mod tests {
         assert!(
             !marker.exists(),
             "timed-out shell command should not keep running after future drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_execution_can_be_cancelled_by_context() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("cancel-marker");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": "sleep 1; printf done > cancel-marker" }),
+            requested_by: AgentId::new(),
+        };
+        let (handle, cancellation) = ToolCancellation::new_pair();
+        let context = ToolContext::new(dir.path().to_path_buf()).with_cancellation(cancellation);
+
+        let execution = tokio::spawn(async move { executor.execute(&call, &context).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.cancel();
+
+        let result = execution.await.expect("join").expect("execute");
+        assert!(!result.success);
+        assert_eq!(
+            result.error.expect("cancelled error").kind,
+            ToolErrorKind::Cancelled
+        );
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "cancelled shell command should not keep running"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_streaming_execution_can_be_cancelled_by_context() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("stream-cancel-marker");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": "printf 'started\\n'; sleep 1; printf done > stream-cancel-marker" }),
+            requested_by: AgentId::new(),
+        };
+        let (handle, cancellation) = ToolCancellation::new_pair();
+        let context = ToolContext::new(dir.path().to_path_buf()).with_cancellation(cancellation);
+
+        let execution = tokio::spawn(async move {
+            let mut output = CapturedOutputStream::default();
+            let result = executor
+                .execute_streaming(&call, &context, &mut output)
+                .await?;
+            Ok::<_, anyhow::Error>((result, output.stdout_chunks))
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle.cancel();
+
+        let (result, chunks) = execution.await.expect("join").expect("execute streaming");
+        assert!(!result.success);
+        assert_eq!(
+            result.error.expect("cancelled error").kind,
+            ToolErrorKind::Cancelled
+        );
+        assert_eq!(chunks, vec!["started\n"]);
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "cancelled streaming shell command should not keep running"
         );
     }
 
@@ -925,12 +1081,7 @@ mod tests {
             requested_by: AgentId::new(),
         };
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -950,12 +1101,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -977,12 +1123,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -1004,12 +1145,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -1038,12 +1174,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await;
 
         let result = result.expect("execute");
@@ -1073,12 +1204,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await;
 
         let result = result.expect("execute");
@@ -1105,12 +1231,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await;
 
         let result = result.expect("execute");
@@ -1137,12 +1258,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -1172,12 +1288,7 @@ mod tests {
             };
 
             let result = executor
-                .execute(
-                    &call,
-                    &ToolContext {
-                        working_dir: dir.path().to_path_buf(),
-                    },
-                )
+                .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
                 .await
                 .expect("execute");
 
@@ -1201,12 +1312,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -1236,12 +1342,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: dir.path().to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(dir.path().to_path_buf()))
             .await
             .expect("execute");
 
@@ -1276,12 +1377,7 @@ mod tests {
         };
 
         let result = executor
-            .execute(
-                &call,
-                &ToolContext {
-                    working_dir: working_dir.to_path_buf(),
-                },
-            )
+            .execute(&call, &ToolContext::new(working_dir.to_path_buf()))
             .await
             .expect("execute");
 
