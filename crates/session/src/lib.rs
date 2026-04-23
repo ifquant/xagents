@@ -8,10 +8,10 @@ use tokio::fs;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
-    ControlPlaneBudgetSnapshot, ExecutionEvent, PlanControlKind, PlannedExecutionPath,
-    PlannerObservation, PlanningTraceId, QueueUpdateAction, ResumeConfirmationPattern,
-    ResumeProvenance, ResumeStopReason, SessionCompaction, SessionId, SessionMemoryPacket,
-    SessionSnapshot,
+    ControlPlaneBudgetSnapshot, ExecutionEvent, PendingToolApproval, PlanControlKind,
+    PlannedExecutionPath, PlannerObservation, PlanningTraceId, QueueUpdateAction,
+    ResumeConfirmationPattern, ResumeProvenance, ResumeStopReason, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot,
 };
 
 pub use xagents_core::ResumeConfirmationSource;
@@ -32,6 +32,7 @@ pub struct ResumedContext {
     pub memory_packet: Option<SessionMemoryPacket>,
     pub active_window_start_seq: u64,
     pub active_events: Vec<ExecutionEvent>,
+    pub pending_tool_approval: Option<PendingToolApproval>,
     pub turns_completed: u32,
     pub final_output: Option<String>,
 }
@@ -316,6 +317,39 @@ impl ResumedContext {
 
 impl SessionRecord {
     #[must_use]
+    pub fn pending_tool_approval_from_events(
+        events: &[ExecutionEvent],
+    ) -> Option<PendingToolApproval> {
+        let mut pending = Vec::<PendingToolApproval>::new();
+        for event in events {
+            match event {
+                ExecutionEvent::ToolCallRequested {
+                    trace_id,
+                    task_step_id,
+                    call,
+                } => {
+                    pending.retain(|approval| approval.call.id != call.id);
+                    pending.push(PendingToolApproval {
+                        trace_id: trace_id.clone(),
+                        task_step_id: task_step_id.clone(),
+                        call: call.clone(),
+                    });
+                }
+                ExecutionEvent::ToolCallApproved { call_id, .. }
+                | ExecutionEvent::ToolCallDenied { call_id, .. }
+                | ExecutionEvent::ToolCallStarted { call_id, .. }
+                | ExecutionEvent::ToolCallStdoutChunk { call_id, .. }
+                | ExecutionEvent::ToolCallCompleted { call_id, .. }
+                | ExecutionEvent::ToolCallFailed { call_id, .. } => {
+                    pending.retain(|approval| &approval.call.id != call_id);
+                }
+                _ => {}
+            }
+        }
+        pending.pop()
+    }
+
+    #[must_use]
     pub fn resumed_context(&self) -> ResumedContext {
         let active_window_start_seq = self
             .latest_compaction
@@ -343,6 +377,7 @@ impl SessionRecord {
             memory_packet,
             active_window_start_seq,
             active_events: self.active_events.clone(),
+            pending_tool_approval: Self::pending_tool_approval_from_events(&self.events),
             turns_completed,
             final_output,
         }
@@ -2670,6 +2705,7 @@ mod tests {
                 last_compaction_seq: Some(1),
                 state: ExecutionState::Running,
                 final_output: None,
+                pending_approval: None,
                 events_written: 1,
             })
             .await
@@ -2711,6 +2747,134 @@ mod tests {
         );
     }
 
+    fn pending_approval_call() -> ToolCall {
+        ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf pending" }),
+            requested_by: AgentId::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_context_recovers_pending_tool_approval_from_event_log() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let trace_id = PlanningTraceId::new();
+        let task_step_id = TaskStepId::new();
+        let call = pending_approval_call();
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: Some(task_step_id.clone()),
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+
+        let context = store
+            .resume(&session_id)
+            .await
+            .expect("resume")
+            .resumed_context();
+        let pending = context
+            .pending_tool_approval
+            .expect("pending tool approval");
+
+        assert_eq!(pending.trace_id, Some(trace_id));
+        assert_eq!(pending.task_step_id, Some(task_step_id));
+        assert_eq!(pending.call, call);
+    }
+
+    #[tokio::test]
+    async fn resume_context_drops_resolved_tool_approval() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let call = pending_approval_call();
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallDenied {
+                    trace_id: None,
+                    task_step_id: None,
+                    call_id: call.id.clone(),
+                    reason: "user denied".to_string(),
+                },
+            )
+            .await
+            .expect("append denial");
+
+        let context = store
+            .resume(&session_id)
+            .await
+            .expect("resume")
+            .resumed_context();
+
+        assert_eq!(context.pending_tool_approval, None);
+    }
+
+    #[tokio::test]
+    async fn pending_tool_approval_survives_compaction_active_window() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let call = pending_approval_call();
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        store
+            .write_compaction(&SessionCompaction {
+                session_id: session_id.clone(),
+                seq: 1,
+                source_event_count: 1,
+                active_events_from_seq: 2,
+                turns_compacted: 1,
+                summary: "summary after request".to_string(),
+                memory_packet: None,
+            })
+            .await
+            .expect("compaction");
+
+        let context = store
+            .resume(&session_id)
+            .await
+            .expect("resume")
+            .resumed_context();
+
+        assert!(context.active_events.is_empty());
+        assert_eq!(
+            context.pending_tool_approval.map(|pending| pending.call),
+            Some(call)
+        );
+    }
+
     #[tokio::test]
     async fn resume_accepts_legacy_compaction_without_memory_packet() {
         let dir = tempdir().expect("tempdir");
@@ -2737,6 +2901,7 @@ mod tests {
                 last_compaction_seq: Some(1),
                 state: ExecutionState::Running,
                 final_output: None,
+                pending_approval: None,
                 events_written: 1,
             })
             .await
@@ -2797,6 +2962,7 @@ mod tests {
                 last_compaction_seq: Some(1),
                 state: ExecutionState::Running,
                 final_output: None,
+                pending_approval: None,
                 events_written: 1,
             })
             .await
@@ -3445,6 +3611,7 @@ mod tests {
                     last_compaction_seq: None,
                     state: ExecutionState::Idle,
                     final_output: None,
+                    pending_approval: None,
                     events_written: 0,
                 })
                 .await
@@ -3518,6 +3685,7 @@ mod tests {
                     last_compaction_seq: None,
                     state: ExecutionState::Idle,
                     final_output: None,
+                    pending_approval: None,
                     events_written: 0,
                 })
                 .await
@@ -3679,6 +3847,7 @@ mod tests {
             last_compaction_seq: None,
             state: ExecutionState::Running,
             final_output: None,
+            pending_approval: None,
             events_written: 1,
         };
 
@@ -3826,6 +3995,7 @@ mod tests {
             last_compaction_seq: Some(1),
             state: ExecutionState::Completed,
             final_output: Some("done".to_string()),
+            pending_approval: None,
             events_written: 3,
         };
         let compaction = SessionCompaction {

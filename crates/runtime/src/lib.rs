@@ -470,6 +470,10 @@ impl PermissionGate for StaticPermissionGate {
             && profile.tool_allowlist.contains(&tool_call.tool_name);
         if allowed && profile.permission_policy.auto_allow {
             ApprovalDecision::Allow
+        } else if allowed {
+            ApprovalDecision::Pending {
+                reason: format!("tool {} requires approval", tool_call.tool_name),
+            }
         } else {
             ApprovalDecision::Deny {
                 reason: format!("tool {} is not auto-approved", tool_call.tool_name),
@@ -1950,9 +1954,7 @@ impl AgentRuntime {
 
     fn terminal_state(state: ExecutionState) -> ExecutionState {
         match state {
-            ExecutionState::Running
-            | ExecutionState::RunningTool
-            | ExecutionState::WaitingForApproval => ExecutionState::Completed,
+            ExecutionState::Running | ExecutionState::RunningTool => ExecutionState::Completed,
             other => other,
         }
     }
@@ -5177,16 +5179,17 @@ impl AgentRuntime {
                 | WorkerExecution::Knowledge { .. }
                 | WorkerExecution::Action { .. } => unreachable!(),
             };
-            self.persist_event(
-                &session_id,
-                &mut events,
-                ExecutionEvent::ToolCallRequested {
-                    trace_id: planning_trace_id.clone(),
-                    task_step_id: current_task_step_id.clone(),
-                    call: tool_call.clone(),
-                },
-            )
-            .await?;
+            last_state = self
+                .persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::ToolCallRequested {
+                        trace_id: planning_trace_id.clone(),
+                        task_step_id: current_task_step_id.clone(),
+                        call: tool_call.clone(),
+                    },
+                )
+                .await?;
 
             match self.permission_gate.evaluate(&tool_call, &profile).await {
                 ApprovalDecision::Allow => {
@@ -5270,6 +5273,36 @@ impl AgentRuntime {
                         continue;
                     }
                     break;
+                }
+                ApprovalDecision::Pending { reason } => {
+                    let snapshot_seq = events.len() as u64 + 1;
+                    let pending_approval = xagents_core::PendingToolApproval {
+                        trace_id: planning_trace_id.clone(),
+                        task_step_id: current_task_step_id.clone(),
+                        call: tool_call.clone(),
+                    };
+                    self.session_store
+                        .snapshot(&SessionSnapshot {
+                            session_id: session_id.clone(),
+                            task_id: task_id.clone(),
+                            seq: snapshot_seq,
+                            turns_completed,
+                            last_compaction_seq,
+                            state: ExecutionState::WaitingForApproval,
+                            final_output: Some(format!("waiting for approval: {reason}")),
+                            pending_approval: Some(pending_approval),
+                            events_written: snapshot_seq,
+                        })
+                        .await?;
+                    let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
+                    self.session_store.append(&session_id, &snapshotted).await?;
+                    events.push(snapshotted);
+                    return Ok(SessionHandle {
+                        session_id,
+                        task_id,
+                        final_output: format!("waiting for approval: {reason}"),
+                        state: last_state,
+                    });
                 }
             }
 
@@ -5743,6 +5776,7 @@ impl AgentRuntime {
                 last_compaction_seq: *last_compaction_seq,
                 state,
                 final_output: Some(final_output),
+                pending_approval: None,
                 events_written: snapshot_seq,
             })
             .await?;
@@ -6027,8 +6061,8 @@ mod tests {
 
         assert_eq!(
             decision,
-            ApprovalDecision::Deny {
-                reason: "tool shell is not auto-approved".to_string()
+            ApprovalDecision::Pending {
+                reason: "tool shell requires approval".to_string()
             }
         );
     }
@@ -6803,6 +6837,45 @@ mod tests {
 
         assert_eq!(handle.state, ExecutionState::Failed);
         assert!(handle.final_output.contains("tool denied"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_without_auto_allow_persists_waiting_for_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let handle = runtime
+            .start_task("shell:printf 'pending approval\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::WaitingForApproval);
+        assert!(handle.final_output.contains("waiting for approval"));
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        let snapshot = resumed.latest_snapshot.as_ref().expect("snapshot");
+        assert_eq!(snapshot.state, ExecutionState::WaitingForApproval);
+        assert!(snapshot.pending_approval.is_some());
+        assert!(resumed.resumed_context().pending_tool_approval.is_some());
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallRequested { call, .. } if call.tool_name == "shell"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallApproved { .. }
+                | ExecutionEvent::ToolCallStarted { .. }
+                | ExecutionEvent::TurnCompleted {
+                    actor: AgentRole::Worker,
+                    ..
+                }
+                | ExecutionEvent::SessionCompleted { .. }
+        )));
     }
 
     #[tokio::test]
@@ -12411,6 +12484,7 @@ mod tests {
                 last_compaction_seq: Some(1),
                 state: ExecutionState::Running,
                 final_output: None,
+                pending_approval: None,
                 events_written: 1,
             })
             .await

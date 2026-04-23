@@ -79,6 +79,13 @@ pub struct ToolCall {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingToolApproval {
+    pub trace_id: Option<PlanningTraceId>,
+    pub task_step_id: Option<TaskStepId>,
+    pub call: ToolCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolError {
     pub kind: ToolErrorKind,
     pub message: String,
@@ -713,6 +720,7 @@ impl AgentProfile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ApprovalDecision {
     Allow,
+    Pending { reason: String },
     Deny { reason: String },
 }
 
@@ -974,6 +982,8 @@ pub struct SessionSnapshot {
     pub last_compaction_seq: Option<u64>,
     pub state: ExecutionState,
     pub final_output: Option<String>,
+    #[serde(default)]
+    pub pending_approval: Option<PendingToolApproval>,
     pub events_written: u64,
 }
 
@@ -1036,6 +1046,23 @@ mod tests {
         let json = serde_json::to_string(&event).expect("serialize");
         let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn legacy_session_snapshot_defaults_pending_approval() {
+        let snapshot: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "session-legacy",
+            "task_id": "task-legacy",
+            "seq": 1,
+            "turns_completed": 0,
+            "last_compaction_seq": null,
+            "state": "Running",
+            "final_output": null,
+            "events_written": 1
+        }))
+        .expect("deserialize legacy snapshot");
+
+        assert_eq!(snapshot.pending_approval, None);
     }
 
     #[test]

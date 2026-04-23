@@ -2053,6 +2053,7 @@ mod tests {
                 last_compaction_seq: Some(5),
                 state: ExecutionState::Completed,
                 final_output: Some("final answer".to_string()),
+                pending_approval: None,
                 events_written: 11,
             }),
             latest_compaction: Some(SessionCompaction {
@@ -2073,6 +2074,7 @@ mod tests {
             active_events: vec![ExecutionEvent::SessionResumed {
                 session_id: session_id.clone(),
             }],
+            pending_tool_approval: None,
             turns_completed: 3,
             final_output: Some("final answer".to_string()),
         };
