@@ -59,15 +59,10 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn named(key: &str) -> Option<Self> {
-        match key {
-            "execution_event" => Some(Self::EXECUTION_EVENT),
-            "planner_context_packet" => Some(Self::PLANNER_CONTEXT_PACKET),
-            "session_compaction" => Some(Self::SESSION_COMPACTION),
-            "session_snapshot" => Some(Self::SESSION_SNAPSHOT),
-            "tool_call" => Some(Self::TOOL_CALL),
-            "tool_result" => Some(Self::TOOL_RESULT),
-            _ => None,
-        }
+        SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .find(|entry| entry.key_str() == key)
     }
 
     #[must_use]
