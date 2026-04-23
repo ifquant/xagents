@@ -241,6 +241,32 @@ cargo fmt --check
 - 外部控制面重复发送 cancel 不会改变 session 历史。
 - cancel 语义从“追加一个状态”收紧为“幂等的终态转换”。
 
+### Phase 12: Cancel Interruptible-State Guard
+
+- [x] 审计 `cancel_session(...)` 是否会把 completed / failed / timed-out session 事后改写成 cancelled。
+- [x] 仅允许非终态 session 进入 cancel；已 cancelled 保持幂等返回。
+- [x] completed / failed / timed-out session cancel 返回明确错误。
+- [x] 补 runtime 回归测试。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- cancel 表示用户中断正在进行或等待中的 session，不是重写历史终态。
+- cancelled 仍保持幂等；其它终态不会被覆盖。
+
+### Phase 13: Cancelled Approval Boundary Guard
+
+- [x] 审计 cancelled session 上 approve / deny pending tool call 的错误语义。
+- [x] cancelled session 的 approve / deny 直接返回明确 cancelled 错误，而不是模糊的 no pending approval。
+- [x] 复用 existing pending approval lookup 边界，不新增 API。
+- [x] 补 runtime 回归测试。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- cancel 后的外部 approval / denial 控制消息不会产生误导性错误。
+- cancelled 仍然优先于 pending reconstruction。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

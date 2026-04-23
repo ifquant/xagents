@@ -5861,6 +5861,15 @@ impl AgentRuntime {
                 state: ExecutionState::Cancelled,
             });
         }
+        if matches!(
+            snapshot.state,
+            ExecutionState::Completed | ExecutionState::Failed | ExecutionState::TimedOut
+        ) {
+            bail!(
+                "cannot cancel terminal session in state {:?}",
+                snapshot.state
+            );
+        }
         let mut events = record.events;
         self.persist_event(
             &session_id,
@@ -5896,6 +5905,13 @@ impl AgentRuntime {
     }
 
     fn pending_tool_approval(record: &SessionRecord) -> Result<PendingToolApproval> {
+        if record
+            .latest_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.state == ExecutionState::Cancelled)
+        {
+            bail!("session is cancelled");
+        }
         record
             .resumed_context()
             .pending_tool_approval
@@ -7633,29 +7649,60 @@ mod tests {
             .approve_pending_tool_call(pending.session_id, ToolCallId::new(), profile)
             .await
             .expect_err("cancelled session has no pending approval");
-        assert!(error.to_string().contains("no pending tool approval"));
+        assert!(error.to_string().contains("session is cancelled"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_pending_tool_denial_is_rejected_explicitly() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'deny after cancel\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        let error = runtime
+            .deny_pending_tool_call(
+                pending.session_id,
+                ToolCallId::new(),
+                "too late".to_string(),
+                profile,
+            )
+            .await
+            .expect_err("cancelled session should reject denial");
+
+        assert!(error.to_string().contains("session is cancelled"));
     }
 
     #[tokio::test]
     async fn continue_session_rejects_cancelled_session() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
 
-        let completed = runtime
-            .start_task(
-                "shell:printf 'before cancel\\n'".to_string(),
-                shell_auto_approved_profile(),
-            )
+        let pending = runtime
+            .start_task("shell:printf 'before cancel\\n'".to_string(), profile)
             .await
             .expect("start task");
         runtime
-            .cancel_session(completed.session_id.clone(), "user interrupt".to_string())
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
             .await
             .expect("cancel session");
 
         let error = runtime
             .continue_session(
-                completed.session_id,
+                pending.session_id,
                 "shell:printf 'after cancel\\n'".to_string(),
                 shell_auto_approved_profile(),
             )
@@ -7673,12 +7720,11 @@ mod tests {
     async fn cancel_session_is_idempotent() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
 
         let handle = runtime
-            .start_task(
-                "shell:printf 'before cancel\\n'".to_string(),
-                shell_auto_approved_profile(),
-            )
+            .start_task("shell:printf 'before cancel\\n'".to_string(), profile)
             .await
             .expect("start task");
         let first = runtime
@@ -7711,6 +7757,27 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_session_rejects_completed_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'already done\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        let error = runtime
+            .cancel_session(handle.session_id, "too late".to_string())
+            .await
+            .expect_err("completed session should not be cancelled");
+
+        assert!(error.to_string().contains("cannot cancel terminal session"));
     }
 
     #[tokio::test]
