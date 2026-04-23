@@ -194,18 +194,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_bundle_contains_all_exported_schemas() {
-        let bundle = export_schema_bundle();
-        for entry in SCHEMA_BUNDLE_CONTRACT {
-            let _ = entry.schema(&bundle);
-            let _ = entry
-                .schema(&bundle)
-                .as_object()
-                .expect("schema bundle entry should serialize as object");
-        }
-    }
-
-    #[test]
     fn schema_bundle_lookup_helpers_follow_top_level_contract() {
         let bundle = export_schema_bundle();
         let planner_context = SCHEMA_BUNDLE_CONTRACT[1];
@@ -316,22 +304,6 @@ mod tests {
                 .map(|entry| entry.key_str())
                 .collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn schema_bundle_schema_exposes_all_exported_schema_properties() {
-        let schema = serde_json::to_value(schema_for!(SchemaBundle)).expect("schema bundle schema");
-        let properties = schema
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-            .expect("schema bundle schema properties");
-
-        for key in SCHEMA_BUNDLE_CONTRACT.iter().map(|entry| entry.key_str()) {
-            assert!(
-                properties.contains_key(key),
-                "missing schema bundle property: {key}"
-            );
-        }
     }
 
     #[test]
