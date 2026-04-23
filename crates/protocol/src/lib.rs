@@ -20,11 +20,20 @@ impl SchemaBundleShape {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SchemaBundleContractEntry {
     key: &'static str,
     shape: SchemaBundleShape,
+    schema_accessor: for<'a> fn(&'a SchemaBundle) -> &'a Value,
 }
+
+impl PartialEq for SchemaBundleContractEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.shape == other.shape
+    }
+}
+
+impl Eq for SchemaBundleContractEntry {}
 
 impl SchemaBundleContractEntry {
     pub const EXECUTION_EVENT: Self = SCHEMA_BUNDLE_CONTRACT[0];
@@ -54,15 +63,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
-        match self.key {
-            "execution_event" => &bundle.execution_event,
-            "planner_context_packet" => &bundle.planner_context_packet,
-            "session_compaction" => &bundle.session_compaction,
-            "session_snapshot" => &bundle.session_snapshot,
-            "tool_call" => &bundle.tool_call,
-            "tool_result" => &bundle.tool_result,
-            _ => panic!("missing schema bundle dispatch for {}", self.key),
-        }
+        (self.schema_accessor)(bundle)
     }
 
     #[must_use]
@@ -166,26 +167,32 @@ pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 6] = [
     SchemaBundleContractEntry {
         key: "execution_event",
         shape: SchemaBundleShape::VariantOneOf,
+        schema_accessor: |bundle| &bundle.execution_event,
     },
     SchemaBundleContractEntry {
         key: "planner_context_packet",
         shape: SchemaBundleShape::Object,
+        schema_accessor: |bundle| &bundle.planner_context_packet,
     },
     SchemaBundleContractEntry {
         key: "session_compaction",
         shape: SchemaBundleShape::Object,
+        schema_accessor: |bundle| &bundle.session_compaction,
     },
     SchemaBundleContractEntry {
         key: "session_snapshot",
         shape: SchemaBundleShape::Object,
+        schema_accessor: |bundle| &bundle.session_snapshot,
     },
     SchemaBundleContractEntry {
         key: "tool_call",
         shape: SchemaBundleShape::Object,
+        schema_accessor: |bundle| &bundle.tool_call,
     },
     SchemaBundleContractEntry {
         key: "tool_result",
         shape: SchemaBundleShape::Object,
+        schema_accessor: |bundle| &bundle.tool_result,
     },
 ];
 
