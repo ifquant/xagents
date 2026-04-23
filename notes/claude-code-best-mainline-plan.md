@@ -267,6 +267,18 @@ cargo fmt --check
 - cancel 后的外部 approval / denial 控制消息不会产生误导性错误。
 - cancelled 仍然优先于 pending reconstruction。
 
+### Phase 14: Runtime Timeout Abort Boundary
+
+- [x] 对照 `claude-code-best` abort / interrupt 主链，确认本轮不引入实时 running task registry。
+- [x] 在 runtime 层验证已有 timeout wrapper 会 drop shell execution future，并触发 tools 层 `kill_on_drop`。
+- [x] 补回归测试，确保 timed-out shell command 不会在 session 已 `TimedOut` 后继续写入副作用。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- timeout 不只是返回 `ExecutionState::TimedOut`，还会切断当前 shell 子进程继续执行的路径。
+- 实时外部 cancel / abort signal 仍是后续独立阶段，不能把本阶段误写成完整抢占式取消。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

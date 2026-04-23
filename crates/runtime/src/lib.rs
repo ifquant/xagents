@@ -8032,6 +8032,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_out_shell_process_does_not_keep_running() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("timeout-marker");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.timeout_secs = 1;
+
+        let handle = runtime
+            .start_task(
+                "shell:printf started > timeout-marker; sleep 2; printf finished >> timeout-marker"
+                    .to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::TimedOut);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let marker_content = tokio::fs::read_to_string(&marker).await.unwrap_or_default();
+        assert!(
+            !marker_content.contains("finished"),
+            "timed-out runtime shell command should not continue after the task future is dropped"
+        );
+    }
+
+    #[tokio::test]
     async fn search_turn_can_schedule_follow_up_read() {
         let dir = tempdir().expect("tempdir");
         let content_dir = dir.path().join("content");
