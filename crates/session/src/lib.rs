@@ -321,17 +321,29 @@ impl SessionRecord {
         events: &[ExecutionEvent],
     ) -> Option<PendingToolApproval> {
         let mut pending = Vec::<PendingToolApproval>::new();
+        let mut current_worker_turn: Option<(u32, String)> = None;
         for event in events {
             match event {
+                ExecutionEvent::TurnStarted {
+                    turn_index,
+                    actor: xagents_core::AgentRole::Worker,
+                    prompt,
+                } => {
+                    current_worker_turn = Some((*turn_index, prompt.clone()));
+                }
                 ExecutionEvent::ToolCallRequested {
                     trace_id,
                     task_step_id,
                     call,
                 } => {
                     pending.retain(|approval| approval.call.id != call.id);
+                    let (turn_index, worker_prompt) = current_worker_turn.clone().unzip();
                     pending.push(PendingToolApproval {
                         trace_id: trace_id.clone(),
                         task_step_id: task_step_id.clone(),
+                        turn_index,
+                        worker_source_request: worker_prompt.clone(),
+                        worker_prompt,
                         call: call.clone(),
                     });
                 }
@@ -2821,6 +2833,45 @@ mod tests {
             )
             .await
             .expect("append denial");
+
+        let context = store
+            .resume(&session_id)
+            .await
+            .expect("resume")
+            .resumed_context();
+
+        assert_eq!(context.pending_tool_approval, None);
+    }
+
+    #[tokio::test]
+    async fn resume_context_drops_approved_tool_approval() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let call = pending_approval_call();
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallApproved {
+                    trace_id: None,
+                    task_step_id: None,
+                    call_id: call.id,
+                },
+            )
+            .await
+            .expect("append approval");
 
         let context = store
             .resume(&session_id)

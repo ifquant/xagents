@@ -17,7 +17,7 @@ use xagents_core::{
     DelegationMergeDirective, DelegationObservation, DelegationRequest, DelegationResult,
     DelegationResultContract, DelegationResultKind, DelegationResultPayload, DelegationStatus,
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
-    ModelFollowUpDirective, PermissionDeniedObservation, PlanControlKind,
+    ModelFollowUpDirective, PendingToolApproval, PermissionDeniedObservation, PlanControlKind,
     PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
     RecoveryClass, ResumeConfirmationPattern, ResumeConfirmationSource,
@@ -5276,9 +5276,12 @@ impl AgentRuntime {
                 }
                 ApprovalDecision::Pending { reason } => {
                     let snapshot_seq = events.len() as u64 + 1;
-                    let pending_approval = xagents_core::PendingToolApproval {
+                    let pending_approval = PendingToolApproval {
                         trace_id: planning_trace_id.clone(),
                         task_step_id: current_task_step_id.clone(),
+                        turn_index: Some(turn_index),
+                        worker_prompt: Some(worker_prompt.clone()),
+                        worker_source_request: Some(worker_source_request.clone()),
                         call: tool_call.clone(),
                     };
                     self.session_store
@@ -5793,6 +5796,425 @@ impl AgentRuntime {
     pub async fn resume_context(&self, session_id: &SessionId) -> Result<ResumedContext> {
         let record = self.session_store.resume(session_id).await?;
         Ok(record.resumed_context())
+    }
+
+    fn pending_tool_approval(record: &SessionRecord) -> Result<PendingToolApproval> {
+        record
+            .resumed_context()
+            .pending_tool_approval
+            .ok_or_else(|| anyhow!("session has no pending tool approval"))
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn approve_pending_tool_call(
+        &self,
+        session_id: SessionId,
+        call_id: ToolCallId,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
+        self.validate_execution_profile(&profile)?;
+        let record = self.session_store.resume(&session_id).await?;
+        let pending = Self::pending_tool_approval(&record)?;
+        if pending.call.id != call_id {
+            return Err(anyhow!(
+                "pending tool approval call id mismatch: expected `{}`, got `{}`",
+                pending.call.id.0,
+                call_id.0
+            ));
+        }
+        if !profile.tool_allowlist.contains(&pending.call.tool_name) {
+            return Err(anyhow!(
+                "tool `{}` is not enabled in tool_allowlist",
+                pending.call.tool_name
+            ));
+        }
+        let snapshot = record
+            .latest_snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow!("pending approval session is missing snapshot"))?;
+        let task_id = snapshot.task_id.clone();
+        let mut events = record.events;
+        let mut turns_completed = snapshot.turns_completed;
+        let mut last_compacted_turns_completed = record
+            .latest_compaction
+            .as_ref()
+            .map(|compaction| compaction.turns_compacted);
+        let mut last_compaction_seq = snapshot.last_compaction_seq;
+        let turn_index = pending.turn_index.unwrap_or(turns_completed);
+        let worker_prompt = pending
+            .worker_prompt
+            .clone()
+            .unwrap_or_else(|| pending.call.tool_name.clone());
+        let task_step_id = pending.task_step_id.clone();
+        let trace_id = pending.trace_id.clone();
+        let call = pending.call.clone();
+
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::ToolCallApproved {
+                trace_id: trace_id.clone(),
+                task_step_id: task_step_id.clone(),
+                call_id: call.id.clone(),
+            },
+        )
+        .await?;
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::ToolCallStarted {
+                trace_id: trace_id.clone(),
+                task_step_id: task_step_id.clone(),
+                call_id: call.id.clone(),
+                tool_name: call.tool_name.clone(),
+            },
+        )
+        .await?;
+
+        let tool_context = ToolContext {
+            working_dir: self.working_dir.clone(),
+        };
+        let streaming_tool = self.tool_supports_streaming(&call.tool_name);
+        let tool_executor = Arc::clone(&self.tool_executor);
+        let execution_result = if streaming_tool {
+            let mut output_stream = RuntimeToolOutputStream {
+                runtime: self,
+                session_id: &session_id,
+                events: &mut events,
+                trace_id: trace_id.clone(),
+                task_step_id: task_step_id.clone(),
+                call_id: call.id.clone(),
+            };
+            timeout(
+                Duration::from_secs(profile.timeout_secs),
+                tool_executor.execute_streaming(&call, &tool_context, &mut output_stream),
+            )
+            .await
+        } else {
+            timeout(
+                Duration::from_secs(profile.timeout_secs),
+                tool_executor.execute(&call, &tool_context),
+            )
+            .await
+        };
+
+        let (final_output, final_state, outcome) = match execution_result {
+            Ok(Ok(tool_result)) if tool_result.success => {
+                if !streaming_tool
+                    && let Some(stdout) = tool_result
+                        .output
+                        .get("stdout")
+                        .and_then(|value| value.as_str())
+                    && !stdout.trim().is_empty()
+                {
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::ToolCallStdoutChunk {
+                            trace_id: trace_id.clone(),
+                            task_step_id: task_step_id.clone(),
+                            call_id: call.id.clone(),
+                            chunk: stdout.to_string(),
+                        },
+                    )
+                    .await?;
+                }
+                self.persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::ToolCallCompleted {
+                        trace_id: trace_id.clone(),
+                        task_step_id: task_step_id.clone(),
+                        call_id: call.id.clone(),
+                        result: tool_result.clone(),
+                    },
+                )
+                .await?;
+                let merged = merge_result(&worker_prompt, &tool_result);
+                self.persist_event(
+                    &session_id,
+                    &mut events,
+                    ExecutionEvent::MessageMerged {
+                        trace_id: trace_id.clone(),
+                        task_step_id: task_step_id.clone(),
+                        content: merged.clone(),
+                    },
+                )
+                .await?;
+                if let Some(task_step_id) = &task_step_id {
+                    self.persist_event(
+                        &session_id,
+                        &mut events,
+                        ExecutionEvent::TaskStepCompleted {
+                            trace_id: trace_id.clone(),
+                            task_step_id: task_step_id.clone(),
+                            summary: merged.lines().next().unwrap_or_default().to_string(),
+                        },
+                    )
+                    .await?;
+                }
+                (merged, ExecutionState::Completed, "completed")
+            }
+            Ok(Ok(tool_result)) => {
+                let error = tool_result.error.unwrap_or(ToolError {
+                    kind: ToolErrorKind::ExecutionFailed,
+                    message: "tool failed without explicit error".to_string(),
+                });
+                self.persist_tool_approval_failure(
+                    &session_id,
+                    &mut events,
+                    trace_id.clone(),
+                    task_step_id.clone(),
+                    &call,
+                    &error,
+                )
+                .await?;
+                (
+                    format!("tool execution failed: {}", error.message),
+                    ExecutionState::Failed,
+                    "failed",
+                )
+            }
+            Ok(Err(error)) => {
+                let error = ToolError {
+                    kind: ToolErrorKind::ExecutionFailed,
+                    message: error.to_string(),
+                };
+                self.persist_tool_approval_failure(
+                    &session_id,
+                    &mut events,
+                    trace_id.clone(),
+                    task_step_id.clone(),
+                    &call,
+                    &error,
+                )
+                .await?;
+                (
+                    format!("tool execution failed: {}", error.message),
+                    ExecutionState::Failed,
+                    "failed",
+                )
+            }
+            Err(_) => {
+                self.persist_event(&session_id, &mut events, ExecutionEvent::SessionTimedOut)
+                    .await?;
+                (
+                    "task timed out".to_string(),
+                    ExecutionState::TimedOut,
+                    "timed_out",
+                )
+            }
+        };
+
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::TurnCompleted {
+                turn_index,
+                actor: AgentRole::Worker,
+                outcome: outcome.to_string(),
+                continue_to_next: false,
+            },
+        )
+        .await?;
+        turns_completed += 1;
+        self.finalize_session(
+            &session_id,
+            &task_id,
+            &mut events,
+            final_state.clone(),
+            final_output.clone(),
+            turns_completed,
+            &mut last_compacted_turns_completed,
+            &mut last_compaction_seq,
+        )
+        .await?;
+        Ok(SessionHandle {
+            session_id,
+            task_id,
+            final_output,
+            state: final_state,
+        })
+    }
+
+    async fn persist_tool_approval_failure(
+        &self,
+        session_id: &SessionId,
+        events: &mut Vec<ExecutionEvent>,
+        trace_id: Option<PlanningTraceId>,
+        task_step_id: Option<TaskStepId>,
+        call: &ToolCall,
+        error: &ToolError,
+    ) -> Result<()> {
+        self.persist_event(
+            session_id,
+            events,
+            ExecutionEvent::ToolCallFailed {
+                trace_id: trace_id.clone(),
+                task_step_id: task_step_id.clone(),
+                call_id: call.id.clone(),
+                error: error.clone(),
+            },
+        )
+        .await?;
+        if let Some(task_step_id) = task_step_id {
+            self.persist_event(
+                session_id,
+                events,
+                ExecutionEvent::TaskStepFailed {
+                    trace_id,
+                    task_step_id,
+                    reason: error.message.clone(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn deny_pending_tool_call(
+        &self,
+        session_id: SessionId,
+        call_id: ToolCallId,
+        reason: String,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
+        self.validate_execution_profile(&profile)?;
+        let record = self.session_store.resume(&session_id).await?;
+        let pending = Self::pending_tool_approval(&record)?;
+        if pending.call.id != call_id {
+            return Err(anyhow!(
+                "pending tool approval call id mismatch: expected `{}`, got `{}`",
+                pending.call.id.0,
+                call_id.0
+            ));
+        }
+        let snapshot = record
+            .latest_snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow!("pending approval session is missing snapshot"))?;
+        let task_id = snapshot.task_id.clone();
+        let mut events = record.events;
+        let mut turns_completed = snapshot.turns_completed;
+        let mut last_compacted_turns_completed = record
+            .latest_compaction
+            .as_ref()
+            .map(|compaction| compaction.turns_compacted);
+        let mut last_compaction_seq = snapshot.last_compaction_seq;
+        let turn_index = pending.turn_index.unwrap_or(turns_completed);
+        let worker_prompt = pending
+            .worker_prompt
+            .clone()
+            .unwrap_or_else(|| pending.call.tool_name.clone());
+        let worker_source_request = pending
+            .worker_source_request
+            .clone()
+            .unwrap_or_else(|| worker_prompt.clone());
+
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::ToolCallDenied {
+                trace_id: pending.trace_id.clone(),
+                task_step_id: pending.task_step_id.clone(),
+                call_id: pending.call.id.clone(),
+                reason: reason.clone(),
+            },
+        )
+        .await?;
+
+        let deny_observation = Self::permission_denied_observation(
+            &worker_source_request,
+            &pending.call.tool_name,
+            &reason,
+        );
+        let mut planner_rounds_used = Self::count_prior_planner_rounds(&events);
+        let critic_reviews_used = Self::count_prior_critic_reviews(&events);
+        let decision = self
+            .preplan_coordinator_turn(
+                CoordinatorTurn {
+                    prompt: worker_prompt,
+                    observation: CoordinatorObservation::PermissionDenied {
+                        observation: deny_observation,
+                    },
+                },
+                &profile,
+                0,
+                turns_completed,
+                0,
+                &mut planner_rounds_used,
+                critic_reviews_used,
+            )
+            .await;
+        if let Some(PlannedTurn::PreparedCoordinator {
+            coordinator,
+            decision,
+        }) = decision
+        {
+            self.persist_event(
+                &session_id,
+                &mut events,
+                ExecutionEvent::CoordinatorObservationRecorded {
+                    trace_id: decision.planning_trace_id.clone(),
+                    task_step_id: None,
+                    turn_index,
+                    preplanned: decision.preplanned,
+                    non_consuming_resumed: decision.non_consuming_resumed,
+                    observation: Self::planner_observation_from_coordinator(
+                        &coordinator.observation,
+                    ),
+                    control_plane_budget: decision.control_plane_budget.clone(),
+                },
+            )
+            .await?;
+            let mut turn_queue = VecDeque::new();
+            let mut active_queue = None;
+            let mut spawned_children = 0;
+            self.persist_coordinator_decision(
+                &session_id,
+                &mut events,
+                &mut turn_queue,
+                &mut active_queue,
+                &mut spawned_children,
+                turn_index,
+                &coordinator.prompt,
+                *decision,
+                AgentId::new(),
+                true,
+            )
+            .await?;
+        }
+        let final_output = format!("tool denied: {reason}");
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::TurnCompleted {
+                turn_index,
+                actor: AgentRole::Worker,
+                outcome: "denied".to_string(),
+                continue_to_next: false,
+            },
+        )
+        .await?;
+        turns_completed += 1;
+        self.finalize_session(
+            &session_id,
+            &task_id,
+            &mut events,
+            ExecutionState::Failed,
+            final_output.clone(),
+            turns_completed,
+            &mut last_compacted_turns_completed,
+            &mut last_compaction_seq,
+        )
+        .await?;
+        Ok(SessionHandle {
+            session_id,
+            task_id,
+            final_output,
+            state: ExecutionState::Failed,
+        })
     }
 }
 
@@ -6876,6 +7298,194 @@ mod tests {
                 }
                 | ExecutionEvent::SessionCompleted { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn approval_resume_executes_pending_tool_call() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending_handle = runtime
+            .start_task(
+                "shell:printf 'approved pending\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let pending_call_id = runtime
+            .resume_context(&pending_handle.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .call
+            .id;
+
+        let approved = runtime
+            .approve_pending_tool_call(
+                pending_handle.session_id.clone(),
+                pending_call_id.clone(),
+                profile,
+            )
+            .await
+            .expect("approve pending tool");
+
+        assert_eq!(approved.state, ExecutionState::Completed);
+        assert_eq!(approved.final_output.trim(), "approved pending");
+        let resumed = runtime
+            .resume_session(&approved.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.resumed_context().pending_tool_approval.is_none());
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallApproved { call_id, .. } if *call_id == pending_call_id
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallStarted { call_id, .. } if *call_id == pending_call_id
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallCompleted { call_id, result, .. }
+                if *call_id == pending_call_id && result.success
+        )));
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    ExecutionEvent::ToolCallRequested { call, .. } if call.id == pending_call_id
+                ))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn denial_resume_replans_from_pending_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending_handle = runtime
+            .start_task(
+                "shell:printf 'deny recovery\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let pending_call_id = runtime
+            .resume_context(&pending_handle.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .call
+            .id;
+        let denied = runtime
+            .deny_pending_tool_call(
+                pending_handle.session_id.clone(),
+                pending_call_id.clone(),
+                "tool shell is not auto-approved".to_string(),
+                profile,
+            )
+            .await
+            .expect("deny pending tool");
+
+        assert_eq!(denied.state, ExecutionState::Failed);
+        let resumed = runtime
+            .resume_session(&denied.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.resumed_context().pending_tool_approval.is_none());
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                observation: PlannerObservation::PermissionDenied(PermissionDeniedObservation {
+                    tool_name,
+                    denial_reason,
+                    ..
+                }),
+                ..
+            } if tool_name == "shell" && denial_reason.contains("not auto-approved")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "fs:list:."
+                    && reason.contains("replan after permission denial")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallStarted { call_id, .. } if *call_id == pending_call_id
+        )));
+    }
+
+    #[tokio::test]
+    async fn cannot_approve_resolved_pending_tool_call_twice() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending_handle = runtime
+            .start_task(
+                "shell:printf 'approve once\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let pending_call_id = runtime
+            .resume_context(&pending_handle.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .call
+            .id;
+        runtime
+            .approve_pending_tool_call(
+                pending_handle.session_id.clone(),
+                pending_call_id.clone(),
+                profile.clone(),
+            )
+            .await
+            .expect("first approval");
+
+        let error = runtime
+            .approve_pending_tool_call(pending_handle.session_id, pending_call_id, profile)
+            .await
+            .expect_err("second approval should fail");
+
+        assert!(error.to_string().contains("no pending tool approval"));
+    }
+
+    #[tokio::test]
+    async fn stale_pending_tool_call_approval_is_rejected() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending_handle = runtime
+            .start_task(
+                "shell:printf 'stale approval\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let error = runtime
+            .approve_pending_tool_call(pending_handle.session_id, ToolCallId::new(), profile)
+            .await
+            .expect_err("stale call id should fail");
+
+        assert!(error.to_string().contains("call id mismatch"));
     }
 
     #[tokio::test]

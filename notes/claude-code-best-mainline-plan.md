@@ -180,8 +180,8 @@ cargo fmt --check
 - [x] 把 permission path 从二元 allow/deny 推进到可等待 approval 的 suspended state。本轮先覆盖 allowlisted-but-not-auto-allowed tool 的 pending boundary。
 - [x] 让 `ExecutionState::WaitingForApproval` 成为真实 runtime 状态，而不是只存在于事件状态机里。本轮已让 runtime 写入 waiting snapshot 并返回 `SessionHandle.state=WaitingForApproval`。
 - [x] 让 session / resume 能从完整事件流恢复 pending approval，而不是依赖 active window 或 snapshot state。
-- [ ] 支持 approval 后继续执行同一个 tool call，denial 后仍进入现有 replan path。
-- [ ] 补中文教程并提交。
+- [x] 支持 approval 后继续执行同一个 tool call，denial 后仍进入现有 replan path。
+- [x] 补中文教程并提交。
 
 完成标准：
 

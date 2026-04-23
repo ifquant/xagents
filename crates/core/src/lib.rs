@@ -82,6 +82,12 @@ pub struct ToolCall {
 pub struct PendingToolApproval {
     pub trace_id: Option<PlanningTraceId>,
     pub task_step_id: Option<TaskStepId>,
+    #[serde(default)]
+    pub turn_index: Option<u32>,
+    #[serde(default)]
+    pub worker_prompt: Option<String>,
+    #[serde(default)]
+    pub worker_source_request: Option<String>,
     pub call: ToolCall,
 }
 
