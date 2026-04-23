@@ -33,17 +33,15 @@
 - 工具调用已经进入主事件流：request / approval / start / stdout / completed / failed / merge / replan 都有主路径。
 - Compaction 已经不是纯 persistence：latest compaction 会影响 active window、`ResumedContext`、planner prompt、memory packet 和 active queue restoration。
 
-### 当前最大缺口
+### 当前主线状态
 
-compaction 的消费点已经进入主线，但触发策略仍偏 `finalize_session(...)` checkpoint：
+Phase 1-4 已经完成第一轮 `claude-code-best` runtime 主线收口：
 
-- 默认 hook 是 noop。
-- `HistoryWindowCompactionHook` 是启发式 summary。
-- 还没有运行中 compaction checkpoint。
+- `Run` / `Continue` 统一进入 runtime 主循环，`Resume` 明确保持只读恢复入口。
+- compaction 已经从纯 persistence 进入行为链：运行中 checkpoint、latest compaction、`ResumedContext`、planner prompt、memory packet 和 active queue restoration 已闭环。
+- tool orchestration 已经通过现有 typed event / planner observation / trace replay surface 完成主链验证，本轮没有新增下游契约。
 
-因此下一片行为实现优先做：
-
-- 运行中 compaction checkpoint
+下一阶段不再沿 `protocol/schema` 惯性推进；只有当新的 runtime/session/tool 主线行为需要 first-class contract 或用户可见入口时，才进入被动配套层。
 
 ## 执行 Checklist
 
