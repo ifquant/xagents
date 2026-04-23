@@ -44,18 +44,6 @@ impl SchemaBundleKey {
     }
 
     #[must_use]
-    pub const fn entry(self) -> SchemaBundleContractEntry {
-        match self {
-            Self::ExecutionEvent => SchemaBundleContractEntry::EXECUTION_EVENT,
-            Self::PlannerContextPacket => SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET,
-            Self::SessionCompaction => SchemaBundleContractEntry::SESSION_COMPACTION,
-            Self::SessionSnapshot => SchemaBundleContractEntry::SESSION_SNAPSHOT,
-            Self::ToolCall => SchemaBundleContractEntry::TOOL_CALL,
-            Self::ToolResult => SchemaBundleContractEntry::TOOL_RESULT,
-        }
-    }
-
-    #[must_use]
     pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
         match self {
             Self::ExecutionEvent => &bundle.execution_event,
@@ -351,16 +339,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            SchemaBundleKey::ExecutionEvent.entry(),
-            SchemaBundleContractEntry::EXECUTION_EVENT
-        );
-        assert_eq!(
             SchemaBundleContractEntry::EXECUTION_EVENT.shape(),
             SchemaBundleShape::VariantOneOf
-        );
-        assert_eq!(
-            SchemaBundleKey::ToolCall.entry(),
-            SchemaBundleContractEntry::TOOL_CALL
         );
         assert_eq!(
             SchemaBundleContractEntry::TOOL_CALL.shape(),
