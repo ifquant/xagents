@@ -63,13 +63,13 @@ compaction 的消费点已经进入主线，但触发策略仍偏 `finalize_sess
 
 ### Phase 1: 运行中 Compaction Checkpoint
 
-- [ ] 在 `runtime` 主循环中增加受 `CompactionHook` 控制的运行中 checkpoint。
-- [ ] 避免重复 compact 同一事件窗口。
-- [ ] 保持默认 `NoopCompactionHook` 行为不变。
-- [ ] 复用现有 `CompactionRequested -> write_compaction -> CompactionCompleted` 事件/落盘语义。
-- [ ] 补 runtime 测试：多 turn session 在 finalize 前能写出 compaction。
-- [ ] 补 resume 测试：运行中 compaction 生成的 memory packet 能被 `resume_context` 和 planner prompt 消费。
-- [ ] 补中文教程并提交。
+- [x] 在 `runtime` 主循环中增加受 `CompactionHook` 控制的运行中 checkpoint。
+- [x] 避免重复 compact 同一事件窗口。
+- [x] 保持默认 `NoopCompactionHook` 行为不变。
+- [x] 复用现有 `CompactionRequested -> write_compaction -> CompactionCompleted` 事件/落盘语义。
+- [x] 补 runtime 测试：多 turn session 在 finalize 前能写出 compaction。
+- [x] 补 resume 测试：运行中 compaction 生成的 memory packet 能被 `resume_context` 和 planner prompt 消费。
+- [x] 补中文教程并提交。
 
 完成标准：
 

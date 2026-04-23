@@ -3907,8 +3907,17 @@ impl AgentRuntime {
         self.validate_execution_profile(&profile)?;
         let session_id = SessionId::new();
         let task_id = TaskId::new();
-        self.run_session(session_id, task_id, input, profile, Vec::new(), None, 0)
-            .await
+        self.run_session(
+            session_id,
+            task_id,
+            input,
+            profile,
+            Vec::new(),
+            None,
+            0,
+            None,
+        )
+        .await
     }
 
     #[instrument(skip(self, profile))]
@@ -3933,6 +3942,10 @@ impl AgentRuntime {
             record.events,
             Some(context.clone()),
             context.turns_completed,
+            record
+                .latest_compaction
+                .as_ref()
+                .map(|compaction| compaction.seq),
         )
         .await
     }
@@ -3947,12 +3960,17 @@ impl AgentRuntime {
         mut events: Vec<ExecutionEvent>,
         resumed_context: Option<ResumedContext>,
         initial_turns_completed: u32,
+        initial_last_compaction_seq: Option<u64>,
     ) -> Result<SessionHandle> {
         let coordinator_id = AgentId::new();
         let worker_id = AgentId::new();
         let mut spawned_children = 0_u8;
         let mut tool_calls_used = 0_u32;
         let mut turns_completed = initial_turns_completed;
+        let mut last_compacted_turns_completed = resumed_context
+            .as_ref()
+            .and_then(|context| context.summary.as_ref().map(|_| context.turns_completed));
+        let mut last_compaction_seq = initial_last_compaction_seq;
         let initial_observation = if let Some(context) = &resumed_context {
             self.persist_event(
                 &session_id,
@@ -4067,6 +4085,8 @@ impl AgentRuntime {
                 Self::terminal_state(state.clone()),
                 final_output.clone(),
                 turns_completed,
+                &mut last_compacted_turns_completed,
+                &mut last_compaction_seq,
             )
             .await?;
             return Ok(SessionHandle {
@@ -4108,6 +4128,8 @@ impl AgentRuntime {
                 Self::terminal_state(state.clone()),
                 final_output.clone(),
                 turns_completed,
+                &mut last_compacted_turns_completed,
+                &mut last_compaction_seq,
             )
             .await?;
             return Ok(SessionHandle {
@@ -4147,6 +4169,8 @@ impl AgentRuntime {
                 Self::terminal_state(state.clone()),
                 final_output.clone(),
                 turns_completed,
+                &mut last_compacted_turns_completed,
+                &mut last_compaction_seq,
             )
             .await?;
             return Ok(SessionHandle {
@@ -4281,6 +4305,17 @@ impl AgentRuntime {
                     )
                     .await?;
                     turns_completed += 1;
+                    let _ = self
+                        .try_compaction_checkpoint(
+                            &session_id,
+                            &mut events,
+                            turns_completed,
+                            &final_output,
+                            "runtime turn compaction checkpoint",
+                            &mut last_compacted_turns_completed,
+                            &mut last_compaction_seq,
+                        )
+                        .await;
                     continue;
                 }
                 PlannedTurn::PreparedCoordinator {
@@ -4336,6 +4371,17 @@ impl AgentRuntime {
                     )
                     .await?;
                     turns_completed += 1;
+                    let _ = self
+                        .try_compaction_checkpoint(
+                            &session_id,
+                            &mut events,
+                            turns_completed,
+                            &final_output,
+                            "runtime turn compaction checkpoint",
+                            &mut last_compacted_turns_completed,
+                            &mut last_compaction_seq,
+                        )
+                        .await;
                     continue;
                 }
                 PlannedTurn::Critic { prompt, task_step } => {
@@ -4416,6 +4462,17 @@ impl AgentRuntime {
                         turn_queue.push_back(prepared_turn);
                     }
                     turns_completed += 1;
+                    let _ = self
+                        .try_compaction_checkpoint(
+                            &session_id,
+                            &mut events,
+                            turns_completed,
+                            &final_output,
+                            "runtime turn compaction checkpoint",
+                            &mut last_compacted_turns_completed,
+                            &mut last_compaction_seq,
+                        )
+                        .await;
                     continue;
                 }
                 PlannedTurn::Worker { .. } => {}
@@ -4546,6 +4603,17 @@ impl AgentRuntime {
                 )
                 .await?;
                 turns_completed += 1;
+                let _ = self
+                    .try_compaction_checkpoint(
+                        &session_id,
+                        &mut events,
+                        turns_completed,
+                        &final_output,
+                        "runtime turn compaction checkpoint",
+                        &mut last_compacted_turns_completed,
+                        &mut last_compaction_seq,
+                    )
+                    .await;
                 continue;
             }
             let parsed_tool_call = self.parse_tool_call(&worker_prompt, worker_id.clone());
@@ -4986,6 +5054,17 @@ impl AgentRuntime {
                 )
                 .await?;
                 turns_completed += 1;
+                let _ = self
+                    .try_compaction_checkpoint(
+                        &session_id,
+                        &mut events,
+                        turns_completed,
+                        &final_output,
+                        "runtime turn compaction checkpoint",
+                        &mut last_compacted_turns_completed,
+                        &mut last_compaction_seq,
+                    )
+                    .await;
                 if failed && !should_continue {
                     last_state = ExecutionState::Failed;
                     break;
@@ -5077,6 +5156,17 @@ impl AgentRuntime {
                     )
                     .await?;
                     turns_completed += 1;
+                    let _ = self
+                        .try_compaction_checkpoint(
+                            &session_id,
+                            &mut events,
+                            turns_completed,
+                            &final_output,
+                            "runtime turn compaction checkpoint",
+                            &mut last_compacted_turns_completed,
+                            &mut last_compaction_seq,
+                        )
+                        .await;
                     if let Some(prepared_turn) = prepared_turn {
                         turn_queue.push_back(prepared_turn);
                         continue;
@@ -5382,6 +5472,17 @@ impl AgentRuntime {
             )
             .await?;
             turns_completed += 1;
+            let _ = self
+                .try_compaction_checkpoint(
+                    &session_id,
+                    &mut events,
+                    turns_completed,
+                    &final_output,
+                    "runtime turn compaction checkpoint",
+                    &mut last_compacted_turns_completed,
+                    &mut last_compaction_seq,
+                )
+                .await;
 
             if failed && !should_continue {
                 break;
@@ -5396,6 +5497,8 @@ impl AgentRuntime {
             terminal_state.clone(),
             final_output.clone(),
             turns_completed,
+            &mut last_compacted_turns_completed,
+            &mut last_compaction_seq,
         )
         .await?;
         Ok(SessionHandle {
@@ -5406,6 +5509,63 @@ impl AgentRuntime {
         })
     }
 
+    async fn try_compaction_checkpoint(
+        &self,
+        session_id: &SessionId,
+        events: &mut Vec<ExecutionEvent>,
+        turns_completed: u32,
+        final_output: &str,
+        reason: &str,
+        last_compacted_turns_completed: &mut Option<u32>,
+        last_compaction_seq: &mut Option<u64>,
+    ) -> Result<()> {
+        if last_compacted_turns_completed.is_some_and(|last| last == turns_completed) {
+            return Ok(());
+        }
+
+        let Some(plan) = self
+            .compaction_hook
+            .compact(events, turns_completed, final_output)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        let request_seq = events.len() as u64 + 1;
+        let requested = ExecutionEvent::CompactionRequested {
+            upto_seq: request_seq - 1,
+            reason: reason.to_string(),
+        };
+        self.session_store.append(session_id, &requested).await?;
+        events.push(requested);
+
+        let compaction = SessionCompaction {
+            session_id: session_id.clone(),
+            seq: request_seq,
+            source_event_count: events.len() as u64,
+            active_events_from_seq: plan.active_events_from_seq,
+            turns_compacted: turns_completed,
+            summary: plan.summary.clone(),
+            memory_packet: Some(plan.memory_packet.clone()),
+        };
+        let _artifact_v2 = CompactionArtifactV2 {
+            memory_packet: plan.memory_packet,
+            active_events_from_seq: plan.active_events_from_seq,
+            source_event_count: events.len() as u64,
+        };
+        self.session_store.write_compaction(&compaction).await?;
+
+        let completed = ExecutionEvent::CompactionCompleted {
+            upto_seq: compaction.source_event_count,
+            summary: plan.summary,
+        };
+        self.session_store.append(session_id, &completed).await?;
+        events.push(completed);
+        *last_compacted_turns_completed = Some(turns_completed);
+        *last_compaction_seq = Some(compaction.seq);
+        Ok(())
+    }
+
     async fn finalize_session(
         &self,
         session_id: &SessionId,
@@ -5414,6 +5574,8 @@ impl AgentRuntime {
         state: ExecutionState,
         final_output: String,
         turns_completed: u32,
+        last_compacted_turns_completed: &mut Option<u32>,
+        last_compaction_seq: &mut Option<u64>,
     ) -> Result<()> {
         let session_completed = ExecutionEvent::SessionCompleted {
             final_output: final_output.clone(),
@@ -5423,44 +5585,16 @@ impl AgentRuntime {
             .await?;
         events.push(session_completed);
 
-        let mut last_compaction_seq = None;
-        if let Some(plan) = self
-            .compaction_hook
-            .compact(events, turns_completed, &final_output)
-            .await?
-        {
-            let request_seq = events.len() as u64 + 1;
-            let requested = ExecutionEvent::CompactionRequested {
-                upto_seq: request_seq - 1,
-                reason: "finalize session compaction checkpoint".to_string(),
-            };
-            self.session_store.append(session_id, &requested).await?;
-            events.push(requested);
-
-            let compaction = SessionCompaction {
-                session_id: session_id.clone(),
-                seq: request_seq,
-                source_event_count: events.len() as u64,
-                active_events_from_seq: plan.active_events_from_seq,
-                turns_compacted: turns_completed,
-                summary: plan.summary.clone(),
-                memory_packet: Some(plan.memory_packet.clone()),
-            };
-            let _artifact_v2 = CompactionArtifactV2 {
-                memory_packet: plan.memory_packet.clone(),
-                active_events_from_seq: plan.active_events_from_seq,
-                source_event_count: events.len() as u64,
-            };
-            self.session_store.write_compaction(&compaction).await?;
-
-            let completed = ExecutionEvent::CompactionCompleted {
-                upto_seq: compaction.source_event_count,
-                summary: plan.summary,
-            };
-            self.session_store.append(session_id, &completed).await?;
-            events.push(completed);
-            last_compaction_seq = Some(compaction.seq);
-        }
+        self.try_compaction_checkpoint(
+            session_id,
+            events,
+            turns_completed,
+            &final_output,
+            "finalize session compaction checkpoint",
+            last_compacted_turns_completed,
+            last_compaction_seq,
+        )
+        .await?;
 
         let snapshot_seq = events.len() as u64 + 1;
         self.session_store
@@ -5469,7 +5603,7 @@ impl AgentRuntime {
                 task_id: task_id.clone(),
                 seq: snapshot_seq,
                 turns_completed,
-                last_compaction_seq,
+                last_compaction_seq: *last_compaction_seq,
                 state,
                 final_output: Some(final_output),
                 events_written: snapshot_seq,
@@ -6609,6 +6743,54 @@ mod tests {
                 .as_deref()
                 .expect("summary")
                 .contains("pre-compaction events active")
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_turn_checkpoint_prevents_duplicate_finalize_checkpoint() {
+        let dir = tempdir().expect("tempdir");
+        let content_dir = dir.path().join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("create content dir");
+        let file = content_dir.join("sample.txt");
+        tokio::fs::write(&file, "needle value")
+            .await
+            .expect("write");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task(
+                "search:needle:content".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CompactionRequested { reason, .. }
+                if reason == "runtime turn compaction checkpoint"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CompactionRequested { reason, .. }
+                if reason == "finalize session compaction checkpoint"
+        )));
+        assert_eq!(
+            resumed
+                .latest_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.last_compaction_seq),
+            resumed
+                .latest_compaction
+                .as_ref()
+                .map(|compaction| compaction.seq)
         );
     }
 
@@ -11589,6 +11771,16 @@ mod tests {
             )
             .await
             .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CompactionRequested { reason, .. }
+                if reason == "runtime turn compaction checkpoint"
+        )));
 
         let context = runtime
             .resume_context(&handle.session_id)
