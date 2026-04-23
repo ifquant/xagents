@@ -83,7 +83,7 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub fn object_schema_definition<'a>(
+    pub fn object_schema_definition_properties<'a>(
         self,
         bundle: &'a SchemaBundle,
         definition: &str,
@@ -93,16 +93,7 @@ impl SchemaBundleContractEntry {
             .get("definitions")
             .and_then(serde_json::Value::as_object)?
             .get(definition)
-            .and_then(serde_json::Value::as_object)
-    }
-
-    #[must_use]
-    pub fn object_schema_definition_properties<'a>(
-        self,
-        bundle: &'a SchemaBundle,
-        definition: &str,
-    ) -> Option<&'a Map<String, Value>> {
-        self.object_schema_definition(bundle, definition)?
+            .and_then(serde_json::Value::as_object)?
             .get("properties")
             .and_then(serde_json::Value::as_object)
     }
@@ -113,7 +104,12 @@ impl SchemaBundleContractEntry {
         bundle: &'a SchemaBundle,
         definition: &str,
     ) -> Option<&'a [Value]> {
-        self.object_schema_definition(bundle, definition)?
+        (!self.is_variant())
+            .then_some(self.schema(bundle))?
+            .get("definitions")
+            .and_then(serde_json::Value::as_object)?
+            .get(definition)
+            .and_then(serde_json::Value::as_object)?
             .get("enum")
             .and_then(serde_json::Value::as_array)
             .map(Vec::as_slice)
