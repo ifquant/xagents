@@ -94,11 +94,6 @@ impl SchemaBundleContractEntry {
     };
 
     #[must_use]
-    pub fn all() -> &'static [Self] {
-        &SCHEMA_BUNDLE_CONTRACT
-    }
-
-    #[must_use]
     pub fn named(key: &str) -> Option<Self> {
         match key {
             "execution_event" => Some(Self::EXECUTION_EVENT),
@@ -279,7 +274,7 @@ mod tests {
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
-        for entry in SchemaBundleContractEntry::all() {
+        for entry in SCHEMA_BUNDLE_CONTRACT {
             let _ = entry.schema(&bundle);
             let _ = entry.schema_object(&bundle);
         }
@@ -291,7 +286,7 @@ mod tests {
         let planner_context = SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET;
         let execution_event = SchemaBundleContractEntry::EXECUTION_EVENT;
 
-        for entry in SchemaBundleContractEntry::all() {
+        for entry in SCHEMA_BUNDLE_CONTRACT {
             let _ = entry.schema(&bundle);
         }
         for entry in SchemaBundleShape::VariantOneOf.entries() {
@@ -384,7 +379,7 @@ mod tests {
     #[test]
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
-        for entry in SchemaBundleContractEntry::all() {
+        for entry in SCHEMA_BUNDLE_CONTRACT {
             match entry.shape() {
                 SchemaBundleShape::VariantOneOf => {
                     let _ = entry.schema_object(&bundle);
@@ -416,7 +411,7 @@ mod tests {
 
         assert_eq!(
             keys,
-            SchemaBundleContractEntry::all()
+            SCHEMA_BUNDLE_CONTRACT
                 .iter()
                 .map(|entry| entry.key_str())
                 .collect::<Vec<_>>()
@@ -431,10 +426,7 @@ mod tests {
             .and_then(serde_json::Value::as_object)
             .expect("schema bundle schema properties");
 
-        for key in SchemaBundleContractEntry::all()
-            .iter()
-            .map(|entry| entry.key_str())
-        {
+        for key in SCHEMA_BUNDLE_CONTRACT.iter().map(|entry| entry.key_str()) {
             assert!(
                 properties.contains_key(key),
                 "missing schema bundle property: {key}"
@@ -454,7 +446,7 @@ mod tests {
 
         assert_eq!(
             keys,
-            SchemaBundleContractEntry::all()
+            SCHEMA_BUNDLE_CONTRACT
                 .iter()
                 .map(|entry| entry.key_str())
                 .collect::<Vec<_>>()
@@ -476,7 +468,7 @@ mod tests {
 
         assert_eq!(
             values,
-            SchemaBundleContractEntry::all()
+            SCHEMA_BUNDLE_CONTRACT
                 .iter()
                 .map(|entry| entry.key_str())
                 .collect::<Vec<_>>()

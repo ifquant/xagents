@@ -8,7 +8,8 @@ use xagents_core::{
     ResumeProvenance, ResumeStopReason, SessionId,
 };
 use xagents_protocol::{
-    SchemaBundle, SchemaBundleContractEntry, SchemaBundleShape, export_schema_bundle,
+    SCHEMA_BUNDLE_CONTRACT, SchemaBundle, SchemaBundleContractEntry, SchemaBundleShape,
+    export_schema_bundle,
 };
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -1799,7 +1800,7 @@ mod tests {
         assert!(output.starts_with("{\n  \"execution_event\":"));
         assert_eq!(
             schema_bundle_output_keys(&output),
-            SchemaBundleContractEntry::all()
+            SCHEMA_BUNDLE_CONTRACT
                 .iter()
                 .map(|entry| entry.key_str().to_string())
                 .collect::<Vec<_>>()
@@ -1812,7 +1813,7 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        for entry in SchemaBundleContractEntry::all() {
+        for entry in SCHEMA_BUNDLE_CONTRACT {
             match entry.shape() {
                 SchemaBundleShape::VariantOneOf => {
                     let _ = entry.schema_object(&parsed_bundle);
@@ -1830,7 +1831,7 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        for entry in SchemaBundleContractEntry::all() {
+        for entry in SCHEMA_BUNDLE_CONTRACT {
             match entry.shape() {
                 SchemaBundleShape::VariantOneOf => {
                     let _ = entry.schema_object(&parsed_bundle);
@@ -2303,7 +2304,7 @@ mod tests {
             .join("README.md");
         let readme = std::fs::read_to_string(readme_path).expect("readme");
 
-        for needle in SchemaBundleContractEntry::all()
+        for needle in SCHEMA_BUNDLE_CONTRACT
             .iter()
             .map(|entry| format!("`{}`", entry.key_str()))
         {
@@ -2345,7 +2346,7 @@ mod tests {
 
         assert_eq!(
             schema_bundle_output_keys(&output),
-            SchemaBundleContractEntry::all()
+            SCHEMA_BUNDLE_CONTRACT
                 .iter()
                 .map(|entry| entry.key_str().to_string())
                 .collect::<Vec<_>>()
