@@ -27,35 +27,12 @@ pub struct SchemaBundleContractEntry {
 }
 
 impl SchemaBundleContractEntry {
-    pub const EXECUTION_EVENT: Self = Self {
-        key: "execution_event",
-        shape: SchemaBundleShape::VariantOneOf,
-    };
-
-    pub const PLANNER_CONTEXT_PACKET: Self = Self {
-        key: "planner_context_packet",
-        shape: SchemaBundleShape::Object,
-    };
-
-    pub const SESSION_COMPACTION: Self = Self {
-        key: "session_compaction",
-        shape: SchemaBundleShape::Object,
-    };
-
-    pub const SESSION_SNAPSHOT: Self = Self {
-        key: "session_snapshot",
-        shape: SchemaBundleShape::Object,
-    };
-
-    pub const TOOL_CALL: Self = Self {
-        key: "tool_call",
-        shape: SchemaBundleShape::Object,
-    };
-
-    pub const TOOL_RESULT: Self = Self {
-        key: "tool_result",
-        shape: SchemaBundleShape::Object,
-    };
+    pub const EXECUTION_EVENT: Self = SCHEMA_BUNDLE_CONTRACT[0];
+    pub const PLANNER_CONTEXT_PACKET: Self = SCHEMA_BUNDLE_CONTRACT[1];
+    pub const SESSION_COMPACTION: Self = SCHEMA_BUNDLE_CONTRACT[2];
+    pub const SESSION_SNAPSHOT: Self = SCHEMA_BUNDLE_CONTRACT[3];
+    pub const TOOL_CALL: Self = SCHEMA_BUNDLE_CONTRACT[4];
+    pub const TOOL_RESULT: Self = SCHEMA_BUNDLE_CONTRACT[5];
 
     #[must_use]
     pub fn named(key: &str) -> Option<Self> {
@@ -186,12 +163,30 @@ impl SchemaBundleContractEntry {
 }
 
 pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 6] = [
-    SchemaBundleContractEntry::EXECUTION_EVENT,
-    SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET,
-    SchemaBundleContractEntry::SESSION_COMPACTION,
-    SchemaBundleContractEntry::SESSION_SNAPSHOT,
-    SchemaBundleContractEntry::TOOL_CALL,
-    SchemaBundleContractEntry::TOOL_RESULT,
+    SchemaBundleContractEntry {
+        key: "execution_event",
+        shape: SchemaBundleShape::VariantOneOf,
+    },
+    SchemaBundleContractEntry {
+        key: "planner_context_packet",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "session_compaction",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "session_snapshot",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "tool_call",
+        shape: SchemaBundleShape::Object,
+    },
+    SchemaBundleContractEntry {
+        key: "tool_result",
+        shape: SchemaBundleShape::Object,
+    },
 ];
 
 /// Top-level JSON schema bundle exported by the protocol layer.
