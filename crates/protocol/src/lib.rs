@@ -22,8 +22,8 @@ impl SchemaBundleShape {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchemaBundleContractEntry {
-    pub key: &'static str,
-    pub shape: SchemaBundleShape,
+    key: &'static str,
+    shape: SchemaBundleShape,
 }
 
 impl SchemaBundleContractEntry {
