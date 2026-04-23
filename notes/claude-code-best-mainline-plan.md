@@ -108,11 +108,11 @@ cargo fmt --check
 
 ### Phase 3: Tool Orchestration 后续控制信号
 
-- [ ] 先确认是否存在具体工具语义需要成为控制信号。
-- [ ] 只有当 runtime/planner 需要消费该语义时，才新增 typed field。
-- [ ] 不为“trace 更漂亮”单独扩 schema / group-by。
-- [ ] 补对应 runtime/session 测试。
-- [ ] 补中文教程并提交。
+- [x] 先确认是否存在具体工具语义需要成为控制信号。
+- [x] 只有当 runtime/planner 需要消费该语义时，才新增 typed field。
+- [x] 不为“trace 更漂亮”单独扩 schema / group-by。
+- [x] 补对应 runtime/session 测试。
+- [x] 补中文教程并提交。
 
 完成标准：
 

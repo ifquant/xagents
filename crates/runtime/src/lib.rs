@@ -10498,10 +10498,66 @@ mod tests {
             .resume_session(&handle.session_id)
             .await
             .expect("resume");
+        let follow_up_call_id = resumed
+            .events
+            .iter()
+            .find_map(|event| match event {
+                ExecutionEvent::ToolCallRequested { call, .. }
+                    if call.tool_name == "shell"
+                        && call.arguments.to_string().contains("follow-up tool") =>
+                {
+                    Some(call.id.clone())
+                }
+                _ => None,
+            })
+            .expect("follow-up shell tool call should be requested");
         assert!(resumed.events.iter().any(|event| matches!(
             event,
-            ExecutionEvent::CoordinatorObservationRecorded { observation, .. }
-                if matches!(observation, PlannerObservation::ExternalResult(ExternalObservationRequest { kind, .. }) if kind == "tool")
+            ExecutionEvent::ToolCallRequested { call, .. }
+                if call.tool_name == "shell"
+                    && call.arguments.to_string().contains("follow-up tool")
+                    && call.id == follow_up_call_id
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallApproved { call_id, .. } if *call_id == follow_up_call_id
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallStarted { call_id, tool_name, .. }
+                if *call_id == follow_up_call_id && tool_name == "shell"
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallStdoutChunk { call_id, chunk, .. }
+                if *call_id == follow_up_call_id && chunk.contains("follow-up tool")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallCompleted { call_id, result, .. }
+                if *call_id == follow_up_call_id
+                    && result.success
+                    && result
+                        .output
+                        .get("stdout")
+                        .and_then(|value| value.as_str())
+                        .is_some_and(|stdout| stdout.contains("follow-up tool"))
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                observation: PlannerObservation::ExternalResult(
+                    ExternalObservationRequest {
+                        kind,
+                        tool_name: Some(tool_name),
+                        result_summary,
+                        ..
+                    },
+                ),
+                ..
+            } if kind == "tool"
+                && tool_name == "shell"
+                && result_summary.contains("follow-up tool")
         )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
@@ -10541,6 +10597,28 @@ mod tests {
             .resume_session(&handle.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallFailed { error, .. }
+                if error.kind == ToolErrorKind::ExecutionFailed
+                    && error.message.contains("shell command failed")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                observation: PlannerObservation::ToolFailure(ToolFailureObservation {
+                    failure_kind,
+                    tool_name: Some(tool_name),
+                    error_kind: Some(error_kind),
+                    error_message,
+                    ..
+                }),
+                ..
+            } if failure_kind == "tool"
+                && tool_name == "shell"
+                && *error_kind == ToolErrorKind::ExecutionFailed
+                && error_message.contains("tool execution failed")
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }

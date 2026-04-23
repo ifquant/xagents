@@ -2454,8 +2454,8 @@ mod tests {
     use xagents_core::{
         AgentId, AgentRole, ExecutionState, PlanControlMetadata, PlanDecision, PlannerObservation,
         QueueUpdateAction, ResumeProvenance, ResumedAppendState, TaskId, TaskQueue, TaskStep,
-        TaskStepId, TaskStepKind, TaskStepStatus, ToolCall, ToolCallId, ToolErrorKind,
-        ToolFailureObservation,
+        TaskStepId, TaskStepKind, TaskStepStatus, ToolCall, ToolCallId, ToolError, ToolErrorKind,
+        ToolFailureObservation, ToolResult,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -2506,6 +2506,55 @@ mod tests {
         assert!(description.contains("tool=shell"));
         assert!(description.contains("error_kind=ExecutionFailed"));
         assert!(description.contains("request=shell:false"));
+    }
+
+    #[test]
+    fn trace_event_description_includes_typed_tool_lifecycle_fields() {
+        let trace_id = PlanningTraceId::new();
+        let completed_call_id = ToolCallId::new();
+        let failed_call_id = ToolCallId::new();
+        let record = SessionRecord {
+            session_id: SessionId::new(),
+            events: vec![
+                ExecutionEvent::ToolCallCompleted {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    call_id: completed_call_id,
+                    result: ToolResult {
+                        success: true,
+                        output: serde_json::json!({ "stdout": "hello" }),
+                        error: None,
+                    },
+                },
+                ExecutionEvent::ToolCallFailed {
+                    trace_id: Some(trace_id.clone()),
+                    task_step_id: None,
+                    call_id: failed_call_id,
+                    error: ToolError {
+                        kind: ToolErrorKind::ExecutionFailed,
+                        message: "boom".to_string(),
+                    },
+                },
+            ],
+            active_events: Vec::new(),
+            latest_snapshot: None,
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+
+        let trace = record
+            .planning_trace(&trace_id)
+            .expect("trace should exist");
+        let nodes = trace.nodes();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].kind, PlanningTraceNodeKind::Execute);
+        assert_eq!(nodes[0].event_name, "ToolCallCompleted");
+        assert!(nodes[0].summary.contains("success=true"));
+        assert!(nodes[0].summary.contains("stdout"));
+        assert_eq!(nodes[1].kind, PlanningTraceNodeKind::Execute);
+        assert_eq!(nodes[1].event_name, "ToolCallFailed");
+        assert!(nodes[1].summary.contains("error_kind=ExecutionFailed"));
+        assert!(nodes[1].summary.contains("boom"));
     }
 
     fn test_control_plane_budget() -> ControlPlaneBudgetSnapshot {
