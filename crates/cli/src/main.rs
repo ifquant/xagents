@@ -41,14 +41,14 @@ enum Commands {
         profile: String,
         input: String,
     },
-    /// Continue an existing session with new input.
+    /// Continue an existing session by appending new input and re-entering the runtime loop.
     Continue {
         session_id: String,
         #[arg(long, default_value = "coding-default")]
         profile: String,
         input: String,
     },
-    /// Replay a session and print its reconstructed resume context without continuing it.
+    /// Read-only replay of a session; print reconstructed resume context without continuing execution.
     Resume { session_id: String },
     /// List trace summaries for a session, or print one trace detail when TRACE_ID is present.
     #[command(
@@ -2290,6 +2290,17 @@ mod tests {
         assert!(help.contains("schema"));
         assert!(help.contains("Print the pretty JSON schema bundle"));
         assert!(help.contains("execution, planner, tool, and session schemas"));
+    }
+
+    #[test]
+    fn cli_help_describes_resume_continue_boundary() {
+        let mut help = Vec::new();
+        Cli::command().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("re-entering the runtime loop"));
+        assert!(help.contains("Read-only replay"));
+        assert!(help.contains("without continuing execution"));
     }
 
     #[test]

@@ -87,11 +87,11 @@ cargo fmt --check
 
 ### Phase 2: Resume / Continue 入口模型收口
 
-- [ ] 明确 `resume` 是否长期保持只读入口。
-- [ ] 如果保持只读，文档和 CLI help 要明确：恢复后继续执行必须走 `continue`。
-- [ ] 如果要统一入口，先设计 runtime API，不直接在 CLI 里硬拼执行。
-- [ ] 补测试覆盖恢复态如何重新进入 `run_session(...)`。
-- [ ] 补中文教程并提交。
+- [x] 明确 `resume` 是否长期保持只读入口。
+- [x] 如果保持只读，文档和 CLI help 要明确：恢复后继续执行必须走 `continue`。
+- [x] 如果要统一入口，先设计 runtime API，不直接在 CLI 里硬拼执行。
+- [x] 补测试覆盖恢复态如何重新进入 `run_session(...)`。
+- [x] 补中文教程并提交。
 
 完成标准：
 

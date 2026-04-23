@@ -129,7 +129,7 @@ cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 ```
 
-只读回放某个 session，并打印恢复后的 snapshot / context（不会继续执行任务）：
+`resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 
 ```bash
 cargo run -p xagents-cli -- resume <session-id>
@@ -166,7 +166,7 @@ cargo run -p xagents-cli -- trace <session-id> <trace-id>
 - `trace_outcome`
 - `trace_events`
 
-基于已有 session 继续执行：
+`continue <session-id> "继续"` 是真正的执行入口：它会把 `SessionResumed` / `ContextWindowRestored` 追加到事件流，再把新输入送回 runtime loop。
 
 ```bash
 cargo run -p xagents-cli -- continue <session-id> "继续"
@@ -289,6 +289,7 @@ CLI 的 `--profile` 只接受简单 profile id，例如 `coding-default`、`doma
 - compaction artifact 独立落盘
 - `resume(session_id)` 回放和恢复
 - `continue_session(session_id, input, profile)` 会在同一 session 上继续追加执行
+- `resume` 只负责只读回放和上下文重建，不会追加事件，也不会再次执行一轮；要继续执行必须走 `continue`
 - snapshot 会记录 `turns_completed`
 - snapshot 会记录 `last_compaction_seq`
 - `resume` 会同时返回完整事件流和 compaction 后的 `active_events`

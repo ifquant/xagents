@@ -6841,6 +6841,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_session_is_read_only_while_continue_reenters_runtime_loop() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let first = runtime
+            .start_task(
+                "shell:printf 'first run\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start first task");
+
+        let resumed_once = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("first resume");
+        let initial_event_count = resumed_once.events.len();
+
+        let resumed_twice = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("second resume");
+        assert_eq!(resumed_twice.events.len(), initial_event_count);
+
+        let second = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "shell:printf 'continued\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("continue task");
+
+        assert_eq!(second.final_output.trim(), "continued");
+
+        let resumed_after_continue = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume after continue");
+        assert!(resumed_after_continue.events.len() > initial_event_count);
+        assert!(
+            resumed_after_continue
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::SessionResumed { .. }))
+        );
+        assert!(
+            resumed_after_continue
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::ContextWindowRestored { .. }))
+        );
+    }
+
+    #[tokio::test]
     async fn continue_session_can_resume_unfinished_queue_directly() {
         let dir = tempdir().expect("tempdir");
         let runtime = AgentRuntime::new(
