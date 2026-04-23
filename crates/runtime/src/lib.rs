@@ -5850,6 +5850,17 @@ impl AgentRuntime {
             .as_ref()
             .ok_or_else(|| anyhow!("cannot cancel session without snapshot"))?;
         let task_id = snapshot.task_id.clone();
+        if snapshot.state == ExecutionState::Cancelled {
+            return Ok(SessionHandle {
+                session_id,
+                task_id,
+                final_output: snapshot
+                    .final_output
+                    .clone()
+                    .unwrap_or_else(|| "session cancelled".to_string()),
+                state: ExecutionState::Cancelled,
+            });
+        }
         let mut events = record.events;
         self.persist_event(
             &session_id,
@@ -7655,6 +7666,50 @@ mod tests {
             error
                 .to_string()
                 .contains("cannot continue cancelled session")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_session_is_idempotent() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'before cancel\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+        let first = runtime
+            .cancel_session(handle.session_id.clone(), "first interrupt".to_string())
+            .await
+            .expect("first cancel");
+        let after_first = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume after first cancel");
+        let event_count_after_first = after_first.events.len();
+
+        let second = runtime
+            .cancel_session(handle.session_id.clone(), "second interrupt".to_string())
+            .await
+            .expect("second cancel");
+        let after_second = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume after second cancel");
+
+        assert_eq!(second.state, ExecutionState::Cancelled);
+        assert_eq!(second.final_output, first.final_output);
+        assert_eq!(after_second.events.len(), event_count_after_first);
+        assert_eq!(
+            after_second
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::SessionCancelled { .. }))
+                .count(),
+            1
         );
     }
 

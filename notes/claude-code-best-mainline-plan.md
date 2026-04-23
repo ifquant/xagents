@@ -228,6 +228,19 @@ cargo fmt --check
 - cancel 不只是一个可见状态，还会阻止后续 `continue_session(...)` 重新执行。
 - 后续如果要恢复 cancelled session，必须新增显式 reopen / fork 语义，不能复用普通 continue。
 
+### Phase 11: Idempotent Cancel Control Boundary
+
+- [x] 审计重复 `cancel_session(...)` 是否会污染事件流。
+- [x] 已取消 session 再次 cancel 时直接返回既有 cancelled handle，不追加第二个 `SessionCancelled`。
+- [x] 保留第一次取消原因和 final output，避免后续控制消息覆盖原始 interrupt 边界。
+- [x] 补 runtime 回归测试。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- 外部控制面重复发送 cancel 不会改变 session 历史。
+- cancel 语义从“追加一个状态”收紧为“幂等的终态转换”。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：
