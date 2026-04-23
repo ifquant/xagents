@@ -2,6 +2,8 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use xagents_core::{ToolCall, ToolError, ToolErrorKind, ToolPermissionLevel, ToolResult, ToolSpec};
 
@@ -11,9 +13,40 @@ pub struct ToolContext {
 }
 
 #[async_trait]
+pub trait ToolOutputStream: Send {
+    async fn stdout_chunk(&mut self, chunk: &str) -> Result<()>;
+}
+
+#[async_trait]
 pub trait ToolExecutor: Send + Sync {
     async fn execute(&self, call: &ToolCall, context: &ToolContext) -> Result<ToolResult>;
+
+    async fn execute_streaming(
+        &self,
+        call: &ToolCall,
+        context: &ToolContext,
+        output: &mut dyn ToolOutputStream,
+    ) -> Result<ToolResult> {
+        let result = self.execute(call, context).await?;
+        if result.success {
+            emit_buffered_stdout(output, &result).await?;
+        }
+        Ok(result)
+    }
+
     fn specs(&self) -> Vec<ToolSpec>;
+}
+
+async fn emit_buffered_stdout(
+    output: &mut dyn ToolOutputStream,
+    result: &ToolResult,
+) -> Result<()> {
+    if let Some(stdout) = result.output.get("stdout").and_then(|value| value.as_str())
+        && !stdout.trim().is_empty()
+    {
+        output.stdout_chunk(stdout).await?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -136,6 +169,141 @@ impl BasicToolExecutor {
                     "stdout": stdout,
                     "stderr": stderr,
                     "status": output.status.code(),
+                }),
+                error: Some(ToolError {
+                    kind: ToolErrorKind::ExecutionFailed,
+                    message: "shell command failed".to_string(),
+                }),
+            })
+        }
+    }
+
+    async fn emit_stdout_utf8_chunks(
+        output: &mut dyn ToolOutputStream,
+        pending_utf8: &mut Vec<u8>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        pending_utf8.extend_from_slice(bytes);
+        loop {
+            match std::str::from_utf8(pending_utf8) {
+                Ok(valid) => {
+                    if !valid.trim().is_empty() {
+                        output.stdout_chunk(valid).await?;
+                    }
+                    pending_utf8.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&pending_utf8[..valid_up_to])
+                            .expect("valid prefix");
+                        if !valid.trim().is_empty() {
+                            output.stdout_chunk(valid).await?;
+                        }
+                        pending_utf8.drain(..valid_up_to);
+                    }
+
+                    if let Some(error_len) = error.error_len() {
+                        let invalid: Vec<_> = pending_utf8.drain(..error_len).collect();
+                        let replacement = String::from_utf8_lossy(&invalid);
+                        if !replacement.trim().is_empty() {
+                            output.stdout_chunk(&replacement).await?;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_shell_streaming(
+        &self,
+        command: &str,
+        working_dir: &Path,
+        output: &mut dyn ToolOutputStream,
+    ) -> Result<ToolResult> {
+        let root = self.canonical_workspace_root(working_dir).await?;
+        let mut child = Self::kill_on_drop_command("sh")
+            .args(["-lc", command])
+            .current_dir(root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn shell command")?;
+        let mut stdout_pipe = child
+            .stdout
+            .take()
+            .context("capture shell command stdout")?;
+        let mut stderr_pipe = child
+            .stderr
+            .take()
+            .context("capture shell command stderr")?;
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut pending_stdout_utf8 = Vec::new();
+        let mut stdout_buffer = [0_u8; 8192];
+        let mut stderr_buffer = [0_u8; 8192];
+        let mut stdout_open = true;
+        let mut stderr_open = true;
+
+        while stdout_open || stderr_open {
+            tokio::select! {
+                read = stdout_pipe.read(&mut stdout_buffer), if stdout_open => {
+                    let read = read?;
+                    if read == 0 {
+                        stdout_open = false;
+                    } else {
+                        stdout.extend_from_slice(&stdout_buffer[..read]);
+                        Self::emit_stdout_utf8_chunks(
+                            output,
+                            &mut pending_stdout_utf8,
+                            &stdout_buffer[..read],
+                        )
+                        .await?;
+                    }
+                }
+                read = stderr_pipe.read(&mut stderr_buffer), if stderr_open => {
+                    let read = read?;
+                    if read == 0 {
+                        stderr_open = false;
+                    } else {
+                        stderr.extend_from_slice(&stderr_buffer[..read]);
+                    }
+                }
+            }
+        }
+
+        if !pending_stdout_utf8.is_empty() {
+            let replacement = String::from_utf8_lossy(&pending_stdout_utf8);
+            if !replacement.trim().is_empty() {
+                output.stdout_chunk(&replacement).await?;
+            }
+        }
+
+        let status = child.wait().await?;
+        let stdout = String::from_utf8_lossy(&stdout).to_string();
+        let stderr = String::from_utf8_lossy(&stderr).to_string();
+        if status.success() {
+            Ok(ToolResult {
+                success: true,
+                output: json!({
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "status": status.code(),
+                }),
+                error: None,
+            })
+        } else {
+            Ok(ToolResult {
+                success: false,
+                output: json!({
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "status": status.code(),
                 }),
                 error: Some(ToolError {
                     kind: ToolErrorKind::ExecutionFailed,
@@ -303,6 +471,35 @@ impl ToolExecutor for BasicToolExecutor {
         }
     }
 
+    async fn execute_streaming(
+        &self,
+        call: &ToolCall,
+        context: &ToolContext,
+        output: &mut dyn ToolOutputStream,
+    ) -> Result<ToolResult> {
+        match call.tool_name.as_str() {
+            "shell" => {
+                let command = match Self::required_non_empty_string_argument(
+                    &call.arguments,
+                    "shell",
+                    "command",
+                ) {
+                    Ok(command) => command,
+                    Err(error) => return Ok(error),
+                };
+                self.run_shell_streaming(command, &context.working_dir, output)
+                    .await
+            }
+            _ => {
+                let result = self.execute(call, context).await?;
+                if result.success {
+                    emit_buffered_stdout(output, &result).await?;
+                }
+                Ok(result)
+            }
+        }
+    }
+
     fn specs(&self) -> Vec<ToolSpec> {
         vec![
             ToolSpec {
@@ -383,6 +580,19 @@ mod tests {
     use tempfile::tempdir;
     use tokio::time::{Duration, timeout};
     use xagents_core::{AgentId, ToolCall, ToolCallId};
+
+    #[derive(Default)]
+    struct CapturedOutputStream {
+        stdout_chunks: Vec<String>,
+    }
+
+    #[async_trait]
+    impl ToolOutputStream for CapturedOutputStream {
+        async fn stdout_chunk(&mut self, chunk: &str) -> Result<()> {
+            self.stdout_chunks.push(chunk.to_string());
+            Ok(())
+        }
+    }
 
     #[test]
     fn shell_tool_spec_is_not_auto_allowed() {
@@ -492,6 +702,104 @@ mod tests {
                 .await
                 .expect("canonical workspace")
                 .to_string_lossy()
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_execute_streaming_emits_stdout_before_completion() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": "printf 'first\\n'; sleep 0.05; printf 'second\\n'" }),
+            requested_by: AgentId::new(),
+        };
+        let mut output = CapturedOutputStream::default();
+
+        let result = executor
+            .execute_streaming(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+                &mut output,
+            )
+            .await
+            .expect("execute streaming");
+
+        assert!(result.success);
+        assert_eq!(result.output["stdout"], "first\nsecond\n");
+        assert_eq!(output.stdout_chunks, vec!["first\n", "second\n"]);
+    }
+
+    #[tokio::test]
+    async fn shell_execute_streaming_preserves_split_utf8_stdout_chunks() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({
+                "command": "head -c 8191 /dev/zero | tr '\\0' a; printf 'é\\n'"
+            }),
+            requested_by: AgentId::new(),
+        };
+        let mut output = CapturedOutputStream::default();
+
+        let result = executor
+            .execute_streaming(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+                &mut output,
+            )
+            .await
+            .expect("execute streaming");
+
+        assert!(result.success);
+        let streamed = output.stdout_chunks.join("");
+        assert_eq!(streamed, result.output["stdout"].as_str().expect("stdout"));
+        assert!(streamed.ends_with("é\n"));
+        assert!(!streamed.contains('\u{fffd}'));
+    }
+
+    #[tokio::test]
+    async fn shell_execute_streaming_drains_large_stderr_without_task_leak() {
+        let dir = tempdir().expect("tempdir");
+        let executor = BasicToolExecutor;
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: json!({
+                "command": "i=0; while [ $i -lt 20000 ]; do printf 'err-line\\n' >&2; i=$((i+1)); done; printf 'done\\n'"
+            }),
+            requested_by: AgentId::new(),
+        };
+        let mut output = CapturedOutputStream::default();
+
+        let result = timeout(
+            Duration::from_secs(5),
+            executor.execute_streaming(
+                &call,
+                &ToolContext {
+                    working_dir: dir.path().to_path_buf(),
+                },
+                &mut output,
+            ),
+        )
+        .await
+        .expect("streaming execution should not deadlock on stderr")
+        .expect("execute streaming");
+
+        assert!(result.success);
+        assert_eq!(output.stdout_chunks, vec!["done\n"]);
+        assert!(
+            result.output["stderr"]
+                .as_str()
+                .expect("stderr")
+                .contains("err-line")
         );
     }
 

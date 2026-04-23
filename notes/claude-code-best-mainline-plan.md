@@ -35,11 +35,12 @@
 
 ### 当前主线状态
 
-Phase 1-4 已经完成第一轮 `claude-code-best` runtime 主线收口：
+Phase 1-5 已经完成第一轮 `claude-code-best` runtime 主线收口：
 
 - `Run` / `Continue` 统一进入 runtime 主循环，`Resume` 明确保持只读恢复入口。
 - compaction 已经从纯 persistence 进入行为链：运行中 checkpoint、latest compaction、`ResumedContext`、planner prompt、memory packet 和 active queue restoration 已闭环。
 - tool orchestration 已经通过现有 typed event / planner observation / trace replay surface 完成主链验证，本轮没有新增下游契约。
+- streaming tool execution 已经行为化：`ToolSpec.streaming` 会驱动 runtime 写入增量 `ToolCallStdoutChunk`，不再只是 schema 声明。
 
 下一阶段不再沿 `protocol/schema` 惯性推进；只有当新的 runtime/session/tool 主线行为需要 first-class contract 或用户可见入口时，才进入被动配套层。
 
@@ -136,6 +137,65 @@ cargo fmt --check
 - `protocol/cli` 不再作为主线第一落点。
 - 所有配套层改动都能反向指向已落地的 runtime/session/tool 行为。
 - Phase 4 已完成收口，不再对 `protocol/schema`、`cli`、README 做无主线来源的扩张。
+
+### Phase 5: Streaming Tool Execution 行为化
+
+- [x] 让 runtime 对标记为 `streaming: true` 的 tool 具备真实增量 stdout 事件，而不是等工具结束后一次性写入单个 chunk。
+- [x] 保持非 streaming tool 的现有 buffered `execute(...)` 路径不变。
+- [x] shell tool 至少能按 stdout 行或 chunk 产生多个 `ToolCallStdoutChunk`，并在完成后写入最终 `ToolCallCompleted`。
+- [x] 覆盖超时 / 失败时已经写出的 stdout chunk 不丢失。本轮覆盖失败前 chunk 保留；超时沿用 dropped future / kill-on-drop 机制，后续如新增 cancel state 再单独扩。
+- [x] 补 runtime / tools 测试。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- `ToolSpec.streaming` 不再只是声明字段，runtime 行为会消费它。
+- trace / replay 能看到 tool 执行过程中的增量输出顺序。
+- 不为 streaming 单独扩 `protocol/schema`，除非现有 `ToolCallStdoutChunk` 事件无法表达行为。
+
+建议验证：
+
+```bash
+cargo test -p xagents-tools --lib
+cargo test -p xagents-runtime --lib
+cargo fmt --check
+```
+
+### Phase 6: Query Recovery / Failure Class 边界
+
+- [ ] 审计当前 runtime 对 timeout、tool failure、planner exhaustion、model failure 的处理是否仍然混在同一条 fallback 路径里。
+- [ ] 按 failure class 写成明确恢复状态或 coordinator observation，而不是只靠字符串 outcome。
+- [ ] 至少覆盖 prompt-too-long / timeout / max-output 类似边界中的一个可测试替代物。
+- [ ] 补中文教程并提交。
+
+完成标准：
+
+- runtime 可以解释“为什么恢复或停止”，而不是只记录“失败了”。
+- 后续 planner / session replay 能消费 typed failure class。
+
+### Phase 7: Approval Suspend / Resume 状态机
+
+- [ ] 把 permission path 从二元 allow/deny 推进到可等待 approval 的 suspended state。
+- [ ] 让 `ExecutionState::WaitingForApproval` 成为真实 runtime 状态，而不是只存在于事件状态机里。
+- [ ] 支持 approval 后继续执行同一个 tool call，denial 后仍进入现有 replan path。
+- [ ] 补中文教程并提交。
+
+完成标准：
+
+- human-in-the-loop approval 不需要伪装成一次失败或重新发起任务。
+- session / resume 能恢复 pending approval 边界。
+
+### Phase 8: Compaction Boundary Reconstruction
+
+- [ ] 在已有 checkpoint 基础上，审计 compact boundary 之后需要重建的 tool / agent / skill / memory attachment。
+- [ ] 明确哪些 attachment 属于 runtime 行为输入，哪些只是 UI / docs 层展示。
+- [ ] 先补最小 boundary metadata / resume reconstruction 测试，再决定是否需要新增 contract。
+- [ ] 补中文教程并提交。
+
+完成标准：
+
+- compaction 不只是压缩事件窗口，还能稳定恢复下一轮 runtime 所需的边界上下文。
+- 任何新增 contract 都必须反向指向 runtime/session 行为消费点。
 
 ## 冻结规则
 

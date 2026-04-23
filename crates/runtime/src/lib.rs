@@ -28,7 +28,7 @@ use xagents_core::{
     ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
-use xagents_tools::{ToolContext, ToolExecutor};
+use xagents_tools::{ToolContext, ToolExecutor, ToolOutputStream};
 
 #[derive(Clone, Debug)]
 pub struct SessionHandle {
@@ -724,6 +724,37 @@ pub struct AgentRuntime {
     working_dir: PathBuf,
 }
 
+struct RuntimeToolOutputStream<'a> {
+    runtime: &'a AgentRuntime,
+    session_id: &'a SessionId,
+    events: &'a mut Vec<ExecutionEvent>,
+    trace_id: Option<PlanningTraceId>,
+    task_step_id: Option<TaskStepId>,
+    call_id: ToolCallId,
+}
+
+#[async_trait]
+impl ToolOutputStream for RuntimeToolOutputStream<'_> {
+    async fn stdout_chunk(&mut self, chunk: &str) -> Result<()> {
+        if chunk.trim().is_empty() {
+            return Ok(());
+        }
+        self.runtime
+            .persist_event(
+                self.session_id,
+                self.events,
+                ExecutionEvent::ToolCallStdoutChunk {
+                    trace_id: self.trace_id.clone(),
+                    task_step_id: self.task_step_id.clone(),
+                    call_id: self.call_id.clone(),
+                    chunk: chunk.to_string(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
 impl AgentRuntime {
     #[must_use]
     pub fn new(
@@ -790,6 +821,13 @@ impl AgentRuntime {
             }
         }
         Ok(())
+    }
+
+    fn tool_supports_streaming(&self, tool_name: &str) -> bool {
+        self.tool_executor
+            .specs()
+            .iter()
+            .any(|spec| spec.name == tool_name && spec.streaming)
     }
 
     #[must_use]
@@ -5190,19 +5228,40 @@ impl AgentRuntime {
             let tool_context = ToolContext {
                 working_dir: self.working_dir.clone(),
             };
-            let execution = self.tool_executor.execute(&tool_call, &tool_context);
-            let execution_result =
-                timeout(Duration::from_secs(profile.timeout_secs), execution).await;
+            let streaming_tool = self.tool_supports_streaming(&tool_call.tool_name);
+            let tool_executor = Arc::clone(&self.tool_executor);
+            let execution_result = if streaming_tool {
+                let mut output_stream = RuntimeToolOutputStream {
+                    runtime: self,
+                    session_id: &session_id,
+                    events: &mut events,
+                    trace_id: planning_trace_id.clone(),
+                    task_step_id: current_task_step_id.clone(),
+                    call_id: tool_call.id.clone(),
+                };
+                timeout(
+                    Duration::from_secs(profile.timeout_secs),
+                    tool_executor.execute_streaming(&tool_call, &tool_context, &mut output_stream),
+                )
+                .await
+            } else {
+                timeout(
+                    Duration::from_secs(profile.timeout_secs),
+                    tool_executor.execute(&tool_call, &tool_context),
+                )
+                .await
+            };
             tool_calls_used += 1;
 
             let mut should_continue = false;
             let mut failed_error_kind: Option<ToolErrorKind> = None;
             let failed = match execution_result {
                 Ok(Ok(tool_result)) if tool_result.success => {
-                    if let Some(stdout) = tool_result
-                        .output
-                        .get("stdout")
-                        .and_then(|value| value.as_str())
+                    if !streaming_tool
+                        && let Some(stdout) = tool_result
+                            .output
+                            .get("stdout")
+                            .and_then(|value| value.as_str())
                         && !stdout.trim().is_empty()
                     {
                         self.persist_event(
@@ -5659,9 +5718,10 @@ mod tests {
     };
     use xagents_core::{
         ExecutionState, PlanControlKindHistoryEntry, PlanControlMetadata, ResumedAppendState,
+        ToolPermissionLevel, ToolSpec,
     };
     use xagents_session::FileSessionStore;
-    use xagents_tools::BasicToolExecutor;
+    use xagents_tools::{BasicToolExecutor, ToolOutputStream};
 
     struct FixedPlannerRouter {
         instruction: String,
@@ -5685,6 +5745,9 @@ mod tests {
     struct SlowPlannerRouter;
     struct DirectiveActionProvider;
     struct DirectiveKnowledgeProvider;
+    struct StreamingChunksToolExecutor;
+    struct FailingStreamingChunksToolExecutor;
+    struct BufferedToolExecutor;
 
     fn shell_auto_approved_profile() -> AgentProfile {
         let mut profile = AgentProfile::coding_default();
@@ -5705,12 +5768,113 @@ mod tests {
         profile
     }
 
+    fn shell_only_auto_approved_profile() -> AgentProfile {
+        let mut profile = AgentProfile::coding_default();
+        profile.tool_allowlist = vec!["shell".to_string()];
+        profile.permission_policy.allowlist = vec!["shell".to_string()];
+        profile.permission_policy.auto_allow = true;
+        profile
+    }
+
     fn test_tool_call(tool_name: &str) -> ToolCall {
         ToolCall {
             id: ToolCallId::new(),
             tool_name: tool_name.to_string(),
             arguments: serde_json::json!({}),
             requested_by: AgentId::new(),
+        }
+    }
+
+    fn shell_tool_spec(streaming: bool) -> ToolSpec {
+        ToolSpec {
+            name: "shell".to_string(),
+            input_schema: json!({ "type": "object" }),
+            output_schema: json!({ "type": "object" }),
+            permission: ToolPermissionLevel::Execute,
+            auto_allowed: false,
+            streaming,
+            error_kinds: vec![ToolErrorKind::ExecutionFailed],
+        }
+    }
+
+    #[async_trait]
+    impl ToolExecutor for StreamingChunksToolExecutor {
+        async fn execute(&self, _call: &ToolCall, _context: &ToolContext) -> Result<ToolResult> {
+            panic!("streaming tools should use execute_streaming");
+        }
+
+        async fn execute_streaming(
+            &self,
+            _call: &ToolCall,
+            _context: &ToolContext,
+            output: &mut dyn ToolOutputStream,
+        ) -> Result<ToolResult> {
+            output.stdout_chunk("first chunk\n").await?;
+            output.stdout_chunk("second chunk\n").await?;
+            Ok(ToolResult {
+                success: true,
+                output: json!({
+                    "stdout": "first chunk\nsecond chunk\n",
+                    "stderr": "",
+                    "status": 0,
+                }),
+                error: None,
+            })
+        }
+
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![shell_tool_spec(true)]
+        }
+    }
+
+    #[async_trait]
+    impl ToolExecutor for FailingStreamingChunksToolExecutor {
+        async fn execute(&self, _call: &ToolCall, _context: &ToolContext) -> Result<ToolResult> {
+            panic!("streaming tools should use execute_streaming");
+        }
+
+        async fn execute_streaming(
+            &self,
+            _call: &ToolCall,
+            _context: &ToolContext,
+            output: &mut dyn ToolOutputStream,
+        ) -> Result<ToolResult> {
+            output.stdout_chunk("chunk before failure\n").await?;
+            Ok(ToolResult {
+                success: false,
+                output: json!({
+                    "stdout": "chunk before failure\n",
+                    "stderr": "failed after chunk\n",
+                    "status": 1,
+                }),
+                error: Some(ToolError {
+                    kind: ToolErrorKind::ExecutionFailed,
+                    message: "streaming failure after stdout".to_string(),
+                }),
+            })
+        }
+
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![shell_tool_spec(true)]
+        }
+    }
+
+    #[async_trait]
+    impl ToolExecutor for BufferedToolExecutor {
+        async fn execute(&self, _call: &ToolCall, _context: &ToolContext) -> Result<ToolResult> {
+            Ok(ToolResult {
+                success: true,
+                output: json!({
+                    "stdout": "buffered stdout\n",
+                    "stderr": "",
+                    "status": 0,
+                }),
+                error: None,
+            })
+        }
+
+        fn specs(&self) -> Vec<ToolSpec> {
+            vec![shell_tool_spec(false)]
         }
     }
 
@@ -6417,6 +6581,132 @@ mod tests {
             2
         );
         assert!(resumed.latest_compaction.is_none());
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_stdout_chunks_are_persisted_before_completion() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(StreamingChunksToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        );
+
+        let handle = runtime
+            .start_task(
+                "shell:ignored by streaming test executor".to_string(),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output, "first chunk\nsecond chunk");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        let tool_events: Vec<_> = resumed
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ToolCallStdoutChunk { chunk, .. } => Some(format!("chunk:{chunk}")),
+                ExecutionEvent::ToolCallCompleted { .. } => Some("completed".to_string()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            tool_events,
+            vec!["chunk:first chunk\n", "chunk:second chunk\n", "completed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn non_streaming_tool_keeps_buffered_execute_stdout_event() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(BufferedToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        );
+
+        let handle = runtime
+            .start_task(
+                "shell:ignored by buffered test executor".to_string(),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output, "buffered stdout");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        let tool_events: Vec<_> = resumed
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ToolCallStdoutChunk { chunk, .. } => Some(format!("chunk:{chunk}")),
+                ExecutionEvent::ToolCallCompleted { .. } => Some("completed".to_string()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(tool_events, vec!["chunk:buffered stdout\n", "completed"]);
+    }
+
+    #[tokio::test]
+    async fn failed_streaming_tool_preserves_stdout_chunks_before_failure() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = AgentRuntime::new(
+            Arc::new(FileSessionStore::new(dir.path().join("state"))),
+            Arc::new(FailingStreamingChunksToolExecutor),
+            Arc::new(StaticPermissionGate),
+            dir.path(),
+        );
+
+        let handle = runtime
+            .start_task(
+                "shell:ignored by failing streaming test executor".to_string(),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert!(
+            handle
+                .final_output
+                .contains("streaming failure after stdout")
+        );
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        let tool_events: Vec<_> = resumed
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ToolCallStdoutChunk { chunk, .. } => Some(format!("chunk:{chunk}")),
+                ExecutionEvent::ToolCallFailed { error, .. } => {
+                    Some(format!("failed:{}", error.message))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            tool_events,
+            vec![
+                "chunk:chunk before failure\n",
+                "failed:streaming failure after stdout"
+            ]
+        );
     }
 
     #[tokio::test]
