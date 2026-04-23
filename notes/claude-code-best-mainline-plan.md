@@ -329,6 +329,19 @@ cargo fmt --check
 - live cancellation 不只在 approval-resume 分支有效，也覆盖已知 session id 的普通 resumed turn。
 - `continue_session(...)` 的 running tool 被 cancel 后，session 终态仍收敛到 `Cancelled`。
 
+### Phase 19: First-Turn Live Cancel Anchor
+
+- [x] 在 runtime 内部增加 live session fence，让 `session_id -> task_id` 在首轮执行期间也是可见的一等运行态，而不是只能等 snapshot。
+- [x] 让 `cancel_session(...)` 在无 snapshot 时也能命中 live session，并写出 cancelled snapshot。
+- [x] 让 `run_session(...)` 的 cancelled return path不再回读 store，而是直接使用内存中的 live task identity，避免取消并发下的 reread race。
+- [x] 补 runtime 回归测试，证明首轮 tool 已开始但尚无 snapshot 时也能被 cancel。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- 只要 runtime 已经进入首轮 live session，`cancel_session(...)` 就不再被“必须先有 snapshot”卡死。
+- 本阶段仍不公开 first-turn preallocated session id；这里只先补 runtime 内核锚点和并发一致性。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

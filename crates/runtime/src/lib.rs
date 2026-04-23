@@ -729,6 +729,7 @@ pub struct AgentRuntime {
     brain_registry: BrainRegistry,
     working_dir: PathBuf,
     running_cancellations: Arc<Mutex<HashMap<SessionId, ToolCancellationHandle>>>,
+    live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
 }
 
 struct RuntimeToolOutputStream<'a> {
@@ -738,6 +739,13 @@ struct RuntimeToolOutputStream<'a> {
     trace_id: Option<PlanningTraceId>,
     task_step_id: Option<TaskStepId>,
     call_id: ToolCallId,
+}
+
+#[derive(Clone, Debug)]
+struct LiveSessionState {
+    task_id: TaskId,
+    cancelled: bool,
+    terminalizing: bool,
 }
 
 #[async_trait]
@@ -779,6 +787,7 @@ impl AgentRuntime {
             brain_registry: BrainRegistry::with_builtins(),
             working_dir: working_dir.into(),
             running_cancellations: Arc::new(Mutex::new(HashMap::new())),
+            live_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -863,6 +872,58 @@ impl AgentRuntime {
             .expect("running cancellation registry")
             .get(session_id)
             .cloned()
+    }
+
+    fn register_live_session(&self, session_id: &SessionId, task_id: &TaskId) {
+        self.live_sessions
+            .lock()
+            .expect("live session registry")
+            .insert(
+                session_id.clone(),
+                LiveSessionState {
+                    task_id: task_id.clone(),
+                    cancelled: false,
+                    terminalizing: false,
+                },
+            );
+    }
+
+    fn unregister_live_session(&self, session_id: &SessionId) {
+        self.live_sessions
+            .lock()
+            .expect("live session registry")
+            .remove(session_id);
+    }
+
+    fn cancel_live_session(&self, session_id: &SessionId) -> Option<LiveSessionState> {
+        let mut live_sessions = self.live_sessions.lock().expect("live session registry");
+        let live = live_sessions.get_mut(session_id)?;
+        live.cancelled = true;
+        Some(live.clone())
+    }
+
+    fn live_session_cancelled_handle(&self, session_id: &SessionId) -> Option<SessionHandle> {
+        let live = self
+            .live_sessions
+            .lock()
+            .expect("live session registry")
+            .get(session_id)
+            .cloned()?;
+        if !live.cancelled {
+            return None;
+        }
+        Some(self.cancelled_handle(session_id.clone(), live.task_id))
+    }
+
+    fn mark_live_session_terminalizing(&self, session_id: &SessionId) {
+        if let Some(live) = self
+            .live_sessions
+            .lock()
+            .expect("live session registry")
+            .get_mut(session_id)
+        {
+            live.terminalizing = true;
+        }
     }
 
     #[must_use]
@@ -4186,6 +4247,7 @@ impl AgentRuntime {
             observation: initial_observation,
         })]);
         let mut active_queue: Option<ActiveQueueState> = None;
+        self.register_live_session(&session_id, &task_id);
 
         self.persist_event(
             &session_id,
@@ -4203,6 +4265,10 @@ impl AgentRuntime {
             profile.sub_agent_policy.worker_spawn_strategy,
             WorkerSpawnStrategy::Never
         ) {
+            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
+                self.unregister_live_session(&session_id);
+                return Ok(handle);
+            }
             let state = self
                 .persist_event(
                     &session_id,
@@ -4216,6 +4282,7 @@ impl AgentRuntime {
                 )
                 .await?;
             let final_output = "worker spawning disabled by profile".to_string();
+            self.mark_live_session_terminalizing(&session_id);
             self.finalize_session(
                 &session_id,
                 &task_id,
@@ -4227,6 +4294,7 @@ impl AgentRuntime {
                 &mut last_compaction_seq,
             )
             .await?;
+            self.unregister_live_session(&session_id);
             return Ok(SessionHandle {
                 session_id,
                 task_id,
@@ -4238,6 +4306,10 @@ impl AgentRuntime {
         if !Self::can_spawn_child(&profile, 0)
             || !Self::can_spawn_more_children(&profile, spawned_children)
         {
+            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
+                self.unregister_live_session(&session_id);
+                return Ok(handle);
+            }
             let state = self
                 .persist_event(
                     &session_id,
@@ -4259,6 +4331,7 @@ impl AgentRuntime {
             } else {
                 "spawn denied by child budget".to_string()
             };
+            self.mark_live_session_terminalizing(&session_id);
             self.finalize_session(
                 &session_id,
                 &task_id,
@@ -4270,6 +4343,7 @@ impl AgentRuntime {
                 &mut last_compaction_seq,
             )
             .await?;
+            self.unregister_live_session(&session_id);
             return Ok(SessionHandle {
                 session_id,
                 task_id,
@@ -4292,6 +4366,10 @@ impl AgentRuntime {
         spawned_children += 1;
 
         if profile.budget.max_tool_calls == 0 {
+            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
+                self.unregister_live_session(&session_id);
+                return Ok(handle);
+            }
             let state = self
                 .persist_event(
                     &session_id,
@@ -4303,6 +4381,7 @@ impl AgentRuntime {
                 )
                 .await?;
             let final_output = "budget exhausted before tool call".to_string();
+            self.mark_live_session_terminalizing(&session_id);
             self.finalize_session(
                 &session_id,
                 &task_id,
@@ -4314,6 +4393,7 @@ impl AgentRuntime {
                 &mut last_compaction_seq,
             )
             .await?;
+            self.unregister_live_session(&session_id);
             return Ok(SessionHandle {
                 session_id,
                 task_id,
@@ -4328,6 +4408,10 @@ impl AgentRuntime {
         let mut critic_reviews_used = Self::count_prior_critic_reviews(&events);
 
         while let Some(turn) = turn_queue.pop_front() {
+            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
+                self.unregister_live_session(&session_id);
+                return Ok(handle);
+            }
             if turns_completed >= profile.budget.max_steps {
                 last_state = self
                     .persist_event(
@@ -5371,6 +5455,7 @@ impl AgentRuntime {
                     let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
                     self.session_store.append(&session_id, &snapshotted).await?;
                     events.push(snapshotted);
+                    self.unregister_live_session(&session_id);
                     return Ok(SessionHandle {
                         session_id,
                         task_id,
@@ -5421,6 +5506,7 @@ impl AgentRuntime {
             };
             self.clear_running_tool_cancellation(&session_id);
             if tool_cancellation_handle.is_cancelled() {
+                self.unregister_live_session(&session_id);
                 return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
             }
             tool_calls_used += 1;
@@ -5542,6 +5628,7 @@ impl AgentRuntime {
                         .as_ref()
                         .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
                 {
+                    self.unregister_live_session(&session_id);
                     return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
                 }
                 Ok(Ok(tool_result)) => {
@@ -5746,7 +5833,12 @@ impl AgentRuntime {
             }
         }
 
+        if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
+            self.unregister_live_session(&session_id);
+            return Ok(handle);
+        }
         let terminal_state = Self::terminal_state(last_state.clone());
+        self.mark_live_session_terminalizing(&session_id);
         self.finalize_session(
             &session_id,
             &task_id,
@@ -5758,6 +5850,7 @@ impl AgentRuntime {
             &mut last_compaction_seq,
         )
         .await?;
+        self.unregister_live_session(&session_id);
         Ok(SessionHandle {
             session_id,
             task_id,
@@ -5898,31 +5991,41 @@ impl AgentRuntime {
         reason: String,
     ) -> Result<SessionHandle> {
         let running_cancellation = self.running_tool_cancellation(&session_id);
+        let live_session = self.cancel_live_session(&session_id);
         let record = self.session_store.resume(&session_id).await?;
-        let snapshot = record
-            .latest_snapshot
-            .as_ref()
+        let snapshot = record.latest_snapshot.as_ref();
+        let task_id = snapshot
+            .map(|snapshot| snapshot.task_id.clone())
+            .or_else(|| live_session.as_ref().map(|live| live.task_id.clone()))
             .ok_or_else(|| anyhow!("cannot cancel session without snapshot"))?;
-        let task_id = snapshot.task_id.clone();
-        if snapshot.state == ExecutionState::Cancelled {
+        if snapshot.is_some_and(|snapshot| snapshot.state == ExecutionState::Cancelled) {
             return Ok(SessionHandle {
                 session_id,
                 task_id,
                 final_output: snapshot
+                    .expect("cancelled snapshot")
                     .final_output
                     .clone()
                     .unwrap_or_else(|| "session cancelled".to_string()),
                 state: ExecutionState::Cancelled,
             });
         }
-        if matches!(
-            snapshot.state,
-            ExecutionState::Completed | ExecutionState::Failed | ExecutionState::TimedOut
-        ) && running_cancellation.is_none()
+        if live_session.as_ref().is_some_and(|live| live.terminalizing)
+            && running_cancellation.is_none()
+        {
+            bail!("cannot cancel session while terminalizing");
+        }
+        if snapshot.is_some_and(|snapshot| {
+            matches!(
+                snapshot.state,
+                ExecutionState::Completed | ExecutionState::Failed | ExecutionState::TimedOut
+            )
+        }) && live_session.as_ref().is_none_or(|live| !live.terminalizing)
+            && running_cancellation.is_none()
         {
             bail!(
                 "cannot cancel terminal session in state {:?}",
-                snapshot.state
+                snapshot.expect("terminal snapshot").state
             );
         }
         let mut events = record.events;
@@ -5941,8 +6044,8 @@ impl AgentRuntime {
                 session_id: session_id.clone(),
                 task_id: task_id.clone(),
                 seq: snapshot_seq,
-                turns_completed: snapshot.turns_completed,
-                last_compaction_seq: snapshot.last_compaction_seq,
+                turns_completed: snapshot.map_or(0, |snapshot| snapshot.turns_completed),
+                last_compaction_seq: snapshot.and_then(|snapshot| snapshot.last_compaction_seq),
                 state: ExecutionState::Cancelled,
                 final_output: Some(final_output.clone()),
                 pending_approval: None,
@@ -7619,6 +7722,84 @@ mod tests {
                 .events
                 .iter()
                 .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_session_interrupts_first_turn_before_snapshot_exists() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("first-turn-live-cancel-marker");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let running_session_id = session_id.clone();
+        let running_task_id = task_id.clone();
+
+        let runtime_for_run = Arc::clone(&runtime);
+        let running = tokio::spawn(async move {
+            runtime_for_run
+                .run_session(
+                    running_session_id,
+                    running_task_id,
+                    "shell:printf 'started\\n'; sleep 1; printf done > first-turn-live-cancel-marker"
+                        .to_string(),
+                    shell_auto_approved_profile(),
+                    Vec::new(),
+                    None,
+                    0,
+                    None,
+                )
+                .await
+        });
+
+        let mut observed_started = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume while first turn is running");
+            observed_started = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "started\n"
+                )
+            });
+            if observed_started {
+                assert!(
+                    resumed.latest_snapshot.is_none(),
+                    "first-turn live cancel regression must run before a snapshot exists"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed_started,
+            "first-turn shell command should have started before cancellation"
+        );
+
+        let cancelled = runtime
+            .cancel_session(session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel first turn");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        let finished = running.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "cancelled first-turn shell command should not keep running"
+        );
+
+        let resumed = runtime
+            .resume_session(&session_id)
+            .await
+            .expect("resume after first-turn cancel");
+        assert_eq!(
+            resumed.latest_snapshot.as_ref().expect("snapshot").state,
+            ExecutionState::Cancelled
         );
     }
 
