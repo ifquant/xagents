@@ -37,13 +37,6 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub fn schema_object<'a>(self, bundle: &'a SchemaBundle) -> &'a Map<String, Value> {
-        self.schema(bundle)
-            .as_object()
-            .expect("schema bundle entry should serialize as object")
-    }
-
-    #[must_use]
     pub fn variant_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
         self.is_variant().then_some(self.schema(bundle))
     }
@@ -242,7 +235,10 @@ mod tests {
         let bundle = export_schema_bundle();
         for entry in SCHEMA_BUNDLE_CONTRACT {
             let _ = entry.schema(&bundle);
-            let _ = entry.schema_object(&bundle);
+            let _ = entry
+                .schema(&bundle)
+                .as_object()
+                .expect("schema bundle entry should serialize as object");
         }
     }
 
@@ -335,7 +331,10 @@ mod tests {
         let bundle = export_schema_bundle();
         for entry in SCHEMA_BUNDLE_CONTRACT {
             if entry.is_variant() {
-                let _ = entry.schema_object(&bundle);
+                let _ = entry
+                    .schema(&bundle)
+                    .as_object()
+                    .expect("schema bundle entry should serialize as object");
                 assert!(
                     entry.variant_schema_variants(&bundle).is_some(),
                     "expected oneOf schema shape for {}",

@@ -1837,7 +1837,10 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         for entry in SCHEMA_BUNDLE_CONTRACT {
-            let _ = entry.schema_object(&parsed_bundle);
+            let _ = entry
+                .schema(&parsed_bundle)
+                .as_object()
+                .expect("schema bundle entry should serialize as object");
         }
     }
 
@@ -1849,7 +1852,10 @@ mod tests {
 
         for entry in SCHEMA_BUNDLE_CONTRACT {
             if entry.is_variant() {
-                let _ = entry.schema_object(&parsed_bundle);
+                let _ = entry
+                    .schema(&parsed_bundle)
+                    .as_object()
+                    .expect("schema bundle entry should serialize as object");
                 assert!(
                     entry.variant_schema_variants(&parsed_bundle).is_some(),
                     "expected oneOf schema shape for {}",
@@ -1995,7 +2001,10 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
         let execution_event = contract_entry("execution_event");
 
-        let _ = execution_event.schema_object(&parsed_bundle);
+        let _ = execution_event
+            .schema(&parsed_bundle)
+            .as_object()
+            .expect("schema bundle entry should serialize as object");
         let variants = execution_event
             .variant_schema_variants(&parsed_bundle)
             .expect("execution_event oneOf variants");
@@ -2364,7 +2373,10 @@ mod tests {
         );
 
         let execution_event = contract_entry("execution_event");
-        let _ = execution_event.schema_object(&parsed_bundle);
+        let _ = execution_event
+            .schema(&parsed_bundle)
+            .as_object()
+            .expect("schema bundle entry should serialize as object");
         assert!(
             execution_event
                 .variant_schema_variants(&parsed_bundle)
