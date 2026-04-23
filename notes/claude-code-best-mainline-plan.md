@@ -279,6 +279,18 @@ cargo fmt --check
 - timeout 不只是返回 `ExecutionState::TimedOut`，还会切断当前 shell 子进程继续执行的路径。
 - 实时外部 cancel / abort signal 仍是后续独立阶段，不能把本阶段误写成完整抢占式取消。
 
+### Phase 15: Terminal Cancel Guard Coverage
+
+- [x] 复查 Phase 12 的 terminal cancel guard 测试是否覆盖所有被拒绝终态。
+- [x] 将 completed-only 回归测试扩成 completed / failed / timed-out 三类终态覆盖。
+- [x] 保持 runtime 行为不变，只防止后续重构放松终态边界。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- `cancel_session(...)` 的终态保护不只由 completed case 间接代表。
+- failed / timed-out session 不能被事后重写为 cancelled。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

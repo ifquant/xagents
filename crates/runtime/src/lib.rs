@@ -7760,11 +7760,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_session_rejects_completed_session() {
+    async fn cancel_session_rejects_terminal_sessions() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
 
-        let handle = runtime
+        let completed = runtime
             .start_task(
                 "shell:printf 'already done\\n'".to_string(),
                 shell_auto_approved_profile(),
@@ -7772,12 +7772,36 @@ mod tests {
             .await
             .expect("start task");
 
-        let error = runtime
-            .cancel_session(handle.session_id, "too late".to_string())
+        let mut denied_profile = shell_auto_approved_profile();
+        denied_profile.tool_allowlist = vec!["filesystem".to_string()];
+        denied_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        let failed = runtime
+            .start_task("shell:printf 'deny\\n'".to_string(), denied_profile)
             .await
-            .expect_err("completed session should not be cancelled");
+            .expect("failed task");
 
-        assert!(error.to_string().contains("cannot cancel terminal session"));
+        let mut timed_out_profile = shell_auto_approved_profile();
+        timed_out_profile.timeout_secs = 0;
+        let timed_out = runtime
+            .start_task("shell:sleep 1".to_string(), timed_out_profile)
+            .await
+            .expect("timed out task");
+
+        for (state, session_id) in [
+            (ExecutionState::Completed, completed.session_id),
+            (ExecutionState::Failed, failed.session_id),
+            (ExecutionState::TimedOut, timed_out.session_id),
+        ] {
+            let error = runtime
+                .cancel_session(session_id, "too late".to_string())
+                .await
+                .expect_err(&format!("{state:?} session should not be cancelled"));
+
+            assert!(
+                error.to_string().contains("cannot cancel terminal session"),
+                "{state:?} cancel error should mention terminal session"
+            );
+        }
     }
 
     #[tokio::test]
