@@ -27,13 +27,6 @@ impl PartialEq for SchemaBundleContractEntry {
 impl Eq for SchemaBundleContractEntry {}
 
 impl SchemaBundleContractEntry {
-    pub const EXECUTION_EVENT: Self = SCHEMA_BUNDLE_CONTRACT[0];
-    pub const PLANNER_CONTEXT_PACKET: Self = SCHEMA_BUNDLE_CONTRACT[1];
-    pub const SESSION_COMPACTION: Self = SCHEMA_BUNDLE_CONTRACT[2];
-    pub const SESSION_SNAPSHOT: Self = SCHEMA_BUNDLE_CONTRACT[3];
-    pub const TOOL_CALL: Self = SCHEMA_BUNDLE_CONTRACT[4];
-    pub const TOOL_RESULT: Self = SCHEMA_BUNDLE_CONTRACT[5];
-
     #[must_use]
     pub const fn key_str(self) -> &'static str {
         self.key
@@ -235,6 +228,10 @@ mod tests {
             .find(|entry| entry.key_str() == key)
     }
 
+    fn contract_entry(key: &str) -> SchemaBundleContractEntry {
+        contract_entry_named(key).expect("schema bundle contract entry")
+    }
+
     fn variant_contract_entries() -> Vec<SchemaBundleContractEntry> {
         SCHEMA_BUNDLE_CONTRACT
             .iter()
@@ -263,8 +260,8 @@ mod tests {
     #[test]
     fn schema_bundle_lookup_helpers_follow_top_level_contract() {
         let bundle = export_schema_bundle();
-        let planner_context = SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET;
-        let execution_event = SchemaBundleContractEntry::EXECUTION_EVENT;
+        let planner_context = contract_entry("planner_context_packet");
+        let execution_event = contract_entry("execution_event");
 
         for entry in SCHEMA_BUNDLE_CONTRACT {
             let _ = entry.schema(&bundle);
@@ -299,54 +296,48 @@ mod tests {
         let variant_entries = variant_contract_entries();
         let object_entries = object_contract_entries();
 
-        assert_eq!(
-            variant_entries,
-            vec![SchemaBundleContractEntry::EXECUTION_EVENT]
-        );
+        assert_eq!(variant_entries, vec![contract_entry("execution_event")]);
         assert_eq!(
             object_entries,
             vec![
-                SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET,
-                SchemaBundleContractEntry::SESSION_COMPACTION,
-                SchemaBundleContractEntry::SESSION_SNAPSHOT,
-                SchemaBundleContractEntry::TOOL_CALL,
-                SchemaBundleContractEntry::TOOL_RESULT,
+                contract_entry("planner_context_packet"),
+                contract_entry("session_compaction"),
+                contract_entry("session_snapshot"),
+                contract_entry("tool_call"),
+                contract_entry("tool_result"),
             ]
         );
-        assert_eq!(
-            SchemaBundleContractEntry::EXECUTION_EVENT.is_variant(),
-            true
-        );
-        assert_eq!(SchemaBundleContractEntry::TOOL_CALL.is_object(), true);
+        assert_eq!(contract_entry("execution_event").is_variant(), true);
+        assert_eq!(contract_entry("tool_call").is_object(), true);
         assert_eq!(contract_entry_named("missing_schema"), None);
-        assert_eq!(SchemaBundleContractEntry::TOOL_RESULT.is_object(), true);
+        assert_eq!(contract_entry("tool_result").is_object(), true);
     }
 
     #[test]
-    fn schema_bundle_entry_named_returns_contract_entry_constants() {
+    fn schema_bundle_entry_named_returns_expected_contract_entries() {
         assert_eq!(
             contract_entry_named("execution_event"),
-            Some(SchemaBundleContractEntry::EXECUTION_EVENT)
+            Some(SCHEMA_BUNDLE_CONTRACT[0])
         );
         assert_eq!(
             contract_entry_named("planner_context_packet"),
-            Some(SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET)
+            Some(SCHEMA_BUNDLE_CONTRACT[1])
         );
         assert_eq!(
             contract_entry_named("session_compaction"),
-            Some(SchemaBundleContractEntry::SESSION_COMPACTION)
+            Some(SCHEMA_BUNDLE_CONTRACT[2])
         );
         assert_eq!(
             contract_entry_named("session_snapshot"),
-            Some(SchemaBundleContractEntry::SESSION_SNAPSHOT)
+            Some(SCHEMA_BUNDLE_CONTRACT[3])
         );
         assert_eq!(
             contract_entry_named("tool_call"),
-            Some(SchemaBundleContractEntry::TOOL_CALL)
+            Some(SCHEMA_BUNDLE_CONTRACT[4])
         );
         assert_eq!(
             contract_entry_named("tool_result"),
-            Some(SchemaBundleContractEntry::TOOL_RESULT)
+            Some(SCHEMA_BUNDLE_CONTRACT[5])
         );
     }
 
@@ -449,7 +440,7 @@ mod tests {
     #[test]
     fn planner_context_packet_schema_exposes_resume_and_budget_fields() {
         let bundle = export_schema_bundle();
-        let planner_context = SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET;
+        let planner_context = contract_entry("planner_context_packet");
         let properties = planner_context
             .object_schema_properties(&bundle)
             .expect("planner context schema properties");
@@ -472,7 +463,7 @@ mod tests {
     #[test]
     fn session_compaction_schema_exposes_summary_and_memory_packet_fields() {
         let bundle = export_schema_bundle();
-        let session_compaction = SchemaBundleContractEntry::SESSION_COMPACTION;
+        let session_compaction = contract_entry("session_compaction");
         let properties = session_compaction
             .object_schema_properties(&bundle)
             .expect("session compaction schema properties");
@@ -496,7 +487,7 @@ mod tests {
     #[test]
     fn session_snapshot_schema_exposes_resume_recovery_fields() {
         let bundle = export_schema_bundle();
-        let session_snapshot = SchemaBundleContractEntry::SESSION_SNAPSHOT;
+        let session_snapshot = contract_entry("session_snapshot");
         let properties = session_snapshot
             .object_schema_properties(&bundle)
             .expect("session snapshot schema properties");
@@ -521,7 +512,7 @@ mod tests {
     #[test]
     fn tool_call_schema_exposes_invocation_fields() {
         let bundle = export_schema_bundle();
-        let tool_call = SchemaBundleContractEntry::TOOL_CALL;
+        let tool_call = contract_entry("tool_call");
         let properties = tool_call
             .object_schema_properties(&bundle)
             .expect("tool call schema properties");
@@ -537,7 +528,7 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_result_fields() {
         let bundle = export_schema_bundle();
-        let tool_result = SchemaBundleContractEntry::TOOL_RESULT;
+        let tool_result = contract_entry("tool_result");
         let properties = tool_result
             .object_schema_properties(&bundle)
             .expect("tool result schema properties");
@@ -553,7 +544,7 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_nested_error_fields() {
         let bundle = export_schema_bundle();
-        let tool_result = SchemaBundleContractEntry::TOOL_RESULT;
+        let tool_result = contract_entry("tool_result");
         let error_schema = tool_result
             .object_schema_definition_properties(&bundle, "ToolError")
             .expect("tool result error schema properties");
@@ -569,7 +560,7 @@ mod tests {
     #[test]
     fn tool_result_schema_exposes_error_kind_enum_values() {
         let bundle = export_schema_bundle();
-        let tool_result = SchemaBundleContractEntry::TOOL_RESULT;
+        let tool_result = contract_entry("tool_result");
         let error_kind_enum = tool_result
             .object_schema_definition_enum_values(&bundle, "ToolErrorKind")
             .expect("tool error kind enum");
@@ -594,7 +585,7 @@ mod tests {
     #[test]
     fn execution_event_schema_exposes_planning_and_tool_fields() {
         let bundle = export_schema_bundle();
-        let execution_event = SchemaBundleContractEntry::EXECUTION_EVENT;
+        let execution_event = contract_entry("execution_event");
         for key in [
             "observation",
             "control_plane_budget",
