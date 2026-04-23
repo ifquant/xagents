@@ -56,11 +56,6 @@ impl SchemaBundleKey {
     }
 
     #[must_use]
-    pub const fn shape(self) -> SchemaBundleShape {
-        self.entry().shape
-    }
-
-    #[must_use]
     pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
         match self {
             Self::ExecutionEvent => &bundle.execution_event,
@@ -356,10 +351,6 @@ mod tests {
             ]
         );
         assert_eq!(
-            SchemaBundleKey::ExecutionEvent.shape(),
-            SchemaBundleShape::VariantOneOf
-        );
-        assert_eq!(
             SchemaBundleKey::ExecutionEvent.entry(),
             SchemaBundleContractEntry::EXECUTION_EVENT
         );
@@ -367,7 +358,6 @@ mod tests {
             SchemaBundleContractEntry::EXECUTION_EVENT.shape(),
             SchemaBundleShape::VariantOneOf
         );
-        assert_eq!(SchemaBundleKey::ToolCall.shape(), SchemaBundleShape::Object);
         assert_eq!(
             SchemaBundleKey::ToolCall.entry(),
             SchemaBundleContractEntry::TOOL_CALL
@@ -378,7 +368,7 @@ mod tests {
         );
         assert_eq!(SchemaBundleContractEntry::named("missing_schema"), None);
         assert_eq!(
-            SchemaBundleKey::ToolResult.shape(),
+            SchemaBundleContractEntry::TOOL_RESULT.shape(),
             SchemaBundleShape::Object
         );
     }
