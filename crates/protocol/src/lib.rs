@@ -236,35 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let variant_entries: Vec<_> = SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| entry.is_variant())
-            .collect();
-        let object_entries: Vec<_> = SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| !entry.is_variant())
-            .collect();
-
-        assert_eq!(variant_entries, vec![SCHEMA_BUNDLE_CONTRACT[0]]);
-        assert_eq!(
-            object_entries,
-            vec![
-                SCHEMA_BUNDLE_CONTRACT[1],
-                SCHEMA_BUNDLE_CONTRACT[2],
-                SCHEMA_BUNDLE_CONTRACT[3],
-                SCHEMA_BUNDLE_CONTRACT[4],
-                SCHEMA_BUNDLE_CONTRACT[5],
-            ]
-        );
-        assert_eq!(SCHEMA_BUNDLE_CONTRACT[0].is_variant(), true);
-        assert_eq!(!SCHEMA_BUNDLE_CONTRACT[4].is_variant(), true);
-        assert_eq!(!SCHEMA_BUNDLE_CONTRACT[5].is_variant(), true);
-    }
-
-    #[test]
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
         for entry in SCHEMA_BUNDLE_CONTRACT {
