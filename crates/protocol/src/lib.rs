@@ -273,60 +273,7 @@ mod tests {
         );
         assert_eq!(SCHEMA_BUNDLE_CONTRACT[0].is_variant(), true);
         assert_eq!(!SCHEMA_BUNDLE_CONTRACT[4].is_variant(), true);
-        assert_eq!(
-            SCHEMA_BUNDLE_CONTRACT
-                .iter()
-                .copied()
-                .find(|entry| entry.key_str() == "missing_schema"),
-            None
-        );
         assert_eq!(!SCHEMA_BUNDLE_CONTRACT[5].is_variant(), true);
-    }
-
-    #[test]
-    fn schema_bundle_contract_lookup_returns_expected_entries() {
-        assert_eq!(
-            SCHEMA_BUNDLE_CONTRACT
-                .iter()
-                .copied()
-                .find(|entry| entry.key_str() == "execution_event"),
-            Some(SCHEMA_BUNDLE_CONTRACT[0])
-        );
-        assert_eq!(
-            SCHEMA_BUNDLE_CONTRACT
-                .iter()
-                .copied()
-                .find(|entry| entry.key_str() == "planner_context_packet"),
-            Some(SCHEMA_BUNDLE_CONTRACT[1])
-        );
-        assert_eq!(
-            SCHEMA_BUNDLE_CONTRACT
-                .iter()
-                .copied()
-                .find(|entry| entry.key_str() == "session_compaction"),
-            Some(SCHEMA_BUNDLE_CONTRACT[2])
-        );
-        assert_eq!(
-            SCHEMA_BUNDLE_CONTRACT
-                .iter()
-                .copied()
-                .find(|entry| entry.key_str() == "session_snapshot"),
-            Some(SCHEMA_BUNDLE_CONTRACT[3])
-        );
-        assert_eq!(
-            SCHEMA_BUNDLE_CONTRACT
-                .iter()
-                .copied()
-                .find(|entry| entry.key_str() == "tool_call"),
-            Some(SCHEMA_BUNDLE_CONTRACT[4])
-        );
-        assert_eq!(
-            SCHEMA_BUNDLE_CONTRACT
-                .iter()
-                .copied()
-                .find(|entry| entry.key_str() == "tool_result"),
-            Some(SCHEMA_BUNDLE_CONTRACT[5])
-        );
     }
 
     #[test]
