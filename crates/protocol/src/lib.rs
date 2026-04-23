@@ -35,14 +35,6 @@ impl SchemaBundleContractEntry {
     pub const TOOL_RESULT: Self = SCHEMA_BUNDLE_CONTRACT[5];
 
     #[must_use]
-    pub fn named(key: &str) -> Option<Self> {
-        SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .find(|entry| entry.key_str() == key)
-    }
-
-    #[must_use]
     pub const fn key_str(self) -> &'static str {
         self.key
     }
@@ -241,6 +233,13 @@ pub fn export_schema_bundle() -> SchemaBundle {
 mod tests {
     use super::*;
 
+    fn contract_entry_named(key: &str) -> Option<SchemaBundleContractEntry> {
+        SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .find(|entry| entry.key_str() == key)
+    }
+
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
@@ -281,7 +280,7 @@ mod tests {
         assert!(planner_context.variant_schema_variants(&bundle).is_none());
         assert!(planner_context.variant_schema(&bundle).is_none());
         assert!(execution_event.object_schema(&bundle).is_none());
-        assert_eq!(SchemaBundleContractEntry::named("missing_schema"), None);
+        assert_eq!(contract_entry_named("missing_schema"), None);
     }
 
     #[test]
@@ -311,7 +310,7 @@ mod tests {
             SchemaBundleContractEntry::TOOL_CALL.shape(),
             SchemaBundleShape::Object
         );
-        assert_eq!(SchemaBundleContractEntry::named("missing_schema"), None);
+        assert_eq!(contract_entry_named("missing_schema"), None);
         assert_eq!(
             SchemaBundleContractEntry::TOOL_RESULT.shape(),
             SchemaBundleShape::Object
@@ -321,27 +320,27 @@ mod tests {
     #[test]
     fn schema_bundle_entry_named_returns_contract_entry_constants() {
         assert_eq!(
-            SchemaBundleContractEntry::named("execution_event"),
+            contract_entry_named("execution_event"),
             Some(SchemaBundleContractEntry::EXECUTION_EVENT)
         );
         assert_eq!(
-            SchemaBundleContractEntry::named("planner_context_packet"),
+            contract_entry_named("planner_context_packet"),
             Some(SchemaBundleContractEntry::PLANNER_CONTEXT_PACKET)
         );
         assert_eq!(
-            SchemaBundleContractEntry::named("session_compaction"),
+            contract_entry_named("session_compaction"),
             Some(SchemaBundleContractEntry::SESSION_COMPACTION)
         );
         assert_eq!(
-            SchemaBundleContractEntry::named("session_snapshot"),
+            contract_entry_named("session_snapshot"),
             Some(SchemaBundleContractEntry::SESSION_SNAPSHOT)
         );
         assert_eq!(
-            SchemaBundleContractEntry::named("tool_call"),
+            contract_entry_named("tool_call"),
             Some(SchemaBundleContractEntry::TOOL_CALL)
         );
         assert_eq!(
-            SchemaBundleContractEntry::named("tool_result"),
+            contract_entry_named("tool_result"),
             Some(SchemaBundleContractEntry::TOOL_RESULT)
         );
     }
