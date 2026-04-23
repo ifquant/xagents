@@ -32,11 +32,6 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub const fn is_object(self) -> bool {
-        !self.is_variant
-    }
-
-    #[must_use]
     pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
         (self.schema_accessor)(bundle)
     }
@@ -81,7 +76,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn object_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        self.is_object().then_some(self.schema(bundle))
+        (!self.is_variant()).then_some(self.schema(bundle))
     }
 
     #[must_use]
@@ -238,7 +233,7 @@ mod tests {
         SCHEMA_BUNDLE_CONTRACT
             .iter()
             .copied()
-            .filter(|entry| entry.is_object())
+            .filter(|entry| !entry.is_variant())
             .collect()
     }
 
@@ -302,9 +297,9 @@ mod tests {
             ]
         );
         assert_eq!(contract_entry("execution_event").is_variant(), true);
-        assert_eq!(contract_entry("tool_call").is_object(), true);
+        assert_eq!(!contract_entry("tool_call").is_variant(), true);
         assert_eq!(contract_entry_named("missing_schema"), None);
-        assert_eq!(contract_entry("tool_result").is_object(), true);
+        assert_eq!(!contract_entry("tool_result").is_variant(), true);
     }
 
     #[test]

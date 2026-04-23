@@ -1803,7 +1803,7 @@ mod tests {
         SCHEMA_BUNDLE_CONTRACT
             .iter()
             .copied()
-            .filter(|entry| entry.is_object())
+            .filter(|entry| !entry.is_variant())
             .collect()
     }
 
