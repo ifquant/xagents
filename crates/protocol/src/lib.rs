@@ -20,76 +20,40 @@ impl SchemaBundleShape {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum SchemaBundleKey {
-    ExecutionEvent,
-    PlannerContextPacket,
-    SessionCompaction,
-    SessionSnapshot,
-    ToolCall,
-    ToolResult,
-}
-
-impl SchemaBundleKey {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ExecutionEvent => "execution_event",
-            Self::PlannerContextPacket => "planner_context_packet",
-            Self::SessionCompaction => "session_compaction",
-            Self::SessionSnapshot => "session_snapshot",
-            Self::ToolCall => "tool_call",
-            Self::ToolResult => "tool_result",
-        }
-    }
-
-    #[must_use]
-    pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
-        match self {
-            Self::ExecutionEvent => &bundle.execution_event,
-            Self::PlannerContextPacket => &bundle.planner_context_packet,
-            Self::SessionCompaction => &bundle.session_compaction,
-            Self::SessionSnapshot => &bundle.session_snapshot,
-            Self::ToolCall => &bundle.tool_call,
-            Self::ToolResult => &bundle.tool_result,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchemaBundleContractEntry {
-    pub key: SchemaBundleKey,
+    pub key: &'static str,
     pub shape: SchemaBundleShape,
 }
 
 impl SchemaBundleContractEntry {
     pub const EXECUTION_EVENT: Self = Self {
-        key: SchemaBundleKey::ExecutionEvent,
+        key: "execution_event",
         shape: SchemaBundleShape::VariantOneOf,
     };
 
     pub const PLANNER_CONTEXT_PACKET: Self = Self {
-        key: SchemaBundleKey::PlannerContextPacket,
+        key: "planner_context_packet",
         shape: SchemaBundleShape::Object,
     };
 
     pub const SESSION_COMPACTION: Self = Self {
-        key: SchemaBundleKey::SessionCompaction,
+        key: "session_compaction",
         shape: SchemaBundleShape::Object,
     };
 
     pub const SESSION_SNAPSHOT: Self = Self {
-        key: SchemaBundleKey::SessionSnapshot,
+        key: "session_snapshot",
         shape: SchemaBundleShape::Object,
     };
 
     pub const TOOL_CALL: Self = Self {
-        key: SchemaBundleKey::ToolCall,
+        key: "tool_call",
         shape: SchemaBundleShape::Object,
     };
 
     pub const TOOL_RESULT: Self = Self {
-        key: SchemaBundleKey::ToolResult,
+        key: "tool_result",
         shape: SchemaBundleShape::Object,
     };
 
@@ -108,7 +72,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub const fn key_str(self) -> &'static str {
-        self.key.as_str()
+        self.key
     }
 
     #[must_use]
@@ -118,7 +82,15 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn schema<'a>(self, bundle: &'a SchemaBundle) -> &'a Value {
-        self.key.schema(bundle)
+        match self.key {
+            "execution_event" => &bundle.execution_event,
+            "planner_context_packet" => &bundle.planner_context_packet,
+            "session_compaction" => &bundle.session_compaction,
+            "session_snapshot" => &bundle.session_snapshot,
+            "tool_call" => &bundle.tool_call,
+            "tool_result" => &bundle.tool_result,
+            _ => panic!("missing schema bundle dispatch for {}", self.key),
+        }
     }
 
     #[must_use]
