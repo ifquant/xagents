@@ -5,22 +5,16 @@ use xagents_core::{
     ExecutionEvent, PlannerContextPacket, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SchemaBundleShape {
-    VariantOneOf,
-    Object,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct SchemaBundleContractEntry {
     key: &'static str,
-    shape: SchemaBundleShape,
+    is_variant: bool,
     schema_accessor: for<'a> fn(&'a SchemaBundle) -> &'a Value,
 }
 
 impl PartialEq for SchemaBundleContractEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.shape == other.shape
+        self.key == other.key && self.is_variant == other.is_variant
     }
 }
 
@@ -34,12 +28,12 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub const fn is_variant(self) -> bool {
-        matches!(self.shape, SchemaBundleShape::VariantOneOf)
+        self.is_variant
     }
 
     #[must_use]
     pub const fn is_object(self) -> bool {
-        matches!(self.shape, SchemaBundleShape::Object)
+        !self.is_variant
     }
 
     #[must_use]
@@ -147,32 +141,32 @@ impl SchemaBundleContractEntry {
 pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 6] = [
     SchemaBundleContractEntry {
         key: "execution_event",
-        shape: SchemaBundleShape::VariantOneOf,
+        is_variant: true,
         schema_accessor: |bundle| &bundle.execution_event,
     },
     SchemaBundleContractEntry {
         key: "planner_context_packet",
-        shape: SchemaBundleShape::Object,
+        is_variant: false,
         schema_accessor: |bundle| &bundle.planner_context_packet,
     },
     SchemaBundleContractEntry {
         key: "session_compaction",
-        shape: SchemaBundleShape::Object,
+        is_variant: false,
         schema_accessor: |bundle| &bundle.session_compaction,
     },
     SchemaBundleContractEntry {
         key: "session_snapshot",
-        shape: SchemaBundleShape::Object,
+        is_variant: false,
         schema_accessor: |bundle| &bundle.session_snapshot,
     },
     SchemaBundleContractEntry {
         key: "tool_call",
-        shape: SchemaBundleShape::Object,
+        is_variant: false,
         schema_accessor: |bundle| &bundle.tool_call,
     },
     SchemaBundleContractEntry {
         key: "tool_result",
-        shape: SchemaBundleShape::Object,
+        is_variant: false,
         schema_accessor: |bundle| &bundle.tool_result,
     },
 ];
