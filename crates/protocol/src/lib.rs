@@ -204,22 +204,6 @@ mod tests {
         contract_entry_named(key).expect("schema bundle contract entry")
     }
 
-    fn variant_contract_entries() -> Vec<SchemaBundleContractEntry> {
-        SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| entry.is_variant())
-            .collect()
-    }
-
-    fn object_contract_entries() -> Vec<SchemaBundleContractEntry> {
-        SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| !entry.is_variant())
-            .collect()
-    }
-
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
@@ -241,14 +225,22 @@ mod tests {
         for entry in SCHEMA_BUNDLE_CONTRACT {
             let _ = entry.schema(&bundle);
         }
-        for entry in variant_contract_entries() {
+        for entry in SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| entry.is_variant())
+        {
             assert!(
                 entry.variant_schema_variants(&bundle).is_some(),
                 "missing variant schema variants: {}",
                 entry.key_str()
             );
         }
-        for entry in object_contract_entries() {
+        for entry in SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| !entry.is_variant())
+        {
             assert!(
                 entry.object_schema_type(&bundle).is_some(),
                 "missing object schema type: {}",
@@ -262,8 +254,16 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let variant_entries = variant_contract_entries();
-        let object_entries = object_contract_entries();
+        let variant_entries: Vec<_> = SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| entry.is_variant())
+            .collect();
+        let object_entries: Vec<_> = SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| !entry.is_variant())
+            .collect();
 
         assert_eq!(variant_entries, vec![contract_entry("execution_event")]);
         assert_eq!(

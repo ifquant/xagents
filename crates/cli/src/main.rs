@@ -1791,22 +1791,6 @@ mod tests {
         keys
     }
 
-    fn variant_contract_entries() -> Vec<SchemaBundleContractEntry> {
-        SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| entry.is_variant())
-            .collect()
-    }
-
-    fn object_contract_entries() -> Vec<SchemaBundleContractEntry> {
-        SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| !entry.is_variant())
-            .collect()
-    }
-
     fn contract_entry(key: &str) -> SchemaBundleContractEntry {
         SCHEMA_BUNDLE_CONTRACT
             .iter()
@@ -2337,8 +2321,10 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
-        for needle in variant_contract_entries()
+        for needle in SCHEMA_BUNDLE_CONTRACT
             .iter()
+            .copied()
+            .filter(|entry| entry.is_variant())
             .map(|entry| format!("`{}`", entry.key_str()))
         {
             assert!(
@@ -2348,8 +2334,10 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
-        for needle in object_contract_entries()
+        for needle in SCHEMA_BUNDLE_CONTRACT
             .iter()
+            .copied()
+            .filter(|entry| !entry.is_variant())
             .map(|entry| format!("`{}`", entry.key_str()))
         {
             assert!(
