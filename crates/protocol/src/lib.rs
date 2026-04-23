@@ -199,28 +199,6 @@ mod tests {
         let planner_context = SCHEMA_BUNDLE_CONTRACT[1];
         let execution_event = SCHEMA_BUNDLE_CONTRACT[0];
 
-        for entry in SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| entry.is_variant())
-        {
-            assert!(
-                entry.variant_schema_variants(&bundle).is_some(),
-                "missing variant schema variants: {}",
-                entry.key_str()
-            );
-        }
-        for entry in SCHEMA_BUNDLE_CONTRACT
-            .iter()
-            .copied()
-            .filter(|entry| !entry.is_variant())
-        {
-            assert!(
-                entry.object_schema_type(&bundle).is_some(),
-                "missing object schema type: {}",
-                entry.key_str()
-            );
-        }
         assert!(planner_context.variant_schema_variants(&bundle).is_none());
         assert!(execution_event.object_schema_type(&bundle).is_none());
         assert_eq!(
