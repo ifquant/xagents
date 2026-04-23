@@ -8,8 +8,7 @@ use xagents_core::{
     ResumeProvenance, ResumeStopReason, SessionId,
 };
 use xagents_protocol::{
-    SCHEMA_BUNDLE_CONTRACT, SCHEMA_BUNDLE_OBJECT_CONTRACT, SCHEMA_BUNDLE_VARIANT_CONTRACT,
-    SchemaBundle, SchemaBundleContractEntry, export_schema_bundle,
+    SCHEMA_BUNDLE_CONTRACT, SchemaBundle, SchemaBundleContractEntry, export_schema_bundle,
 };
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -1792,6 +1791,22 @@ mod tests {
         keys
     }
 
+    fn variant_contract_entries() -> Vec<SchemaBundleContractEntry> {
+        SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| entry.is_variant())
+            .collect()
+    }
+
+    fn object_contract_entries() -> Vec<SchemaBundleContractEntry> {
+        SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| entry.is_object())
+            .collect()
+    }
+
     #[test]
     fn schema_bundle_pretty_json_output_is_stable_json_object() {
         let bundle = export_schema_bundle();
@@ -2305,7 +2320,7 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 暴露 `oneOf` variant schema："));
-        for needle in SCHEMA_BUNDLE_VARIANT_CONTRACT
+        for needle in variant_contract_entries()
             .iter()
             .map(|entry| format!("`{}`", entry.key_str()))
         {
@@ -2316,7 +2331,7 @@ mod tests {
         }
 
         assert!(readme.contains("以下顶层 schema 都保持 `type = object`："));
-        for needle in SCHEMA_BUNDLE_OBJECT_CONTRACT
+        for needle in object_contract_entries()
             .iter()
             .map(|entry| format!("`{}`", entry.key_str()))
         {

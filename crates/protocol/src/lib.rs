@@ -184,16 +184,6 @@ pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 6] = [
     },
 ];
 
-pub const SCHEMA_BUNDLE_VARIANT_CONTRACT: [SchemaBundleContractEntry; 1] =
-    [SCHEMA_BUNDLE_CONTRACT[0]];
-pub const SCHEMA_BUNDLE_OBJECT_CONTRACT: [SchemaBundleContractEntry; 5] = [
-    SCHEMA_BUNDLE_CONTRACT[1],
-    SCHEMA_BUNDLE_CONTRACT[2],
-    SCHEMA_BUNDLE_CONTRACT[3],
-    SCHEMA_BUNDLE_CONTRACT[4],
-    SCHEMA_BUNDLE_CONTRACT[5],
-];
-
 /// Top-level JSON schema bundle exported by the protocol layer.
 ///
 /// Current top-level members are:
@@ -245,6 +235,22 @@ mod tests {
             .find(|entry| entry.key_str() == key)
     }
 
+    fn variant_contract_entries() -> Vec<SchemaBundleContractEntry> {
+        SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| entry.is_variant())
+            .collect()
+    }
+
+    fn object_contract_entries() -> Vec<SchemaBundleContractEntry> {
+        SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .filter(|entry| entry.is_object())
+            .collect()
+    }
+
     #[test]
     fn schema_bundle_contains_all_exported_schemas() {
         let bundle = export_schema_bundle();
@@ -263,7 +269,7 @@ mod tests {
         for entry in SCHEMA_BUNDLE_CONTRACT {
             let _ = entry.schema(&bundle);
         }
-        for entry in SCHEMA_BUNDLE_VARIANT_CONTRACT {
+        for entry in variant_contract_entries() {
             assert!(
                 entry.variant_schema(&bundle).is_some(),
                 "missing variant bundle schema: {}",
@@ -275,7 +281,7 @@ mod tests {
                 entry.key_str()
             );
         }
-        for entry in SCHEMA_BUNDLE_OBJECT_CONTRACT {
+        for entry in object_contract_entries() {
             assert!(
                 entry.object_schema(&bundle).is_some(),
                 "missing object bundle schema: {}",
@@ -290,8 +296,8 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let variant_entries = SCHEMA_BUNDLE_VARIANT_CONTRACT.to_vec();
-        let object_entries = SCHEMA_BUNDLE_OBJECT_CONTRACT.to_vec();
+        let variant_entries = variant_contract_entries();
+        let object_entries = object_contract_entries();
 
         assert_eq!(
             variant_entries,
