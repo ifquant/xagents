@@ -291,6 +291,18 @@ cargo fmt --check
 - `cancel_session(...)` 的终态保护不只由 completed case 间接代表。
 - failed / timed-out session 不能被事后重写为 cancelled。
 
+### Phase 16: Continue After Timeout Re-entry Guard
+
+- [x] 审计 `continue_session(...)` 在 timed-out snapshot 后是否仍走统一 runtime 主循环。
+- [x] 补回归测试，证明 timed-out session 可以用 fresh input 继续，而不会复活旧的 timed-out tool turn。
+- [x] 验证历史 `SessionTimedOut` 事件保留，新一轮 `SessionResumed` / completed snapshot 正常写入。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- `TimedOut` 是一次执行的终态，不是整个 session 的不可重入终态。
+- timeout 后继续同一 session 只能执行 fresh turn，不能继续旧 shell 副作用。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

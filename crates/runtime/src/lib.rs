@@ -8301,6 +8301,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn continue_session_after_timeout_reenters_runtime_loop_without_reviving_timed_out_turn()
+    {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("timeout-continue-marker");
+        let runtime = runtime_for(&dir);
+        let mut timeout_profile = shell_auto_approved_profile();
+        timeout_profile.timeout_secs = 1;
+
+        let first = runtime
+            .start_task(
+                "shell:printf started > timeout-continue-marker; sleep 2; printf old_finished >> timeout-continue-marker"
+                    .to_string(),
+                timeout_profile,
+            )
+            .await
+            .expect("start timed out task");
+        assert_eq!(first.state, ExecutionState::TimedOut);
+
+        let continued = runtime
+            .continue_session(
+                first.session_id.clone(),
+                "shell:printf 'fresh turn\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("continue after timeout");
+        assert_eq!(continued.session_id, first.session_id);
+        assert_eq!(continued.state, ExecutionState::Completed);
+        assert_eq!(continued.final_output.trim(), "fresh turn");
+
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let marker_content = tokio::fs::read_to_string(&marker).await.unwrap_or_default();
+        assert!(
+            !marker_content.contains("old_finished"),
+            "continue after timeout must not revive the old timed-out shell command"
+        );
+
+        let resumed = runtime
+            .resume_session(&first.session_id)
+            .await
+            .expect("resume after continue");
+        assert!(
+            resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::SessionTimedOut))
+        );
+        assert!(
+            resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::SessionResumed { .. }))
+        );
+        let snapshot = resumed.latest_snapshot.expect("snapshot");
+        assert_eq!(snapshot.state, ExecutionState::Completed);
+        assert!(snapshot.turns_completed >= 4);
+    }
+
+    #[tokio::test]
     async fn continue_session_can_resume_unfinished_queue_directly() {
         let dir = tempdir().expect("tempdir");
         let runtime = AgentRuntime::new(
