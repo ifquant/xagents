@@ -1,0 +1,161 @@
+# `claude-code-best` 主线对齐执行计划
+
+## 状态
+
+这是当前 `xagents` 对齐 `claude-code-best` 的唯一主线执行计划。
+
+近期临时审计文档已经收敛到本文，不再继续维护多份平行计划。后续每完成一个执行项，就在本文对应 checklist 打勾，并在同一提交里补对应 `tutorials/commit/NNNN-*.md`。
+
+## 目标
+
+先对齐 `claude-code-best` 的 runtime 主链，而不是继续深挖 `protocol/schema` 下游整理。
+
+本阶段只看四条主线：
+
+- turn / query loop 的执行组织
+- tool orchestration 是否完整进入事件流
+- session / resume 是否是一等 runtime 能力
+- compaction 是否真正进入行为链
+
+不追求：
+
+- CLI 表层命令完全兼容
+- 完整 TUI / REPL 复刻
+- 插件市场
+- 新的 `protocol/schema` 纯清理
+
+## 当前结论
+
+### 已确认
+
+- `Run` 和 `Continue` 已经统一进入 `runtime::run_session(...)`。
+- `Resume` 当前仍是只读恢复入口，不会继续进入 planner / worker / merge 主链。
+- 工具调用已经进入主事件流：request / approval / start / stdout / completed / failed / merge / replan 都有主路径。
+- Compaction 已经不是纯 persistence：latest compaction 会影响 active window、`ResumedContext`、planner prompt、memory packet 和 active queue restoration。
+
+### 当前最大缺口
+
+compaction 的消费点已经进入主线，但触发策略仍偏 `finalize_session(...)` checkpoint：
+
+- 默认 hook 是 noop。
+- `HistoryWindowCompactionHook` 是启发式 summary。
+- 还没有运行中 compaction checkpoint。
+
+因此下一片行为实现优先做：
+
+- 运行中 compaction checkpoint
+
+## 执行 Checklist
+
+### Phase 0: 主线重新对齐
+
+- [x] 写入主线 drift 审计，明确暂停继续扩展 `protocol/schema` 纯清理线。
+- [x] 写入可执行三包对齐计划，固定 query / tool / compaction 的优先级。
+- [x] 审计 query / turn loop，确认 `Run` 与 `Continue` 已统一，`Resume` 仍是只读恢复入口。
+- [x] 审计 tool orchestration，确认工具链已进入事件流闭环。
+- [x] 审计 compaction / resume 行为边界，确认 compact memory 已进入行为消费链。
+- [x] 收敛计划文档为本文，删除近期重复的临时审计/计划文档。
+
+完成标准：
+
+- `notes/` 下只保留本文作为当前主线执行计划。
+- 长期参考文档仍保留：`rust-port-plan.md`、`rust-port-architecture.md`、`claude-code-best-breakdown.md`、`openclaw-breakdown.md`。
+
+### Phase 1: 运行中 Compaction Checkpoint
+
+- [ ] 在 `runtime` 主循环中增加受 `CompactionHook` 控制的运行中 checkpoint。
+- [ ] 避免重复 compact 同一事件窗口。
+- [ ] 保持默认 `NoopCompactionHook` 行为不变。
+- [ ] 复用现有 `CompactionRequested -> write_compaction -> CompactionCompleted` 事件/落盘语义。
+- [ ] 补 runtime 测试：多 turn session 在 finalize 前能写出 compaction。
+- [ ] 补 resume 测试：运行中 compaction 生成的 memory packet 能被 `resume_context` 和 planner prompt 消费。
+- [ ] 补中文教程并提交。
+
+完成标准：
+
+- 长 session 不必等到 `finalize_session(...)` 才能产生 compaction。
+- `resume_context` 能消费运行中 checkpoint 的 latest compaction。
+- 不改变默认 noop 行为。
+
+建议验证：
+
+```bash
+cargo test -p xagents-runtime --lib
+cargo test -p xagents-session --lib
+cargo fmt --check
+```
+
+### Phase 2: Resume / Continue 入口模型收口
+
+- [ ] 明确 `resume` 是否长期保持只读入口。
+- [ ] 如果保持只读，文档和 CLI help 要明确：恢复后继续执行必须走 `continue`。
+- [ ] 如果要统一入口，先设计 runtime API，不直接在 CLI 里硬拼执行。
+- [ ] 补测试覆盖恢复态如何重新进入 `run_session(...)`。
+- [ ] 补中文教程并提交。
+
+完成标准：
+
+- `Resume` 与 `Continue` 的职责不再含糊。
+- 恢复态进入主循环的路径有明确 API 和测试，而不是 CLI 层隐式拼接。
+
+建议验证：
+
+```bash
+cargo test -p xagents-runtime --lib
+cargo test -p xagents-cli --no-run
+cargo fmt --check
+```
+
+### Phase 3: Tool Orchestration 后续控制信号
+
+- [ ] 先确认是否存在具体工具语义需要成为控制信号。
+- [ ] 只有当 runtime/planner 需要消费该语义时，才新增 typed field。
+- [ ] 不为“trace 更漂亮”单独扩 schema / group-by。
+- [ ] 补对应 runtime/session 测试。
+- [ ] 补中文教程并提交。
+
+完成标准：
+
+- 工具语义扩展必须服务 runtime 行为，不做纯展示维度扩张。
+
+建议验证：
+
+```bash
+cargo test -p xagents-runtime --lib
+cargo test -p xagents-session --lib
+cargo fmt --check
+```
+
+### Phase 4: 被动配套层
+
+- [ ] 只有主线行为新增 first-class contract 后，才更新 `protocol/schema`。
+- [ ] 只有主线行为需要用户入口或可见性后，才更新 `cli` / README。
+- [ ] 每次配套更新必须在提交说明里写明对应的主线行为来源。
+- [ ] 补中文教程并提交。
+
+完成标准：
+
+- `protocol/cli` 不再作为主线第一落点。
+- 所有配套层改动都能反向指向已落地的 runtime/session/tool 行为。
+
+## 冻结规则
+
+以下工作暂停，除非有已落地的主线行为作为前置原因：
+
+- `protocol/schema` 纯 helper 清理
+- `protocol/schema` 纯 registry / shape / entry 表达式重构
+- 不改变 runtime 行为的 protocol-only 测试瘦身
+- 仅新增 query/group-by/aggregate 维度但不改变主行为的分析面扩张
+
+## 每次执行规则
+
+每次继续推进时，先选本文中的一个未完成 checklist 项。
+
+提交必须包含：
+
+- 对应代码或文档改动
+- 本文 checklist 状态更新
+- `tutorials/commit/NNNN-*.md`
+- targeted tests 或明确说明为什么本次只需要文档验证
+
+如果某项实现发现方向不对，不要直接删除 checklist；改成更准确的执行项，并在教程里解释原因。
