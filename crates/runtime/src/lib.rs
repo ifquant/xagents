@@ -2036,6 +2036,31 @@ impl AgentRuntime {
         let last_final_output = Self::planner_prompt_line(planner_prompt, "last final output: ")
             .unwrap_or("none")
             .to_string();
+        let latest_tool_finding = parsed_memory_packet
+            .and_then(|packet| packet.tool_findings.last())
+            .map_or("none", String::as_str)
+            .to_string();
+        let delegation_results = parsed_memory_packet.map_or(0, |packet| {
+            packet
+                .delegation_history
+                .iter()
+                .filter(|entry| entry.status.is_some() || entry.summary.is_some())
+                .count()
+        });
+        let latest_delegation_summary = parsed_memory_packet
+            .and_then(|packet| {
+                packet.delegation_history.iter().rev().find_map(|entry| {
+                    entry.summary.as_deref().or_else(|| {
+                        entry.status.as_ref().map(|status| match status {
+                            DelegationStatus::Completed => "completed",
+                            DelegationStatus::Failed => "failed",
+                            DelegationStatus::Skipped => "skipped",
+                        })
+                    })
+                })
+            })
+            .unwrap_or("none")
+            .to_string();
         let trace_id = active_queue
             .and_then(|queue| queue.planning_trace_id.as_ref())
             .map(|trace_id| trace_id.0.clone())
@@ -2046,8 +2071,16 @@ impl AgentRuntime {
             })
             .unwrap_or_else(|| "none".to_string());
         Some(format!(
-            "status-check answer from session memory\nactive_queue_goal: {}\nremaining_queue_steps: {}\nnext_step: {}\nactive_trace_id: {}\nlast_summary: {}\nlast_final_output: {}",
-            goal, remaining_queue_steps, next_step, trace_id, summary, last_final_output
+            "status-check answer from session memory\nactive_queue_goal: {}\nremaining_queue_steps: {}\nnext_step: {}\nactive_trace_id: {}\nlast_summary: {}\nlast_final_output: {}\nlatest_tool_finding: {}\ndelegation_results: {}\nlatest_delegation_summary: {}",
+            goal,
+            remaining_queue_steps,
+            next_step,
+            trace_id,
+            summary,
+            last_final_output,
+            latest_tool_finding,
+            delegation_results,
+            latest_delegation_summary
         ))
     }
 
@@ -10694,6 +10727,8 @@ mod tests {
         );
         assert!(continued.final_output.contains("remaining_queue_steps: 0"));
         assert!(continued.final_output.contains("next_step: none"));
+        assert!(continued.final_output.contains("latest_tool_finding:"));
+        assert!(!continued.final_output.contains("latest_tool_finding: none"));
     }
 
     #[tokio::test]
@@ -10800,6 +10835,26 @@ mod tests {
         assert_eq!(
             packet.delegation_history[0].result_contract.kind,
             DelegationResultKind::SummaryText
+        );
+
+        let status = runtime
+            .continue_session(
+                handle.session_id.clone(),
+                "what next".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("status from delegation memory");
+        assert!(
+            status
+                .final_output
+                .contains("status-check answer from session memory")
+        );
+        assert!(status.final_output.contains("delegation_results: 1"));
+        assert!(
+            status
+                .final_output
+                .contains("latest_delegation_summary: delegated step completed")
         );
     }
 
