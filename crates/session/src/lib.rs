@@ -362,6 +362,35 @@ impl SessionRecord {
     }
 
     #[must_use]
+    pub fn pending_tool_approval_for_resume(&self) -> Option<PendingToolApproval> {
+        Self::pending_tool_approval_from_events(&self.events).or_else(|| {
+            let snapshot = self.latest_snapshot.as_ref()?;
+            let pending = snapshot.pending_approval.clone()?;
+            let snapshot_event_count = snapshot.events_written as usize;
+            let resolved_after_snapshot =
+                self.events
+                    .iter()
+                    .skip(snapshot_event_count)
+                    .any(|event| match event {
+                        ExecutionEvent::ToolCallApproved { call_id, .. }
+                        | ExecutionEvent::ToolCallDenied { call_id, .. }
+                        | ExecutionEvent::ToolCallStarted { call_id, .. }
+                        | ExecutionEvent::ToolCallStdoutChunk { call_id, .. }
+                        | ExecutionEvent::ToolCallCompleted { call_id, .. }
+                        | ExecutionEvent::ToolCallFailed { call_id, .. } => {
+                            *call_id == pending.call.id
+                        }
+                        _ => false,
+                    });
+            if resolved_after_snapshot {
+                None
+            } else {
+                Some(pending)
+            }
+        })
+    }
+
+    #[must_use]
     pub fn resumed_context(&self) -> ResumedContext {
         let active_window_start_seq = self
             .latest_compaction
@@ -389,7 +418,7 @@ impl SessionRecord {
             memory_packet,
             active_window_start_seq,
             active_events: self.active_events.clone(),
-            pending_tool_approval: Self::pending_tool_approval_from_events(&self.events),
+            pending_tool_approval: self.pending_tool_approval_for_resume(),
             turns_completed,
             final_output,
         }
@@ -2861,6 +2890,132 @@ mod tests {
             )
             .await
             .expect("append request");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallApproved {
+                    trace_id: None,
+                    task_step_id: None,
+                    call_id: call.id,
+                },
+            )
+            .await
+            .expect("append approval");
+
+        let context = store
+            .resume(&session_id)
+            .await
+            .expect("resume")
+            .resumed_context();
+
+        assert_eq!(context.pending_tool_approval, None);
+    }
+
+    #[tokio::test]
+    async fn resume_context_recovers_snapshot_pending_tool_approval_without_request_event() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let call = pending_approval_call();
+        let pending = PendingToolApproval {
+            trace_id: Some(PlanningTraceId::new()),
+            task_step_id: Some(TaskStepId::new()),
+            turn_index: Some(7),
+            worker_prompt: Some("shell:printf pending".to_string()),
+            worker_source_request: Some("run pending command".to_string()),
+            call: call.clone(),
+        };
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run pending command".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id,
+                seq: 1,
+                turns_completed: 6,
+                last_compaction_seq: Some(1),
+                state: ExecutionState::WaitingForApproval,
+                final_output: Some("waiting for approval".to_string()),
+                pending_approval: Some(pending.clone()),
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
+        store
+            .write_compaction(&SessionCompaction {
+                session_id: session_id.clone(),
+                seq: 1,
+                source_event_count: 1,
+                active_events_from_seq: 2,
+                turns_compacted: 6,
+                summary: "compacted before pending request event".to_string(),
+                memory_packet: None,
+            })
+            .await
+            .expect("compaction");
+
+        let context = store
+            .resume(&session_id)
+            .await
+            .expect("resume")
+            .resumed_context();
+
+        assert!(context.active_events.is_empty());
+        assert_eq!(context.pending_tool_approval, Some(pending));
+    }
+
+    #[tokio::test]
+    async fn resume_context_does_not_restore_snapshot_pending_after_later_approval() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let call = pending_approval_call();
+        let pending = PendingToolApproval {
+            trace_id: None,
+            task_step_id: None,
+            turn_index: Some(1),
+            worker_prompt: Some("shell:printf pending".to_string()),
+            worker_source_request: Some("run pending command".to_string()),
+            call: call.clone(),
+        };
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run pending command".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id,
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::WaitingForApproval,
+                final_output: Some("waiting for approval".to_string()),
+                pending_approval: Some(pending),
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
         store
             .append(
                 &session_id,

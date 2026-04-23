@@ -190,9 +190,10 @@ cargo fmt --check
 
 ### Phase 8: Compaction Boundary Reconstruction
 
-- [ ] 在已有 checkpoint 基础上，审计 compact boundary 之后需要重建的 tool / agent / skill / memory attachment。
+- [x] 在已有 checkpoint 基础上，审计 compact boundary 之后需要重建的 tool / agent / skill / memory attachment。本轮通过 subagent 审计确认两个缺口：pending approval 需要 snapshot fallback；`tool_findings` / `delegation_history` 仍需要结构化 runtime 消费。
 - [ ] 明确哪些 attachment 属于 runtime 行为输入，哪些只是 UI / docs 层展示。
-- [ ] 先补最小 boundary metadata / resume reconstruction 测试，再决定是否需要新增 contract。
+- [x] 先补最小 boundary metadata / resume reconstruction 测试，再决定是否需要新增 contract。本轮不新增 contract，先让 `SessionSnapshot.pending_approval` 成为 compact/truncated 边界后的恢复来源。
+- [ ] 让 compact memory 中的 `tool_findings` / `delegation_history` 至少有一个结构化 resumed runtime consumer，而不是只出现在 prompt 文本里。
 - [ ] 补中文教程并提交。
 
 完成标准：
