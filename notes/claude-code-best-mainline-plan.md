@@ -201,6 +201,20 @@ cargo fmt --check
 - compaction 不只是压缩事件窗口，还能稳定恢复下一轮 runtime 所需的边界上下文。
 - 任何新增 contract 都必须反向指向 runtime/session 行为消费点。
 
+### Phase 9: Interrupt / Cancel Runtime Boundary
+
+- [x] 对照 `claude-code-best` query loop 的 abort / interrupt 边界，确认 `xagents` 已有 `ExecutionState::Cancelled` 但缺少对应事件和 runtime API。
+- [x] 新增 typed `SessionCancelled` event，让 cancelled 不再只能伪装成 failed / timed out。
+- [x] 新增最小 runtime `cancel_session(...)` API，先覆盖可持久化 session 的取消边界。
+- [x] 取消 pending approval 后，resume 不得复活等待审批的 tool call。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- 用户级中断有 typed session boundary，而不是靠字符串 outcome。
+- pending approval / resume 能正确观察 cancelled 终态。
+- 本阶段不声称已支持实时抢占正在运行的 tool future；真正的 abort signal / kill running process 作为后续独立阶段。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

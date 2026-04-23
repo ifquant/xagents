@@ -931,6 +931,9 @@ pub enum ExecutionEvent {
     SessionCompleted {
         final_output: String,
     },
+    SessionCancelled {
+        reason: String,
+    },
     SessionTimedOut,
 }
 
@@ -973,6 +976,7 @@ impl ExecutionState {
             | ExecutionEvent::ToolCallFailed { .. }
             | ExecutionEvent::BudgetExhausted { .. } => Self::Failed,
             ExecutionEvent::SessionCompleted { .. } => Self::Completed,
+            ExecutionEvent::SessionCancelled { .. } => Self::Cancelled,
             ExecutionEvent::SessionTimedOut => Self::TimedOut,
             ExecutionEvent::ToolCallCompleted { .. } => Self::Running,
         }
@@ -1038,20 +1042,30 @@ mod tests {
             final_output: "ok".to_string(),
         });
         assert_eq!(completed, ExecutionState::Completed);
+
+        let cancelled = running_tool.transition(&ExecutionEvent::SessionCancelled {
+            reason: "user interrupt".to_string(),
+        });
+        assert_eq!(cancelled, ExecutionState::Cancelled);
     }
 
     #[test]
     fn execution_event_round_trips() {
-        let event = ExecutionEvent::StatusAnswerRecorded {
-            trace_id: Some(PlanningTraceId::new()),
-            task_step_id: Some(TaskStepId::new()),
-            source: StatusAnswerSource::Memory,
-            content: "status answer".to_string(),
-        };
-
-        let json = serde_json::to_string(&event).expect("serialize");
-        let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(decoded, event);
+        for event in [
+            ExecutionEvent::StatusAnswerRecorded {
+                trace_id: Some(PlanningTraceId::new()),
+                task_step_id: Some(TaskStepId::new()),
+                source: StatusAnswerSource::Memory,
+                content: "status answer".to_string(),
+            },
+            ExecutionEvent::SessionCancelled {
+                reason: "user interrupt".to_string(),
+            },
+        ] {
+            let json = serde_json::to_string(&event).expect("serialize");
+            let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(decoded, event);
+        }
     }
 
     #[test]

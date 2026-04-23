@@ -355,6 +355,9 @@ impl SessionRecord {
                 | ExecutionEvent::ToolCallFailed { call_id, .. } => {
                     pending.retain(|approval| &approval.call.id != call_id);
                 }
+                ExecutionEvent::SessionCancelled { .. } => {
+                    pending.clear();
+                }
                 _ => {}
             }
         }
@@ -380,6 +383,7 @@ impl SessionRecord {
                         | ExecutionEvent::ToolCallFailed { call_id, .. } => {
                             *call_id == pending.call.id
                         }
+                        ExecutionEvent::SessionCancelled { .. } => true,
                         _ => false,
                     });
             if resolved_after_snapshot {
@@ -689,6 +693,9 @@ impl PlanningTraceSummary {
                 if self.outcome.is_none() {
                     self.outcome = Some("status_answered".to_string());
                 }
+            }
+            ExecutionEvent::SessionCancelled { .. } => {
+                self.outcome = Some("cancelled".to_string());
             }
             ExecutionEvent::MessageMerged { .. } => {
                 if self.outcome.is_none() {
@@ -1013,6 +1020,11 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
             PlanningTraceNodeKind::Merge,
             "StatusAnswerRecorded",
             format!("source={source:?} {}", preview_text(content)),
+        ),
+        ExecutionEvent::SessionCancelled { reason } => (
+            PlanningTraceNodeKind::Merge,
+            "SessionCancelled",
+            format!("reason={}", preview_text(reason)),
         ),
         ExecutionEvent::MessageMerged { content, .. } => (
             PlanningTraceNodeKind::Merge,

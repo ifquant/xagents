@@ -5831,6 +5831,52 @@ impl AgentRuntime {
         Ok(record.resumed_context())
     }
 
+    #[instrument(skip(self))]
+    pub async fn cancel_session(
+        &self,
+        session_id: SessionId,
+        reason: String,
+    ) -> Result<SessionHandle> {
+        let record = self.session_store.resume(&session_id).await?;
+        let snapshot = record
+            .latest_snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow!("cannot cancel session without snapshot"))?;
+        let task_id = snapshot.task_id.clone();
+        let mut events = record.events;
+        self.persist_event(
+            &session_id,
+            &mut events,
+            ExecutionEvent::SessionCancelled {
+                reason: reason.clone(),
+            },
+        )
+        .await?;
+        let final_output = format!("session cancelled: {reason}");
+        let snapshot_seq = events.len() as u64 + 1;
+        self.session_store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: snapshot_seq,
+                turns_completed: snapshot.turns_completed,
+                last_compaction_seq: snapshot.last_compaction_seq,
+                state: ExecutionState::Cancelled,
+                final_output: Some(final_output.clone()),
+                pending_approval: None,
+                events_written: snapshot_seq,
+            })
+            .await?;
+        let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
+        self.session_store.append(&session_id, &snapshotted).await?;
+        Ok(SessionHandle {
+            session_id,
+            task_id,
+            final_output,
+            state: ExecutionState::Cancelled,
+        })
+    }
+
     fn pending_tool_approval(record: &SessionRecord) -> Result<PendingToolApproval> {
         record
             .resumed_context()
@@ -7519,6 +7565,57 @@ mod tests {
             .expect_err("stale call id should fail");
 
         assert!(error.to_string().contains("call id mismatch"));
+    }
+
+    #[tokio::test]
+    async fn cancel_session_clears_pending_tool_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'cancel pending\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        assert_eq!(pending.state, ExecutionState::WaitingForApproval);
+        assert!(
+            runtime
+                .resume_context(&pending.session_id)
+                .await
+                .expect("resume context")
+                .pending_tool_approval
+                .is_some()
+        );
+
+        let cancelled = runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(cancelled.final_output, "session cancelled: user interrupt");
+        let resumed = runtime
+            .resume_session(&pending.session_id)
+            .await
+            .expect("resume cancelled session");
+        let snapshot = resumed.latest_snapshot.as_ref().expect("snapshot");
+        assert_eq!(snapshot.state, ExecutionState::Cancelled);
+        assert_eq!(snapshot.pending_approval, None);
+        assert_eq!(resumed.resumed_context().pending_tool_approval, None);
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason } if reason == "user interrupt"
+        )));
+
+        let error = runtime
+            .approve_pending_tool_call(pending.session_id, ToolCallId::new(), profile)
+            .await
+            .expect_err("cancelled session has no pending approval");
+        assert!(error.to_string().contains("no pending tool approval"));
     }
 
     #[tokio::test]
