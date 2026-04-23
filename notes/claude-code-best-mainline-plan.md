@@ -317,6 +317,18 @@ cargo fmt --check
 - 已知 session id 的 running tool 可以被 `cancel_session(...)` 中断，而不是只能等 timeout 或 tool 自己结束。
 - 本阶段不新增 start_task 外部预分配 session id / CLI 入口；start_task 首轮 live cancel 需要后续公开运行句柄设计。
 
+### Phase 18: Continue-Session Live Cancel Coverage
+
+- [x] 复查 Phase 17 是否只覆盖 approve-pending 分支。
+- [x] 补 runtime 回归测试，证明 `continue_session(...)` 正在执行 tool 时，`cancel_session(...)` 也能命中 live cancellation registry。
+- [x] 验证 resumed turn 的 `SessionResumed` / stdout chunk 保留，但不会写入 completed event 或继续 shell 副作用。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- live cancellation 不只在 approval-resume 分支有效，也覆盖已知 session id 的普通 resumed turn。
+- `continue_session(...)` 的 running tool 被 cancel 后，session 终态仍收敛到 `Cancelled`。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

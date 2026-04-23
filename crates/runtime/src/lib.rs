@@ -5421,7 +5421,7 @@ impl AgentRuntime {
             };
             self.clear_running_tool_cancellation(&session_id);
             if tool_cancellation_handle.is_cancelled() {
-                return self.cancelled_handle_from_store(&session_id).await;
+                return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
             }
             tool_calls_used += 1;
 
@@ -5542,7 +5542,7 @@ impl AgentRuntime {
                         .as_ref()
                         .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
                 {
-                    return self.cancelled_handle_from_store(&session_id).await;
+                    return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
                 }
                 Ok(Ok(tool_result)) => {
                     let error = tool_result.error.unwrap_or(ToolError {
@@ -5882,21 +5882,13 @@ impl AgentRuntime {
         Ok(record.resumed_context())
     }
 
-    async fn cancelled_handle_from_store(&self, session_id: &SessionId) -> Result<SessionHandle> {
-        let record = self.session_store.resume(session_id).await?;
-        let snapshot = record
-            .latest_snapshot
-            .as_ref()
-            .ok_or_else(|| anyhow!("cancelled session is missing snapshot"))?;
-        Ok(SessionHandle {
-            session_id: session_id.clone(),
-            task_id: snapshot.task_id.clone(),
-            final_output: snapshot
-                .final_output
-                .clone()
-                .unwrap_or_else(|| "session cancelled".to_string()),
+    fn cancelled_handle(&self, session_id: SessionId, task_id: TaskId) -> SessionHandle {
+        SessionHandle {
+            session_id,
+            task_id,
+            final_output: "session cancelled".to_string(),
             state: ExecutionState::Cancelled,
-        })
+        }
     }
 
     #[instrument(skip(self))]
@@ -6079,7 +6071,7 @@ impl AgentRuntime {
         };
         self.clear_running_tool_cancellation(&session_id);
         if tool_cancellation_handle.is_cancelled() {
-            return self.cancelled_handle_from_store(&session_id).await;
+            return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
         }
 
         let (final_output, final_state, outcome) = match execution_result {
@@ -6145,7 +6137,7 @@ impl AgentRuntime {
                     .as_ref()
                     .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
             {
-                return self.cancelled_handle_from_store(&session_id).await;
+                return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
             }
             Ok(Ok(tool_result)) => {
                 let error = tool_result.error.unwrap_or(ToolError {
@@ -7627,6 +7619,107 @@ mod tests {
                 .events
                 .iter()
                 .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_session_interrupts_in_flight_continue_session_tool_call() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("continue-live-cancel-marker");
+        let runtime = Arc::new(runtime_for(&dir));
+
+        let initial = runtime
+            .start_task(
+                "shell:printf 'baseline\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start baseline");
+        assert_eq!(initial.state, ExecutionState::Completed);
+
+        let runtime_for_continue = Arc::clone(&runtime);
+        let continued_session_id = initial.session_id.clone();
+        let continue_run = tokio::spawn(async move {
+            runtime_for_continue
+                .continue_session(
+                    continued_session_id,
+                    "shell:printf 'continued-started\\n'; sleep 1; printf done > continue-live-cancel-marker"
+                        .to_string(),
+                    shell_auto_approved_profile(),
+                )
+                .await
+        });
+
+        let mut observed_resumed_tool_start = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&initial.session_id)
+                .await
+                .expect("resume while continue is running");
+            observed_resumed_tool_start = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "continued-started\n"
+                )
+            });
+            if observed_resumed_tool_start {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed_resumed_tool_start,
+            "resumed continue-session tool should have started before cancellation"
+        );
+
+        let cancelled = runtime
+            .cancel_session(initial.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel resumed tool");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        let continued = continue_run.await.expect("join").expect("continue result");
+        assert_eq!(continued.state, ExecutionState::Cancelled);
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "cancelled continue-session shell command should not keep running"
+        );
+
+        let resumed = runtime
+            .resume_session(&initial.session_id)
+            .await
+            .expect("resume after cancel");
+        assert_eq!(
+            resumed.latest_snapshot.as_ref().expect("snapshot").state,
+            ExecutionState::Cancelled
+        );
+        assert!(
+            resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::SessionResumed { .. }))
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "continued-started\n"
+        )));
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::ToolCallStarted { .. }))
+                .count()
+                >= 2
         );
     }
 
