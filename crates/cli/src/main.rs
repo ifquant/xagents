@@ -9,7 +9,7 @@ use xagents_core::{
 };
 use xagents_protocol::{
     SCHEMA_BUNDLE_CONTRACT, SCHEMA_BUNDLE_OBJECT_CONTRACT, SCHEMA_BUNDLE_VARIANT_CONTRACT,
-    SchemaBundle, SchemaBundleContractEntry, SchemaBundleShape, export_schema_bundle,
+    SchemaBundle, SchemaBundleContractEntry, export_schema_bundle,
 };
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
@@ -1814,14 +1814,7 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         for entry in SCHEMA_BUNDLE_CONTRACT {
-            match entry.shape() {
-                SchemaBundleShape::VariantOneOf => {
-                    let _ = entry.schema_object(&parsed_bundle);
-                }
-                SchemaBundleShape::Object => {
-                    let _ = entry.schema_object(&parsed_bundle);
-                }
-            }
+            let _ = entry.schema_object(&parsed_bundle);
         }
     }
 
@@ -1832,23 +1825,20 @@ mod tests {
         let parsed_bundle = parse_schema_bundle_output(&output);
 
         for entry in SCHEMA_BUNDLE_CONTRACT {
-            match entry.shape() {
-                SchemaBundleShape::VariantOneOf => {
-                    let _ = entry.schema_object(&parsed_bundle);
-                    assert!(
-                        entry.variant_schema_variants(&parsed_bundle).is_some(),
-                        "expected oneOf schema shape for {}",
-                        entry.key_str()
-                    );
-                }
-                SchemaBundleShape::Object => {
-                    assert_eq!(
-                        entry.object_schema_type(&parsed_bundle),
-                        Some("object"),
-                        "expected object schema type for {}",
-                        entry.key_str()
-                    );
-                }
+            if entry.is_variant() {
+                let _ = entry.schema_object(&parsed_bundle);
+                assert!(
+                    entry.variant_schema_variants(&parsed_bundle).is_some(),
+                    "expected oneOf schema shape for {}",
+                    entry.key_str()
+                );
+            } else {
+                assert_eq!(
+                    entry.object_schema_type(&parsed_bundle),
+                    Some("object"),
+                    "expected object schema type for {}",
+                    entry.key_str()
+                );
             }
         }
     }

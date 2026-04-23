@@ -6,7 +6,7 @@ use xagents_core::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SchemaBundleShape {
+enum SchemaBundleShape {
     VariantOneOf,
     Object,
 }
@@ -40,8 +40,13 @@ impl SchemaBundleContractEntry {
     }
 
     #[must_use]
-    pub const fn shape(self) -> SchemaBundleShape {
-        self.shape
+    pub const fn is_variant(self) -> bool {
+        matches!(self.shape, SchemaBundleShape::VariantOneOf)
+    }
+
+    #[must_use]
+    pub const fn is_object(self) -> bool {
+        matches!(self.shape, SchemaBundleShape::Object)
     }
 
     #[must_use]
@@ -58,7 +63,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn variant_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        (self.shape() == SchemaBundleShape::VariantOneOf).then_some(self.schema(bundle))
+        self.is_variant().then_some(self.schema(bundle))
     }
 
     #[must_use]
@@ -89,7 +94,7 @@ impl SchemaBundleContractEntry {
 
     #[must_use]
     pub fn object_schema<'a>(self, bundle: &'a SchemaBundle) -> Option<&'a Value> {
-        (self.shape() == SchemaBundleShape::Object).then_some(self.schema(bundle))
+        self.is_object().then_some(self.schema(bundle))
     }
 
     #[must_use]
@@ -303,18 +308,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            SchemaBundleContractEntry::EXECUTION_EVENT.shape(),
-            SchemaBundleShape::VariantOneOf
+            SchemaBundleContractEntry::EXECUTION_EVENT.is_variant(),
+            true
         );
-        assert_eq!(
-            SchemaBundleContractEntry::TOOL_CALL.shape(),
-            SchemaBundleShape::Object
-        );
+        assert_eq!(SchemaBundleContractEntry::TOOL_CALL.is_object(), true);
         assert_eq!(contract_entry_named("missing_schema"), None);
-        assert_eq!(
-            SchemaBundleContractEntry::TOOL_RESULT.shape(),
-            SchemaBundleShape::Object
-        );
+        assert_eq!(SchemaBundleContractEntry::TOOL_RESULT.is_object(), true);
     }
 
     #[test]
@@ -349,23 +348,20 @@ mod tests {
     fn schema_bundle_exposes_expected_top_level_schema_shapes() {
         let bundle = export_schema_bundle();
         for entry in SCHEMA_BUNDLE_CONTRACT {
-            match entry.shape() {
-                SchemaBundleShape::VariantOneOf => {
-                    let _ = entry.schema_object(&bundle);
-                    assert!(
-                        entry.variant_schema_variants(&bundle).is_some(),
-                        "expected oneOf schema shape for {}",
-                        entry.key_str()
-                    );
-                }
-                SchemaBundleShape::Object => {
-                    assert_eq!(
-                        entry.object_schema_type(&bundle),
-                        Some("object"),
-                        "expected object schema type for {}",
-                        entry.key_str()
-                    );
-                }
+            if entry.is_variant() {
+                let _ = entry.schema_object(&bundle);
+                assert!(
+                    entry.variant_schema_variants(&bundle).is_some(),
+                    "expected oneOf schema shape for {}",
+                    entry.key_str()
+                );
+            } else {
+                assert_eq!(
+                    entry.object_schema_type(&bundle),
+                    Some("object"),
+                    "expected object schema type for {}",
+                    entry.key_str()
+                );
             }
         }
     }
