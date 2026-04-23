@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -4029,6 +4029,13 @@ impl AgentRuntime {
     ) -> Result<SessionHandle> {
         self.validate_execution_profile(&profile)?;
         let record = self.session_store.resume(&session_id).await?;
+        if record
+            .latest_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.state == ExecutionState::Cancelled)
+        {
+            bail!("cannot continue cancelled session");
+        }
         let context = record.resumed_context();
         let task_id = record
             .latest_snapshot
@@ -7616,6 +7623,39 @@ mod tests {
             .await
             .expect_err("cancelled session has no pending approval");
         assert!(error.to_string().contains("no pending tool approval"));
+    }
+
+    #[tokio::test]
+    async fn continue_session_rejects_cancelled_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let completed = runtime
+            .start_task(
+                "shell:printf 'before cancel\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+        runtime
+            .cancel_session(completed.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        let error = runtime
+            .continue_session(
+                completed.session_id,
+                "shell:printf 'after cancel\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect_err("cancelled session should not continue");
+
+        assert!(
+            error
+                .to_string()
+                .contains("cannot continue cancelled session")
+        );
     }
 
     #[tokio::test]

@@ -215,6 +215,19 @@ cargo fmt --check
 - pending approval / resume 能正确观察 cancelled 终态。
 - 本阶段不声称已支持实时抢占正在运行的 tool future；真正的 abort signal / kill running process 作为后续独立阶段。
 
+### Phase 10: Cancelled Session Re-entry Guard
+
+- [x] 审计 `continue_session(...)` 是否会绕过 cancelled snapshot 重新进入 runtime 主循环。
+- [x] 让 `ExecutionState::Cancelled` 成为不可 continue 的硬终态。
+- [x] 保持 completed / failed / timed-out session 的既有 continue 语义不变，本轮只守取消边界。
+- [x] 补 runtime 回归测试。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- cancel 不只是一个可见状态，还会阻止后续 `continue_session(...)` 重新执行。
+- 后续如果要恢复 cancelled session，必须新增显式 reopen / fork 语义，不能复用普通 continue。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：
