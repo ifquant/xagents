@@ -342,6 +342,18 @@ cargo fmt --check
 - 只要 runtime 已经进入首轮 live session，`cancel_session(...)` 就不再被“必须先有 snapshot”卡死。
 - 本阶段仍不公开 first-turn preallocated session id；这里只先补 runtime 内核锚点和并发一致性。
 
+### Phase 20: Live Session Generation Fence
+
+- [x] 给 runtime 的 live session registry 增加 generation lease，避免同一 `session_id` 上旧 run 的 stale finally 清掉新 run 的 live entry。
+- [x] 让 `unregister_live_session(...)`、cancelled handle 读取、terminalizing 标记都按 generation ownership 生效，而不是只按 `session_id` 覆盖。
+- [x] 补 runtime 回归测试，证明 stale generation 看不到新 run 的 cancelled handle，也不会移除新 generation。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- runtime 的 live-session ownership 不再只是“最后一次写入覆盖”，而是具备 `claude-code-best` `QueryGuard` 式 stale-finally fence。
+- 本阶段只收口内部 ownership；不顺手扩 public live handle、CLI cancel/approve/deny 或 reattach control plane。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

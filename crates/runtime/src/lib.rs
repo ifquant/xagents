@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
@@ -730,6 +731,7 @@ pub struct AgentRuntime {
     working_dir: PathBuf,
     running_cancellations: Arc<Mutex<HashMap<SessionId, ToolCancellationHandle>>>,
     live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
+    next_live_session_generation: AtomicU64,
 }
 
 struct RuntimeToolOutputStream<'a> {
@@ -743,9 +745,15 @@ struct RuntimeToolOutputStream<'a> {
 
 #[derive(Clone, Debug)]
 struct LiveSessionState {
+    generation: u64,
     task_id: TaskId,
     cancelled: bool,
     terminalizing: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LiveSessionLease {
+    generation: u64,
 }
 
 #[async_trait]
@@ -788,6 +796,7 @@ impl AgentRuntime {
             working_dir: working_dir.into(),
             running_cancellations: Arc::new(Mutex::new(HashMap::new())),
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
+            next_live_session_generation: AtomicU64::new(1),
         }
     }
 
@@ -874,25 +883,33 @@ impl AgentRuntime {
             .cloned()
     }
 
-    fn register_live_session(&self, session_id: &SessionId, task_id: &TaskId) {
+    fn register_live_session(&self, session_id: &SessionId, task_id: &TaskId) -> LiveSessionLease {
+        let generation = self
+            .next_live_session_generation
+            .fetch_add(1, Ordering::Relaxed);
         self.live_sessions
             .lock()
             .expect("live session registry")
             .insert(
                 session_id.clone(),
                 LiveSessionState {
+                    generation,
                     task_id: task_id.clone(),
                     cancelled: false,
                     terminalizing: false,
                 },
             );
+        LiveSessionLease { generation }
     }
 
-    fn unregister_live_session(&self, session_id: &SessionId) {
-        self.live_sessions
-            .lock()
-            .expect("live session registry")
-            .remove(session_id);
+    fn unregister_live_session(&self, session_id: &SessionId, lease: LiveSessionLease) {
+        let mut live_sessions = self.live_sessions.lock().expect("live session registry");
+        if live_sessions
+            .get(session_id)
+            .is_some_and(|live| live.generation == lease.generation)
+        {
+            live_sessions.remove(session_id);
+        }
     }
 
     fn cancel_live_session(&self, session_id: &SessionId) -> Option<LiveSessionState> {
@@ -902,25 +919,30 @@ impl AgentRuntime {
         Some(live.clone())
     }
 
-    fn live_session_cancelled_handle(&self, session_id: &SessionId) -> Option<SessionHandle> {
+    fn live_session_cancelled_handle(
+        &self,
+        session_id: &SessionId,
+        lease: LiveSessionLease,
+    ) -> Option<SessionHandle> {
         let live = self
             .live_sessions
             .lock()
             .expect("live session registry")
             .get(session_id)
             .cloned()?;
-        if !live.cancelled {
+        if live.generation != lease.generation || !live.cancelled {
             return None;
         }
         Some(self.cancelled_handle(session_id.clone(), live.task_id))
     }
 
-    fn mark_live_session_terminalizing(&self, session_id: &SessionId) {
+    fn mark_live_session_terminalizing(&self, session_id: &SessionId, lease: LiveSessionLease) {
         if let Some(live) = self
             .live_sessions
             .lock()
             .expect("live session registry")
             .get_mut(session_id)
+            .filter(|live| live.generation == lease.generation)
         {
             live.terminalizing = true;
         }
@@ -4247,7 +4269,7 @@ impl AgentRuntime {
             observation: initial_observation,
         })]);
         let mut active_queue: Option<ActiveQueueState> = None;
-        self.register_live_session(&session_id, &task_id);
+        let live_session_lease = self.register_live_session(&session_id, &task_id);
 
         self.persist_event(
             &session_id,
@@ -4265,8 +4287,10 @@ impl AgentRuntime {
             profile.sub_agent_policy.worker_spawn_strategy,
             WorkerSpawnStrategy::Never
         ) {
-            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
-                self.unregister_live_session(&session_id);
+            if let Some(handle) =
+                self.live_session_cancelled_handle(&session_id, live_session_lease)
+            {
+                self.unregister_live_session(&session_id, live_session_lease);
                 return Ok(handle);
             }
             let state = self
@@ -4282,7 +4306,7 @@ impl AgentRuntime {
                 )
                 .await?;
             let final_output = "worker spawning disabled by profile".to_string();
-            self.mark_live_session_terminalizing(&session_id);
+            self.mark_live_session_terminalizing(&session_id, live_session_lease);
             self.finalize_session(
                 &session_id,
                 &task_id,
@@ -4294,7 +4318,7 @@ impl AgentRuntime {
                 &mut last_compaction_seq,
             )
             .await?;
-            self.unregister_live_session(&session_id);
+            self.unregister_live_session(&session_id, live_session_lease);
             return Ok(SessionHandle {
                 session_id,
                 task_id,
@@ -4306,8 +4330,10 @@ impl AgentRuntime {
         if !Self::can_spawn_child(&profile, 0)
             || !Self::can_spawn_more_children(&profile, spawned_children)
         {
-            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
-                self.unregister_live_session(&session_id);
+            if let Some(handle) =
+                self.live_session_cancelled_handle(&session_id, live_session_lease)
+            {
+                self.unregister_live_session(&session_id, live_session_lease);
                 return Ok(handle);
             }
             let state = self
@@ -4331,7 +4357,7 @@ impl AgentRuntime {
             } else {
                 "spawn denied by child budget".to_string()
             };
-            self.mark_live_session_terminalizing(&session_id);
+            self.mark_live_session_terminalizing(&session_id, live_session_lease);
             self.finalize_session(
                 &session_id,
                 &task_id,
@@ -4343,7 +4369,7 @@ impl AgentRuntime {
                 &mut last_compaction_seq,
             )
             .await?;
-            self.unregister_live_session(&session_id);
+            self.unregister_live_session(&session_id, live_session_lease);
             return Ok(SessionHandle {
                 session_id,
                 task_id,
@@ -4366,8 +4392,10 @@ impl AgentRuntime {
         spawned_children += 1;
 
         if profile.budget.max_tool_calls == 0 {
-            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
-                self.unregister_live_session(&session_id);
+            if let Some(handle) =
+                self.live_session_cancelled_handle(&session_id, live_session_lease)
+            {
+                self.unregister_live_session(&session_id, live_session_lease);
                 return Ok(handle);
             }
             let state = self
@@ -4381,7 +4409,7 @@ impl AgentRuntime {
                 )
                 .await?;
             let final_output = "budget exhausted before tool call".to_string();
-            self.mark_live_session_terminalizing(&session_id);
+            self.mark_live_session_terminalizing(&session_id, live_session_lease);
             self.finalize_session(
                 &session_id,
                 &task_id,
@@ -4393,7 +4421,7 @@ impl AgentRuntime {
                 &mut last_compaction_seq,
             )
             .await?;
-            self.unregister_live_session(&session_id);
+            self.unregister_live_session(&session_id, live_session_lease);
             return Ok(SessionHandle {
                 session_id,
                 task_id,
@@ -4408,8 +4436,10 @@ impl AgentRuntime {
         let mut critic_reviews_used = Self::count_prior_critic_reviews(&events);
 
         while let Some(turn) = turn_queue.pop_front() {
-            if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
-                self.unregister_live_session(&session_id);
+            if let Some(handle) =
+                self.live_session_cancelled_handle(&session_id, live_session_lease)
+            {
+                self.unregister_live_session(&session_id, live_session_lease);
                 return Ok(handle);
             }
             if turns_completed >= profile.budget.max_steps {
@@ -5455,7 +5485,7 @@ impl AgentRuntime {
                     let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
                     self.session_store.append(&session_id, &snapshotted).await?;
                     events.push(snapshotted);
-                    self.unregister_live_session(&session_id);
+                    self.unregister_live_session(&session_id, live_session_lease);
                     return Ok(SessionHandle {
                         session_id,
                         task_id,
@@ -5506,7 +5536,7 @@ impl AgentRuntime {
             };
             self.clear_running_tool_cancellation(&session_id);
             if tool_cancellation_handle.is_cancelled() {
-                self.unregister_live_session(&session_id);
+                self.unregister_live_session(&session_id, live_session_lease);
                 return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
             }
             tool_calls_used += 1;
@@ -5628,7 +5658,7 @@ impl AgentRuntime {
                         .as_ref()
                         .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
                 {
-                    self.unregister_live_session(&session_id);
+                    self.unregister_live_session(&session_id, live_session_lease);
                     return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
                 }
                 Ok(Ok(tool_result)) => {
@@ -5833,12 +5863,12 @@ impl AgentRuntime {
             }
         }
 
-        if let Some(handle) = self.live_session_cancelled_handle(&session_id) {
-            self.unregister_live_session(&session_id);
+        if let Some(handle) = self.live_session_cancelled_handle(&session_id, live_session_lease) {
+            self.unregister_live_session(&session_id, live_session_lease);
             return Ok(handle);
         }
         let terminal_state = Self::terminal_state(last_state.clone());
-        self.mark_live_session_terminalizing(&session_id);
+        self.mark_live_session_terminalizing(&session_id, live_session_lease);
         self.finalize_session(
             &session_id,
             &task_id,
@@ -5850,7 +5880,7 @@ impl AgentRuntime {
             &mut last_compaction_seq,
         )
         .await?;
-        self.unregister_live_session(&session_id);
+        self.unregister_live_session(&session_id, live_session_lease);
         Ok(SessionHandle {
             session_id,
             task_id,
@@ -7723,6 +7753,58 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. }))
         );
+    }
+
+    #[test]
+    fn stale_live_session_unregister_keeps_new_generation_registered() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+
+        runtime.unregister_live_session(&session_id, first_lease);
+
+        let live = runtime
+            .live_sessions
+            .lock()
+            .expect("live session registry")
+            .get(&session_id)
+            .cloned()
+            .expect("newer generation should remain registered");
+        assert_eq!(live.generation, second_lease.generation);
+        assert_eq!(live.task_id, second_task_id);
+    }
+
+    #[test]
+    fn stale_live_session_cancelled_handle_does_not_see_new_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+        let live = runtime
+            .cancel_live_session(&session_id)
+            .expect("latest live session");
+
+        assert_eq!(live.generation, second_lease.generation);
+        assert!(
+            runtime
+                .live_session_cancelled_handle(&session_id, first_lease)
+                .is_none(),
+            "stale generation must not observe the newer cancelled handle"
+        );
+        let handle = runtime
+            .live_session_cancelled_handle(&session_id, second_lease)
+            .expect("current generation cancelled handle");
+        assert_eq!(handle.task_id, second_task_id);
+        assert_eq!(handle.state, ExecutionState::Cancelled);
     }
 
     #[tokio::test]
