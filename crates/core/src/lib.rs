@@ -425,10 +425,23 @@ pub struct ExternalObservationRequest {
     pub result_summary: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RecoveryClass {
+    PromptTooLong,
+    OutputLimit,
+    Timeout,
+    ToolExecution,
+    ModelFailure,
+    PlannerExhausted,
+    BudgetExhausted,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolFailureObservation {
     pub originating_request: String,
     pub failure_kind: String,
+    #[serde(default)]
+    pub recovery_class: Option<RecoveryClass>,
     #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
@@ -473,6 +486,8 @@ pub struct PermissionDeniedObservation {
 pub struct TimeoutObservation {
     pub originating_request: String,
     pub timeout_kind: String,
+    #[serde(default)]
+    pub recovery_class: Option<RecoveryClass>,
     pub detail: String,
 }
 
@@ -874,6 +889,8 @@ pub enum ExecutionEvent {
     },
     BudgetExhausted {
         remaining: u32,
+        #[serde(default)]
+        recovery_class: Option<RecoveryClass>,
     },
     MessageMerged {
         trace_id: Option<PlanningTraceId>,
@@ -1546,6 +1563,7 @@ mod tests {
         let observation = ToolFailureObservation {
             originating_request: "inspect workspace".to_string(),
             failure_kind: "tool".to_string(),
+            recovery_class: Some(RecoveryClass::ToolExecution),
             tool_name: Some("shell".to_string()),
             error_kind: Some(ToolErrorKind::ExecutionFailed),
             error_message: "tool execution failed: denied".to_string(),
@@ -1565,6 +1583,7 @@ mod tests {
 
         assert_eq!(decoded.originating_request, "inspect workspace");
         assert_eq!(decoded.failure_kind, "tool");
+        assert_eq!(decoded.recovery_class, None);
         assert_eq!(decoded.tool_name, None);
         assert_eq!(decoded.error_kind, None);
         assert_eq!(decoded.error_message, "tool execution failed: denied");
@@ -1601,6 +1620,7 @@ mod tests {
         let observation = TimeoutObservation {
             originating_request: "inspect workspace".to_string(),
             timeout_kind: "brain".to_string(),
+            recovery_class: Some(RecoveryClass::Timeout),
             detail: "brain execution timed out".to_string(),
         };
 

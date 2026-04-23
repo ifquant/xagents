@@ -35,12 +35,13 @@
 
 ### 当前主线状态
 
-Phase 1-5 已经完成第一轮 `claude-code-best` runtime 主线收口：
+Phase 1-6 已经完成第一轮 `claude-code-best` runtime 主线收口：
 
 - `Run` / `Continue` 统一进入 runtime 主循环，`Resume` 明确保持只读恢复入口。
 - compaction 已经从纯 persistence 进入行为链：运行中 checkpoint、latest compaction、`ResumedContext`、planner prompt、memory packet 和 active queue restoration 已闭环。
 - tool orchestration 已经通过现有 typed event / planner observation / trace replay surface 完成主链验证，本轮没有新增下游契约。
 - streaming tool execution 已经行为化：`ToolSpec.streaming` 会驱动 runtime 写入增量 `ToolCallStdoutChunk`，不再只是 schema 声明。
+- query recovery 已经有 typed failure class：tool execution、timeout、model failure、planner exhaustion、budget exhaustion 不再只能靠 outcome 字符串区分。
 
 下一阶段不再沿 `protocol/schema` 惯性推进；只有当新的 runtime/session/tool 主线行为需要 first-class contract 或用户可见入口时，才进入被动配套层。
 
@@ -163,15 +164,16 @@ cargo fmt --check
 
 ### Phase 6: Query Recovery / Failure Class 边界
 
-- [ ] 审计当前 runtime 对 timeout、tool failure、planner exhaustion、model failure 的处理是否仍然混在同一条 fallback 路径里。
-- [ ] 按 failure class 写成明确恢复状态或 coordinator observation，而不是只靠字符串 outcome。
-- [ ] 至少覆盖 prompt-too-long / timeout / max-output 类似边界中的一个可测试替代物。
-- [ ] 补中文教程并提交。
+- [x] 审计当前 runtime 对 timeout、tool failure、planner exhaustion、model failure 的处理是否仍然混在同一条 fallback 路径里。
+- [x] 按 failure class 写成明确恢复状态或 coordinator observation，而不是只靠字符串 outcome。
+- [x] 至少覆盖 prompt-too-long / timeout / max-output 类似边界中的一个可测试替代物。本轮覆盖 timeout，并保留 prompt-too-long / output-limit 作为后续 reactive compact / output continuation 的独立 recovery class。
+- [x] 补中文教程并提交。
 
 完成标准：
 
 - runtime 可以解释“为什么恢复或停止”，而不是只记录“失败了”。
 - 后续 planner / session replay 能消费 typed failure class。
+- 本轮不扩 query/group-by/CLI，也不做 protocol-only helper / registry 清理。`RecoveryClass` 作为 core contract 会被 schema 导出自然反映；只有当用户入口需要按 recovery class 搜索或聚合时，才进入被动配套层。
 
 ### Phase 7: Approval Suspend / Resume 状态机
 

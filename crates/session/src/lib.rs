@@ -914,6 +914,23 @@ fn describe_trace_event(event: &ExecutionEvent) -> (PlanningTraceNodeKind, &'sta
                 preview_text(&error.message)
             ),
         ),
+        ExecutionEvent::BudgetExhausted {
+            remaining,
+            recovery_class,
+        } => (
+            PlanningTraceNodeKind::Execute,
+            "BudgetExhausted",
+            format!(
+                "remaining={} recovery_class={}",
+                remaining,
+                preview_option(
+                    recovery_class
+                        .as_ref()
+                        .map(|class| format!("{class:?}"))
+                        .as_deref()
+                )
+            ),
+        ),
         ExecutionEvent::StatusAnswerRecorded {
             source, content, ..
         } => (
@@ -967,8 +984,15 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&result.result_summary)
         ),
         PlannerObservation::ToolFailure(failure) => format!(
-            "tool_failure kind={} tool={} error_kind={} request={} error={}",
+            "tool_failure kind={} recovery_class={} tool={} error_kind={} request={} error={}",
             failure.failure_kind,
+            preview_option(
+                failure
+                    .recovery_class
+                    .as_ref()
+                    .map(|class| format!("{class:?}"))
+                    .as_deref()
+            ),
             preview_option(failure.tool_name.as_deref()),
             preview_option(
                 failure
@@ -1019,9 +1043,16 @@ fn describe_planner_observation(observation: &PlannerObservation) -> String {
             preview_text(&denied.denial_reason)
         ),
         PlannerObservation::Timeout(timeout) => format!(
-            "timeout request={} kind={} detail={}",
+            "timeout request={} kind={} recovery_class={} detail={}",
             preview_text(&timeout.originating_request),
             timeout.timeout_kind,
+            preview_option(
+                timeout
+                    .recovery_class
+                    .as_ref()
+                    .map(|class| format!("{class:?}"))
+                    .as_deref()
+            ),
             preview_text(&timeout.detail)
         ),
     }
@@ -2496,6 +2527,7 @@ mod tests {
             ToolFailureObservation {
                 originating_request: "shell:false".to_string(),
                 failure_kind: "tool".to_string(),
+                recovery_class: Some(xagents_core::RecoveryClass::ToolExecution),
                 tool_name: Some("shell".to_string()),
                 error_kind: Some(ToolErrorKind::ExecutionFailed),
                 error_message: "tool execution failed: shell command failed".to_string(),
@@ -2503,6 +2535,7 @@ mod tests {
         ));
 
         assert!(description.contains("tool_failure kind=tool"));
+        assert!(description.contains("recovery_class=ToolExecution"));
         assert!(description.contains("tool=shell"));
         assert!(description.contains("error_kind=ExecutionFailed"));
         assert!(description.contains("request=shell:false"));

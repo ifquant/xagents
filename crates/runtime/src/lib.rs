@@ -20,12 +20,12 @@ use xagents_core::{
     ModelFollowUpDirective, PermissionDeniedObservation, PlanControlKind,
     PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    ResumeConfirmationPattern, ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry,
-    ResumeProvenance, ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState,
-    ReviewObservation, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
-    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, WorkerSpawnStrategy,
+    RecoveryClass, ResumeConfirmationPattern, ResumeConfirmationSource,
+    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
+    ResumeStopReason, ResumedAppendState, ReviewObservation, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
+    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
+    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{ToolContext, ToolExecutor, ToolOutputStream};
@@ -3193,9 +3193,33 @@ impl AgentRuntime {
         }
     }
 
+    fn planner_exhausted_recovery_class_for_observation(
+        observation: &CoordinatorObservation,
+        decision: Option<&CoordinatorDecision>,
+        control_plane_budget: &ControlPlaneBudgetSnapshot,
+    ) -> Option<RecoveryClass> {
+        if decision.is_some() || control_plane_budget.remaining_planner_rounds > 0 {
+            return None;
+        }
+        match observation {
+            CoordinatorObservation::ReviewRequest { .. }
+            | CoordinatorObservation::CriticReviewCompleted { .. }
+            | CoordinatorObservation::DelegationCompleted { .. }
+            | CoordinatorObservation::PermissionDenied { .. }
+            | CoordinatorObservation::ToolFailure { .. }
+            | CoordinatorObservation::Timeout { .. } => Some(RecoveryClass::PlannerExhausted),
+            CoordinatorObservation::InitialInput
+            | CoordinatorObservation::ResumedInput { .. }
+            | CoordinatorObservation::ToolSuccess { .. }
+            | CoordinatorObservation::BrainSuccess { .. }
+            | CoordinatorObservation::ModelFollowUp { .. } => None,
+        }
+    }
+
     fn tool_failure_observation(
         originating_request: &str,
         failure_kind: &str,
+        recovery_class: RecoveryClass,
         tool_name: Option<&str>,
         error_kind: Option<&ToolErrorKind>,
         error_message: &str,
@@ -3203,6 +3227,7 @@ impl AgentRuntime {
         ToolFailureObservation {
             originating_request: originating_request.to_string(),
             failure_kind: failure_kind.to_string(),
+            recovery_class: Some(recovery_class),
             tool_name: tool_name.map(ToString::to_string),
             error_kind: error_kind.cloned(),
             error_message: error_message.to_string(),
@@ -3260,11 +3285,13 @@ impl AgentRuntime {
     fn timeout_observation(
         originating_request: &str,
         timeout_kind: &str,
+        recovery_class: RecoveryClass,
         detail: &str,
     ) -> TimeoutObservation {
         TimeoutObservation {
             originating_request: originating_request.to_string(),
             timeout_kind: timeout_kind.to_string(),
+            recovery_class: Some(recovery_class),
             detail: detail.to_string(),
         }
     }
@@ -4196,7 +4223,10 @@ impl AgentRuntime {
                 .persist_event(
                     &session_id,
                     &mut events,
-                    ExecutionEvent::BudgetExhausted { remaining: 0 },
+                    ExecutionEvent::BudgetExhausted {
+                        remaining: 0,
+                        recovery_class: Some(RecoveryClass::BudgetExhausted),
+                    },
                 )
                 .await?;
             let final_output = "budget exhausted before tool call".to_string();
@@ -4230,7 +4260,10 @@ impl AgentRuntime {
                     .persist_event(
                         &session_id,
                         &mut events,
-                        ExecutionEvent::BudgetExhausted { remaining: 0 },
+                        ExecutionEvent::BudgetExhausted {
+                            remaining: 0,
+                            recovery_class: Some(RecoveryClass::BudgetExhausted),
+                        },
                     )
                     .await?;
                 final_output = "step budget exhausted".to_string();
@@ -4275,6 +4308,22 @@ impl AgentRuntime {
                     let decision_preplanned = decision
                         .as_ref()
                         .is_some_and(|decision| decision.preplanned);
+                    let observation_control_plane_budget = decision
+                        .as_ref()
+                        .map(|decision| decision.control_plane_budget.clone())
+                        .unwrap_or_else(|| {
+                            Self::control_plane_budget_snapshot(
+                                &profile,
+                                planner_rounds_used,
+                                critic_reviews_used,
+                            )
+                        });
+                    let observation_recovery_class =
+                        Self::planner_exhausted_recovery_class_for_observation(
+                            &coordinator.observation,
+                            decision.as_ref(),
+                            &observation_control_plane_budget,
+                        );
                     self.persist_event(
                         &session_id,
                         &mut events,
@@ -4302,16 +4351,7 @@ impl AgentRuntime {
                             observation: Self::planner_observation_from_coordinator(
                                 &coordinator.observation,
                             ),
-                            control_plane_budget: decision
-                                .as_ref()
-                                .map(|decision| decision.control_plane_budget.clone())
-                                .unwrap_or_else(|| {
-                                    Self::control_plane_budget_snapshot(
-                                        &profile,
-                                        planner_rounds_used,
-                                        critic_reviews_used,
-                                    )
-                                }),
+                            control_plane_budget: observation_control_plane_budget,
                         },
                     )
                     .await?;
@@ -4330,6 +4370,21 @@ impl AgentRuntime {
                             decision_preplanned,
                         )
                         .await?;
+                    } else if let Some(recovery_class) = observation_recovery_class {
+                        last_state = self
+                            .persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::BudgetExhausted {
+                                    remaining: 0,
+                                    recovery_class: Some(recovery_class),
+                                },
+                            )
+                            .await?;
+                        if final_output.is_empty() {
+                            final_output =
+                                "planner budget exhausted before recovery planning".to_string();
+                        }
                     }
                     self.persist_event(
                         &session_id,
@@ -4521,7 +4576,10 @@ impl AgentRuntime {
                     .persist_event(
                         &session_id,
                         &mut events,
-                        ExecutionEvent::BudgetExhausted { remaining: 0 },
+                        ExecutionEvent::BudgetExhausted {
+                            remaining: 0,
+                            recovery_class: Some(RecoveryClass::BudgetExhausted),
+                        },
                     )
                     .await?;
                 final_output = "budget exhausted before next turn".to_string();
@@ -4998,6 +5056,7 @@ impl AgentRuntime {
                                     observation: Self::timeout_observation(
                                         &worker_source_request,
                                         "brain",
+                                        RecoveryClass::Timeout,
                                         &final_output,
                                     ),
                                 },
@@ -5054,6 +5113,7 @@ impl AgentRuntime {
                             observation: Self::tool_failure_observation(
                                 &worker_source_request,
                                 "brain",
+                                RecoveryClass::ModelFailure,
                                 None,
                                 None,
                                 &final_output,
@@ -5461,6 +5521,7 @@ impl AgentRuntime {
                                 observation: Self::timeout_observation(
                                     &worker_source_request,
                                     "tool",
+                                    RecoveryClass::Timeout,
                                     &final_output,
                                 ),
                             },
@@ -5492,6 +5553,10 @@ impl AgentRuntime {
                         observation: Self::tool_failure_observation(
                             &worker_source_request,
                             "tool",
+                            failed_error_kind
+                                .as_ref()
+                                .filter(|kind| matches!(kind, ToolErrorKind::Timeout))
+                                .map_or(RecoveryClass::ToolExecution, |_| RecoveryClass::Timeout),
                             Some(&tool_call.tool_name),
                             failed_error_kind.as_ref(),
                             &final_output,
@@ -5500,7 +5565,7 @@ impl AgentRuntime {
                 };
                 if let Some(prepared_turn) = self
                     .preplan_coordinator_turn(
-                        next_coord_turn,
+                        next_coord_turn.clone(),
                         &profile,
                         spawned_children,
                         turns_completed,
@@ -5511,6 +5576,19 @@ impl AgentRuntime {
                     .await
                 {
                     turn_queue.push_back(prepared_turn);
+                    should_continue = true;
+                } else if Self::planner_exhausted_recovery_class_for_observation(
+                    &next_coord_turn.observation,
+                    None,
+                    &Self::control_plane_budget_snapshot(
+                        &profile,
+                        planner_rounds_used,
+                        critic_reviews_used,
+                    ),
+                )
+                .is_some()
+                {
+                    turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
                     should_continue = true;
                 }
             }
@@ -6394,6 +6472,7 @@ mod tests {
                 observation,
                 Some(PlannerObservation::Timeout(obs)) if {
                     obs.timeout_kind == "tool"
+                        && obs.recovery_class == Some(RecoveryClass::Timeout)
                         && obs.originating_request == "shell:sleep 2"
                         && obs.detail == "task timed out"
                 }
@@ -6874,6 +6953,17 @@ mod tests {
 
         assert_eq!(handle.state, ExecutionState::Failed);
         assert!(handle.final_output.contains("budget exhausted"));
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::BudgetExhausted {
+                recovery_class: Some(RecoveryClass::BudgetExhausted),
+                ..
+            }
+        )));
     }
 
     #[tokio::test]
@@ -10898,6 +10988,7 @@ mod tests {
             ExecutionEvent::CoordinatorObservationRecorded {
                 observation: PlannerObservation::ToolFailure(ToolFailureObservation {
                     failure_kind,
+                    recovery_class: Some(RecoveryClass::ToolExecution),
                     tool_name: Some(tool_name),
                     error_kind: Some(error_kind),
                     error_message,
@@ -10925,11 +11016,51 @@ mod tests {
                             packet.observation,
                             PlannerObservation::ToolFailure(ToolFailureObservation {
                                 tool_name: Some(ref tool_name),
+                                recovery_class: Some(RecoveryClass::ToolExecution),
                                 error_kind: Some(ToolErrorKind::ExecutionFailed),
                                 ..
                             }) if tool_name == "shell"
                         )
-                    })
+            })
+        )));
+    }
+
+    #[tokio::test]
+    async fn planner_exhaustion_after_tool_failure_records_recovery_class() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = shell_auto_approved_profile();
+        profile.sub_agent_policy.critic_review_mode = CriticReviewMode::Never;
+        profile.control_plane_policy.max_planner_rounds = 0;
+
+        let handle = runtime
+            .start_task("shell:false".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Failed);
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                observation: PlannerObservation::ToolFailure(ToolFailureObservation {
+                    recovery_class: Some(RecoveryClass::ToolExecution),
+                    ..
+                }),
+                control_plane_budget,
+                ..
+            } if control_plane_budget.remaining_planner_rounds == 0
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::BudgetExhausted {
+                recovery_class: Some(RecoveryClass::PlannerExhausted),
+                ..
+            }
         )));
     }
 
@@ -10962,6 +11093,7 @@ mod tests {
                             packet.observation,
                             PlannerObservation::ToolFailure(ToolFailureObservation {
                                 tool_name: Some(ref tool_name),
+                                recovery_class: Some(RecoveryClass::ToolExecution),
                                 error_kind: Some(ToolErrorKind::Validation),
                                 ..
                             }) if tool_name == "shell"
@@ -11092,6 +11224,17 @@ mod tests {
                 if instruction == "shell:printf 'timeout recovery\\n'"
                     && reason.contains("replan after tool timeout")
         )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                observation: PlannerObservation::Timeout(TimeoutObservation {
+                    timeout_kind,
+                    recovery_class: Some(RecoveryClass::Timeout),
+                    ..
+                }),
+                ..
+            } if timeout_kind == "tool"
+        )));
     }
 
     #[tokio::test]
@@ -11157,6 +11300,7 @@ mod tests {
                 &serde_json::to_string(&ToolFailureObservation {
                     originating_request: "summarize the workspace".to_string(),
                     failure_kind: "tool".to_string(),
+                    recovery_class: Some(RecoveryClass::ToolExecution),
                     tool_name: Some("shell".to_string()),
                     error_kind: Some(ToolErrorKind::ExecutionFailed),
                     error_message: "tool execution failed: denied".to_string(),
@@ -11212,6 +11356,7 @@ mod tests {
                 &serde_json::to_string(&TimeoutObservation {
                     originating_request: "summarize the workspace".to_string(),
                     timeout_kind: "brain".to_string(),
+                    recovery_class: Some(RecoveryClass::Timeout),
                     detail: "brain execution timed out".to_string(),
                 })
                 .expect("serialize observation"),

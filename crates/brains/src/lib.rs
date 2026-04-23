@@ -1639,8 +1639,8 @@ mod tests {
         AgentProfile, ControlPlaneBudgetSnapshot, CriticReviewObservation, DelegationObservation,
         ExternalObservationRequest, PermissionDeniedObservation, PlanControlKind,
         PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-        QueueUpdateAction, ResumeConfirmationSource, ResumedAppendState, ReviewObservation,
-        TaskStepId, TaskStepKind, TimeoutObservation, ToolFailureObservation,
+        QueueUpdateAction, RecoveryClass, ResumeConfirmationSource, ResumedAppendState,
+        ReviewObservation, TaskStepId, TaskStepKind, TimeoutObservation, ToolFailureObservation,
     };
 
     fn decode_decision(output: &str) -> xagents_core::PlanDecision {
@@ -1760,6 +1760,7 @@ mod tests {
             &serde_json::to_string(&ToolFailureObservation {
                 originating_request: "inspect workspace".to_string(),
                 failure_kind: "tool".to_string(),
+                recovery_class: Some(RecoveryClass::ToolExecution),
                 tool_name: Some("shell".to_string()),
                 error_kind: Some(ToolErrorKind::ExecutionFailed),
                 error_message: "tool execution failed: denied".to_string(),
@@ -2005,6 +2006,7 @@ mod tests {
             &serde_json::to_string(&TimeoutObservation {
                 originating_request: "inspect workspace".to_string(),
                 timeout_kind: "brain".to_string(),
+                recovery_class: Some(RecoveryClass::Timeout),
                 detail: "brain execution timed out".to_string(),
             })
             .expect("serialize observation"),
@@ -2041,6 +2043,7 @@ mod tests {
                 observation: PlannerObservation::Timeout(TimeoutObservation {
                     originating_request: "inspect workspace".to_string(),
                     timeout_kind: "brain".to_string(),
+                    recovery_class: Some(RecoveryClass::Timeout),
                     detail: "brain execution timed out".to_string(),
                 }),
                 memory_packet: None,
