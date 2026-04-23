@@ -12,10 +12,11 @@ pub enum SchemaBundleShape {
 }
 
 impl SchemaBundleShape {
-    pub fn entries(self) -> impl Iterator<Item = &'static SchemaBundleContractEntry> {
-        SchemaBundleContractEntry::all()
-            .iter()
-            .filter(move |entry| entry.shape() == self)
+    pub fn entries(self) -> &'static [SchemaBundleContractEntry] {
+        match self {
+            Self::VariantOneOf => &SCHEMA_BUNDLE_CONTRACT[..1],
+            Self::Object => &SCHEMA_BUNDLE_CONTRACT[1..],
+        }
     }
 }
 
@@ -337,8 +338,8 @@ mod tests {
 
     #[test]
     fn schema_bundle_shape_contract_matches_top_level_keys() {
-        let variant_entries: Vec<_> = SchemaBundleShape::VariantOneOf.entries().copied().collect();
-        let object_entries: Vec<_> = SchemaBundleShape::Object.entries().copied().collect();
+        let variant_entries = SchemaBundleShape::VariantOneOf.entries().to_vec();
+        let object_entries = SchemaBundleShape::Object.entries().to_vec();
 
         assert_eq!(
             variant_entries,
