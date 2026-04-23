@@ -199,9 +199,6 @@ mod tests {
         let planner_context = SCHEMA_BUNDLE_CONTRACT[1];
         let execution_event = SCHEMA_BUNDLE_CONTRACT[0];
 
-        for entry in SCHEMA_BUNDLE_CONTRACT {
-            let _ = entry.schema(&bundle);
-        }
         for entry in SCHEMA_BUNDLE_CONTRACT
             .iter()
             .copied()
