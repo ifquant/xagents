@@ -57,6 +57,13 @@ pub enum LiveSessionAttachResult {
     Terminalizing { task_id: TaskId, generation: u64 },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingToolApprovalInspection {
+    Waiting(PendingToolApproval),
+    NotWaiting,
+    Cancelled { task_id: TaskId },
+}
+
 #[derive(Debug)]
 pub struct StartedLiveSession {
     pub live: LiveSessionHandle,
@@ -6164,6 +6171,24 @@ impl AgentRuntime {
         Ok(record.resumed_context())
     }
 
+    pub async fn inspect_pending_tool_approval(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<PendingToolApprovalInspection> {
+        let record = self.session_store.resume(session_id).await?;
+        if let Some(snapshot) = record.latest_snapshot.as_ref()
+            && snapshot.state == ExecutionState::Cancelled
+        {
+            return Ok(PendingToolApprovalInspection::Cancelled {
+                task_id: snapshot.task_id.clone(),
+            });
+        }
+        if let Some(pending) = record.resumed_context().pending_tool_approval {
+            return Ok(PendingToolApprovalInspection::Waiting(pending));
+        }
+        Ok(PendingToolApprovalInspection::NotWaiting)
+    }
+
     #[must_use]
     pub fn inspect_live_session(&self, session_id: &SessionId) -> LiveSessionAttachResult {
         self.inspect_live_session_attach(session_id)
@@ -8264,6 +8289,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_pending_tool_approval_returns_waiting_with_current_pending_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let handle = runtime
+            .start_task("shell:printf 'pending approval\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let inspection = runtime
+            .inspect_pending_tool_approval(&handle.session_id)
+            .await
+            .expect("inspect pending approval");
+        match inspection {
+            PendingToolApprovalInspection::Waiting(pending) => {
+                assert_eq!(pending.call.tool_name, "shell");
+                assert_eq!(
+                    pending
+                        .call
+                        .arguments
+                        .get("command")
+                        .and_then(Value::as_str),
+                    Some("printf 'pending approval\\n'")
+                );
+            }
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_returns_not_waiting_for_missing_or_non_waiting_session()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let missing_session_id = SessionId::new();
+        assert!(matches!(
+            runtime
+                .inspect_pending_tool_approval(&missing_session_id)
+                .await
+                .expect("inspect missing session"),
+            PendingToolApprovalInspection::NotWaiting
+        ));
+
+        let completed = runtime
+            .start_task(
+                "shell:printf 'completed\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start completed task");
+        assert!(matches!(
+            runtime
+                .inspect_pending_tool_approval(&completed.session_id)
+                .await
+                .expect("inspect completed session"),
+            PendingToolApprovalInspection::NotWaiting
+        ));
+    }
+
+    #[tokio::test]
     async fn approval_resume_executes_pending_tool_call() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -8797,6 +8885,62 @@ mod tests {
             .await
             .expect_err("cancelled session has no pending approval");
         assert!(error.to_string().contains("session is cancelled"));
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_returns_cancelled_for_cancelled_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'cancel pending\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+
+        let cancelled = runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        assert_eq!(
+            runtime
+                .inspect_pending_tool_approval(&pending.session_id)
+                .await
+                .expect("inspect cancelled session"),
+            PendingToolApprovalInspection::Cancelled {
+                task_id: cancelled.task_id,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_approval_is_not_live_but_is_visible_in_pending_approval_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let handle = runtime
+            .start_task("shell:printf 'pending approval\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        assert_eq!(
+            runtime.inspect_live_session(&handle.session_id),
+            LiveSessionAttachResult::NotLive
+        );
+        assert!(matches!(
+            runtime
+                .inspect_pending_tool_approval(&handle.session_id)
+                .await
+                .expect("inspect pending approval"),
+            PendingToolApprovalInspection::Waiting(_)
+        ));
     }
 
     #[tokio::test]

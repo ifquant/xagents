@@ -421,12 +421,14 @@ cargo fmt --check
 - [x] attach lookup 只对当前 generation 生效；terminalizing 或 cancelled live entry 不可附着。
 - [x] attached handle 继续复用已有 generation fence；旧 generation attach handle 不得中断新 generation。
 - [x] 再补 typed attach admission API，显式区分 `NotLive`、`Cancelled`、`Terminalizing` 和 `Attached`，而不是把非 attachable 状态全部折叠成 `None`。
+- [x] 对 waiting-for-approval persisted boundary 增加独立 typed inspection，显式区分 `Waiting(PendingToolApproval)`、`NotWaiting` 和 `Cancelled`，同时保持 waiting session 不再占有 live ownership。
 - [x] 同步 README 和中文教程，明确这一步仍然只是 same-process runtime attach admission visibility，不是 CLI attach/reconnect，也不是 bridge protocol。
 
 完成标准：
 
 - runtime 调用方在同一进程里，如果只剩 `session_id`，可以重新 lookup 当前可附着的 live handle。
 - runtime 调用方还能显式看见“为什么当前不能 attach”，而不是只能得到空值。
+- runtime 调用方还能显式检查 persisted approval boundary，而不用把 waiting-for-approval 误判成 retained live session。
 - 这一步不引入 CLI live control、跨进程 attach/reconnect、bridge/remote reconnect 协议。
 
 后续 deferred：
