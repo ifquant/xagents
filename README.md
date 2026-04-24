@@ -115,7 +115,9 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 - `Denied { reason }`
 - pending approval 与 `SessionCancelled` 重叠时的 `Cancelled { reason }`
 
-这一步仍然只是在 runtime/session 内补 typed projection，不等于已经把 raw `approve/deny/cancel/interrupt` API 改造成统一 resolver。
+在最新这条更小的 Phase 34 切片里，runtime 还把 pending approval 的 raw approve / deny resolution path 内部收口成同一条 workflow：`session_id + call_id` 和 `session_id + request_id` 两组 public API 仍然保持不变，但它们现在都会先走同一段 pending boundary extraction、request-id / call-id matching 和 control-request resolution bookkeeping，再按 approved / denied 两个分支继续执行。
+
+这一步仍然只是在 runtime 内部收口 approve / deny，不等于已经把 raw `approve/deny/cancel/interrupt` API 全部改造成统一 resolver。
 
 在统一 inspection 之上，runtime 现在还额外提供了一个更聚焦的 typed attach/reconnect admission inspection：它直接把当前 `SessionControlBoundaryInspection` 投影成“同一进程里的新调用方现在能不能按这个 `session_id` attach/reconnect”。这个只读结果会显式区分：
 
@@ -153,6 +155,7 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 - pending approval handle admission 现在已经优先使用 `request_id`，只有 legacy snapshot / event-only pending approval 才回退到 `call.id`
 - pending approval resolution inspection 和薄 resolve helper 现在都遵循同一条 admission 规则：`request_id` 优先，`call.id` 兜底
 - raw runtime approve / deny 现在也提供了 `session_id + request_id` 原生入口；如果当前 waiting boundary 没有 `request_id`，新的 request-id API 会显式拒绝，并要求兼容调用方继续走旧的 `session_id + call.id` 路径
+- raw runtime approve / deny 的两组 public 入口现在内部共用同一条 pending approval resolution workflow，因此 boundary extraction、legacy fallback 和 control-request-related state transition bookkeeping 不再在 approve / deny 之间各写一份
 - 还没有做跨进程 live bridge protocol
 - 还没有新增 CLI live control 命令面
 
