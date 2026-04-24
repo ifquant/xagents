@@ -354,6 +354,18 @@ cargo fmt --check
 - runtime 的 live-session ownership 不再只是“最后一次写入覆盖”，而是具备 `claude-code-best` `QueryGuard` 式 stale-finally fence。
 - 本阶段只收口内部 ownership；不顺手扩 public live handle、CLI cancel/approve/deny 或 reattach control plane。
 
+### Phase 21: CLI Session Control Surface
+
+- [x] 在 CLI 暴露已有 runtime 控制能力：`cancel`、`approve`、`deny`。
+- [x] 保持 `resume` 仍然是只读入口，但补足 pending approval 的可操作信息：`call_id`、`tool_name`、`turn_index`、trace / step 标识。
+- [x] 补 CLI 单测，覆盖 pending approval 输出和 `deny --reason` 的参数约束。
+- [x] 同步 README 和中文教程。
+
+完成标准：
+
+- 操作者不再需要直接翻 JSONL 才能继续 pending approval 或取消 session。
+- 本阶段只公开已有 runtime/session 能力，不引入 live handle、attach/reconnect 或新的 control protocol。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

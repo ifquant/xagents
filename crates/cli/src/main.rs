@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
-    ResumeProvenance, ResumeStopReason, SessionId,
+    ResumeProvenance, ResumeStopReason, SessionId, ToolCallId,
 };
 use xagents_protocol::{SCHEMA_BUNDLE_CONTRACT, SchemaBundle, export_schema_bundle};
 use xagents_runtime::{
@@ -50,6 +50,28 @@ enum Commands {
     },
     /// Read-only replay of a session; print reconstructed resume context without continuing execution.
     Resume { session_id: String },
+    /// Cancel a persisted session or an in-flight live session by session id.
+    Cancel {
+        session_id: String,
+        #[arg(long, default_value = "user cancel")]
+        reason: String,
+    },
+    /// Approve a pending tool call and continue the same session.
+    Approve {
+        session_id: String,
+        call_id: String,
+        #[arg(long, default_value = "coding-default")]
+        profile: String,
+    },
+    /// Deny a pending tool call and finalize the same session with an explicit reason.
+    Deny {
+        session_id: String,
+        call_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "coding-default")]
+        profile: String,
+    },
     /// List trace summaries for a session, or print one trace detail when TRACE_ID is present.
     #[command(
         after_help = "Modes:\n  xagents-cli trace <session-id>             List/query trace summaries.\n  xagents-cli trace <session-id> <trace-id>  Print one trace detail.\n\nTRACE_ID detail mode rejects query filters, grouping, sorting, pagination, and time-window options."
@@ -476,6 +498,50 @@ async fn main() -> Result<()> {
                 println!("{line}");
             }
         }
+        Commands::Cancel { session_id, reason } => {
+            let runtime = build_runtime(&cli.state_dir)?;
+            let handle = runtime
+                .cancel_session(SessionId(session_id), reason)
+                .await?;
+            for line in
+                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
+            {
+                println!("{line}");
+            }
+        }
+        Commands::Approve {
+            session_id,
+            call_id,
+            profile,
+        } => {
+            let profile = load_profile(&cli.profiles_dir, &profile)?;
+            let runtime = build_runtime_for_profile(&cli.state_dir, &profile)?;
+            let handle = runtime
+                .approve_pending_tool_call(SessionId(session_id), ToolCallId(call_id), profile)
+                .await?;
+            for line in
+                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
+            {
+                println!("{line}");
+            }
+        }
+        Commands::Deny {
+            session_id,
+            call_id,
+            reason,
+            profile,
+        } => {
+            let profile = load_profile(&cli.profiles_dir, &profile)?;
+            let runtime = build_runtime_for_profile(&cli.state_dir, &profile)?;
+            let handle = runtime
+                .deny_pending_tool_call(SessionId(session_id), ToolCallId(call_id), reason, profile)
+                .await?;
+            for line in
+                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
+            {
+                println!("{line}");
+            }
+        }
         Commands::Trace {
             session_id,
             trace_id,
@@ -790,6 +856,20 @@ fn resumed_session_lines(record: &SessionRecord, context: &ResumedContext) -> Ve
     ));
     if let Some(summary) = &context.summary {
         lines.push(format!("context_summary={summary}"));
+    }
+    if let Some(pending) = &context.pending_tool_approval {
+        lines.push("pending_approval=true".to_string());
+        lines.push(format!("pending_call_id={}", pending.call.id.0));
+        lines.push(format!("pending_tool_name={}", pending.call.tool_name));
+        if let Some(turn_index) = pending.turn_index {
+            lines.push(format!("pending_turn_index={turn_index}"));
+        }
+        if let Some(trace_id) = &pending.trace_id {
+            lines.push(format!("pending_trace_id={}", trace_id.0));
+        }
+        if let Some(task_step_id) = &pending.task_step_id {
+            lines.push(format!("pending_task_step_id={}", task_step_id.0));
+        }
     }
     lines
 }
@@ -2100,6 +2180,71 @@ mod tests {
     }
 
     #[test]
+    fn resumed_session_output_lines_include_pending_approval_details() {
+        let session_id = SessionId("session-1".to_string());
+        let record = SessionRecord {
+            session_id: session_id.clone(),
+            events: Vec::new(),
+            active_events: Vec::new(),
+            latest_snapshot: Some(SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: TaskId("task-1".to_string()),
+                seq: 4,
+                turns_completed: 1,
+                last_compaction_seq: None,
+                state: ExecutionState::WaitingForApproval,
+                final_output: Some("waiting for approval: shell".to_string()),
+                pending_approval: None,
+                events_written: 4,
+            }),
+            latest_compaction: None,
+            planning_trace_summaries: Vec::new(),
+        };
+        let context = ResumedContext {
+            summary: None,
+            memory_packet: None,
+            active_window_start_seq: 1,
+            active_events: Vec::new(),
+            pending_tool_approval: Some(xagents_core::PendingToolApproval {
+                trace_id: Some(PlanningTraceId("trace-1".to_string())),
+                task_step_id: Some(xagents_core::TaskStepId("step-1".to_string())),
+                turn_index: Some(2),
+                worker_prompt: Some("shell:list".to_string()),
+                worker_source_request: Some("list files".to_string()),
+                call: xagents_core::ToolCall {
+                    id: ToolCallId("call-1".to_string()),
+                    tool_name: "shell".to_string(),
+                    arguments: serde_json::json!({ "command": "ls" }),
+                    requested_by: xagents_core::AgentId("worker-1".to_string()),
+                },
+            }),
+            turns_completed: 1,
+            final_output: Some("waiting for approval: shell".to_string()),
+        };
+
+        assert_eq!(
+            resumed_session_lines(&record, &context),
+            [
+                "session_id=session-1".to_string(),
+                "events=0".to_string(),
+                "active_events=0".to_string(),
+                "snapshot_state=WaitingForApproval".to_string(),
+                "turns_completed=1".to_string(),
+                "waiting for approval: shell".to_string(),
+                "context_turns_completed=1".to_string(),
+                "context_active_window_start_seq=1".to_string(),
+                "context_active_events=0".to_string(),
+                "pending_approval=true".to_string(),
+                "pending_call_id=call-1".to_string(),
+                "pending_tool_name=shell".to_string(),
+                "pending_turn_index=2".to_string(),
+                "pending_trace_id=trace-1".to_string(),
+                "pending_task_step_id=step-1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn trace_detail_default_options_are_not_query_options() {
         assert!(!query_options_present_with(
             None,
@@ -2303,6 +2448,31 @@ mod tests {
         assert!(help.contains("re-entering the runtime loop"));
         assert!(help.contains("Read-only replay"));
         assert!(help.contains("without continuing execution"));
+    }
+
+    #[test]
+    fn cli_help_describes_session_control_commands() {
+        let mut help = Vec::new();
+        Cli::command().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("cancel"));
+        assert!(help.contains("approve"));
+        assert!(help.contains("deny"));
+        assert!(help.contains("pending tool call"));
+    }
+
+    #[test]
+    fn deny_command_requires_reason_flag() {
+        let error = match Cli::try_parse_from(["xagents-cli", "deny", "session-1", "call-1"]) {
+            Ok(_) => panic!("deny without reason should fail"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]

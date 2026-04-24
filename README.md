@@ -135,6 +135,17 @@ cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 cargo run -p xagents-cli -- resume <session-id>
 ```
 
+如果当前 session 停在 pending approval，`resume` 现在还会直接打印：
+
+- `pending_approval=true`
+- `pending_call_id=...`
+- `pending_tool_name=...`
+- `pending_turn_index=...`
+- `pending_trace_id=...`
+- `pending_task_step_id=...`
+
+这样就能直接拿 `pending_call_id` 驱动后续控制命令，而不用手动翻状态目录里的 JSONL。
+
 查看某个 session 下的 planning traces：
 
 ```bash
@@ -171,6 +182,26 @@ cargo run -p xagents-cli -- trace <session-id> <trace-id>
 ```bash
 cargo run -p xagents-cli -- continue <session-id> "继续"
 ```
+
+`cancel <session-id>` 会对同一个 persisted session 发出取消控制；如果当前 session 正在 live 执行 tool，也会命中 runtime 的 live cancel 路径：
+
+```bash
+cargo run -p xagents-cli -- cancel <session-id> --reason "user interrupt"
+```
+
+对于 pending approval session，可以直接继续同一个 session：
+
+```bash
+cargo run -p xagents-cli -- approve <session-id> <call-id> --profile coding-default
+```
+
+或者显式拒绝这次 tool 调用：
+
+```bash
+cargo run -p xagents-cli -- deny <session-id> <call-id> --reason "not approved" --profile coding-default
+```
+
+`approve` / `deny` 仍然要求显式 profile，因为 runtime 会继续复用这份 profile 做 tool allowlist / permission policy 校验，而不是绕过现有执行边界。
 
 把 schema bundle 以 pretty JSON 打印到 stdout：
 
