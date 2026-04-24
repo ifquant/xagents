@@ -1040,6 +1040,12 @@ pub struct AgentRuntime {
     next_reconnect_claim_id: AtomicU64,
 }
 
+enum RecordedPostTurnOutcome {
+    Continue,
+    StopAfterTurn,
+    HookFailed { message: String },
+}
+
 struct RuntimeToolOutputStream<'a> {
     runtime: &'a AgentRuntime,
     session_id: &'a SessionId,
@@ -1659,7 +1665,14 @@ impl AgentRuntime {
         session_id: &SessionId,
         events: &mut Vec<ExecutionEvent>,
         context: PostTurnHookContext,
-    ) -> Result<PostTurnHookDecision> {
+    ) -> Result<RecordedPostTurnOutcome> {
+        let recorded_outcome = match self.post_turn_hook.after_turn(&context).await {
+            Ok(PostTurnHookDecision::Continue) => RecordedPostTurnOutcome::Continue,
+            Ok(PostTurnHookDecision::StopAfterTurn) => RecordedPostTurnOutcome::StopAfterTurn,
+            Err(error) => RecordedPostTurnOutcome::HookFailed {
+                message: format!("post-turn hook failed: {error}"),
+            },
+        };
         self.persist_event(
             session_id,
             events,
@@ -1667,17 +1680,42 @@ impl AgentRuntime {
                 turn_index: context.turn_index,
                 actor: context.actor.clone(),
                 outcome: context.outcome.clone(),
-                continue_to_next: context.continue_to_next,
+                continue_to_next: context.continue_to_next
+                    && matches!(recorded_outcome, RecordedPostTurnOutcome::Continue),
             },
         )
         .await?;
-        self.post_turn_hook.after_turn(&context).await
+        Ok(recorded_outcome)
     }
 
     fn post_turn_tool_identity(tool_call: &ToolCall) -> PostTurnToolIdentity {
         PostTurnToolIdentity {
             call_id: tool_call.id.clone(),
             tool_name: tool_call.tool_name.clone(),
+        }
+    }
+
+    fn apply_post_turn_failure(final_output: &mut String, message: String) {
+        if final_output.is_empty() {
+            *final_output = message;
+        } else {
+            *final_output = format!("{final_output}\n{message}");
+        }
+    }
+
+    fn should_break_after_recorded_post_turn(
+        recorded_outcome: RecordedPostTurnOutcome,
+        last_state: &mut ExecutionState,
+        final_output: &mut String,
+    ) -> bool {
+        match recorded_outcome {
+            RecordedPostTurnOutcome::Continue => false,
+            RecordedPostTurnOutcome::StopAfterTurn => true,
+            RecordedPostTurnOutcome::HookFailed { message } => {
+                *last_state = ExecutionState::Failed;
+                Self::apply_post_turn_failure(final_output, message);
+                true
+            }
         }
     }
 
@@ -5390,7 +5428,11 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
-                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                    if Self::should_break_after_recorded_post_turn(
+                        post_turn_decision,
+                        &mut last_state,
+                        &mut final_output,
+                    ) {
                         break;
                     }
                     continue;
@@ -5461,7 +5503,11 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
-                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                    if Self::should_break_after_recorded_post_turn(
+                        post_turn_decision,
+                        &mut last_state,
+                        &mut final_output,
+                    ) {
                         break;
                     }
                     continue;
@@ -5557,7 +5603,11 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
-                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                    if Self::should_break_after_recorded_post_turn(
+                        post_turn_decision,
+                        &mut last_state,
+                        &mut final_output,
+                    ) {
                         break;
                     }
                     continue;
@@ -5706,7 +5756,11 @@ impl AgentRuntime {
                         &mut last_compaction_seq,
                     )
                     .await;
-                if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                if Self::should_break_after_recorded_post_turn(
+                    post_turn_decision,
+                    &mut last_state,
+                    &mut final_output,
+                ) {
                     break;
                 }
                 continue;
@@ -6164,7 +6218,11 @@ impl AgentRuntime {
                         &mut last_compaction_seq,
                     )
                     .await;
-                if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                if Self::should_break_after_recorded_post_turn(
+                    post_turn_decision,
+                    &mut last_state,
+                    &mut final_output,
+                ) {
                     break;
                 }
                 if failed && !should_continue {
@@ -6272,7 +6330,11 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
-                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                    if Self::should_break_after_recorded_post_turn(
+                        post_turn_decision,
+                        &mut last_state,
+                        &mut final_output,
+                    ) {
                         break;
                     }
                     if let Some(prepared_turn) = prepared_turn {
@@ -6683,7 +6745,11 @@ impl AgentRuntime {
                 )
                 .await;
 
-            if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+            if Self::should_break_after_recorded_post_turn(
+                post_turn_decision,
+                &mut last_state,
+                &mut final_output,
+            ) {
                 break;
             }
             if failed && !should_continue {
@@ -7731,7 +7797,7 @@ impl AgentRuntime {
         outcome: &'static str,
     ) -> Result<SessionHandle> {
         let turn_index = prepared.turn_index();
-        let _ = self
+        let post_turn_outcome = self
             .record_turn_completed(
                 &prepared.session_id,
                 &mut prepared.events,
@@ -7744,6 +7810,12 @@ impl AgentRuntime {
                 },
             )
             .await?;
+        let mut final_state = final_state;
+        let mut final_output = final_output;
+        if let RecordedPostTurnOutcome::HookFailed { message } = post_turn_outcome {
+            final_state = ExecutionState::Failed;
+            Self::apply_post_turn_failure(&mut final_output, message);
+        }
         prepared.turns_completed += 1;
         self.finalize_session(
             &prepared.session_id,
@@ -8322,9 +8394,21 @@ mod tests {
     struct StreamingChunksToolExecutor;
     struct FailingStreamingChunksToolExecutor;
     struct BufferedToolExecutor;
+    struct FailingPostTurnHook;
     struct RecordingPostTurnHook {
         contexts: Mutex<Vec<PostTurnHookContext>>,
         stop_after_worker_tool_turn: bool,
+    }
+
+    #[async_trait]
+    impl PostTurnHook for FailingPostTurnHook {
+        async fn after_turn(&self, context: &PostTurnHookContext) -> Result<PostTurnHookDecision> {
+            if context.actor == AgentRole::Worker && context.tool.is_some() {
+                Err(anyhow!("test post-turn hook failure"))
+            } else {
+                Ok(PostTurnHookDecision::Continue)
+            }
+        }
     }
 
     impl RecordingPostTurnHook {
@@ -18801,6 +18885,15 @@ mod tests {
             ExecutionEvent::TurnCompleted {
                 actor: AgentRole::Worker,
                 outcome,
+                continue_to_next: false,
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
                 continue_to_next: true,
                 ..
             } if outcome == "completed"
@@ -18869,6 +18962,70 @@ mod tests {
                 .tool_name,
             "shell"
         );
+    }
+
+    #[tokio::test]
+    async fn post_turn_hook_error_finalizes_failed_session_and_clears_live_state() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(
+            runtime_for(&dir)
+                .with_planner_router(Arc::new(PostTurnToolStopRouter))
+                .with_post_turn_hook(Arc::new(FailingPostTurnHook)),
+        );
+
+        let started = runtime
+            .start_task_live(
+                "shell:printf 'initial tool\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        let session_id = started.live.session_id.clone();
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Failed);
+        assert!(finished.final_output.contains("initial tool"));
+        assert!(
+            finished
+                .final_output
+                .contains("post-turn hook failed: test post-turn hook failure")
+        );
+        assert!(matches!(
+            runtime.inspect_live_session(&session_id),
+            LiveSessionAttachResult::NotLive
+        ));
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert_eq!(
+            resumed
+                .latest_snapshot
+                .as_ref()
+                .map(|snapshot| &snapshot.state),
+            Some(&ExecutionState::Failed)
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: false,
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: true,
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCompleted { final_output }
+                if final_output.contains("post-turn hook failed: test post-turn hook failure")
+        )));
     }
 
     #[tokio::test]

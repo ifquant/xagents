@@ -621,6 +621,7 @@ cargo fmt --check
 - [x] 至少补一个可测试的 post-turn / stop hook 竖切片，证明 richer orchestration 有统一落点。
 - [x] 第一刀保持 runtime-only 和窄边界：no-op hook 下 planner/tool/session 语义不变，不引入通用 automation framework。
 - [x] 补 runtime targeted tests：覆盖 no-op、worker tool turn stop、hook context。
+- [x] review fix：hook `Err` 不再绕过 finalize/live cleanup，且 `TurnCompleted.continue_to_next` 记录的是 hook 决定后的有效 continuation。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
