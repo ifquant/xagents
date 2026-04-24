@@ -6317,6 +6317,8 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
     ) -> Result<SessionControlBoundaryInspection> {
+        let mut live_cancelled_task_id = None;
+        let mut live_cancelled_generation = None;
         match self.inspect_live_session_attach(session_id) {
             LiveSessionAttachResult::Attached(handle) => {
                 return Ok(SessionControlBoundaryInspection::Attached(handle));
@@ -6325,14 +6327,8 @@ impl AgentRuntime {
                 task_id,
                 generation,
             } => {
-                return Ok(SessionControlBoundaryInspection::Cancelled(
-                    CancelledSessionBoundary {
-                        session_id: session_id.clone(),
-                        task_id,
-                        live_generation: Some(generation),
-                        final_output: Some("session cancelled".to_string()),
-                    },
-                ));
+                live_cancelled_task_id = Some(task_id);
+                live_cancelled_generation = Some(generation);
             }
             LiveSessionAttachResult::Terminalizing {
                 task_id,
@@ -6356,11 +6352,30 @@ impl AgentRuntime {
                     CancelledSessionBoundary {
                         session_id: session_id.clone(),
                         task_id: snapshot.task_id.clone(),
-                        live_generation: None,
+                        live_generation: live_cancelled_generation,
                         final_output: snapshot.final_output.clone(),
                     },
                 ));
             }
+        }
+
+        if let Some(generation) = live_cancelled_generation {
+            let task_id = live_cancelled_task_id
+                .or_else(|| {
+                    record
+                        .latest_snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.task_id.clone())
+                })
+                .ok_or_else(|| anyhow!("cancelled live session is missing task id"))?;
+            return Ok(SessionControlBoundaryInspection::Cancelled(
+                CancelledSessionBoundary {
+                    session_id: session_id.clone(),
+                    task_id,
+                    live_generation: Some(generation),
+                    final_output: Some("session cancelled".to_string()),
+                },
+            ));
         }
 
         if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
@@ -10287,6 +10302,47 @@ mod tests {
                 task_id: cancelled.task_id,
                 live_generation: None,
                 final_output: Some("session cancelled: user interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_prefers_persisted_cancel_reason_over_live_cancelled_fallback()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime
+            .cancel_live_session(&session_id)
+            .expect("cancelled live session");
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Cancelled,
+                final_output: Some("session cancelled: precise reason".to_string()),
+                pending_approval: None,
+                events_written: 1,
+            })
+            .await
+            .expect("write cancelled snapshot");
+
+        assert_eq!(
+            runtime
+                .inspect_session_control_boundary(&session_id)
+                .await
+                .expect("inspect cancelled boundary"),
+            SessionControlBoundaryInspection::Cancelled(CancelledSessionBoundary {
+                session_id,
+                task_id,
+                live_generation: Some(lease.generation),
+                final_output: Some("session cancelled: precise reason".to_string()),
             })
         );
     }
