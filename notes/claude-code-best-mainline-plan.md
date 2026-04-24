@@ -456,6 +456,21 @@ cargo fmt --check
 - persisted terminal non-live states 不再被折叠成 generic not-live。
 - 这一步仍然只是 runtime library visibility 收口，不把 attach/reconnect 或跨进程 control plane 提前承诺出去。
 
+### Phase 28: Same-Process Attach/Reconnect Admission Projection
+
+- [x] 在已有 `SessionControlBoundaryInspection` 之上补一个更聚焦的 runtime-only typed projection，直接回答“同一进程里的新调用方现在能不能按这个 `session_id` attach/reconnect”。
+- [x] 复用已有 runtime handle/boundary：attachable 继续返回 `LiveSessionHandle`；waiting-for-approval 继续返回 `PendingToolApprovalHandle`，因此 `request_id` 可见性原样保留；cancelled / terminal persisted state 继续复用既有 boundary struct。
+- [x] 显式区分 attachable live generation、waiting-for-approval 阻塞、terminalizing live ownership、cancelled、persisted `Completed` / `Failed` / `TimedOut`，以及 missing / no session boundary。
+- [x] 保持这一步 strictly runtime-only and read-only：不改 `attach_live_session(...)`、`interrupt_live_session(...)`、pending approval resolution、unified boundary inspection 语义，不新增 CLI reconnect、bridge protocol 或新 mutator。
+- [x] 补 targeted runtime tests，锁住 waiting-for-approval 优先阻塞 reconnect，即使该 session 已经 non-live；同时确认 cancelled / terminal states 不会塌缩成 missing。
+- [x] 同步 README 和中文教程，明确这一步只是 same-process runtime admission groundwork，不是 CLI reconnect 或 bridge protocol。
+
+完成标准：
+
+- same-process runtime 调用方如果只持有 `session_id`，可以直接拿到 typed attach/reconnect admission answer，而不必自己解释 unified boundary。
+- waiting-for-approval、cancelled、terminalizing、persisted terminal states 都保持精确可见，不会被误判成 generic missing/not-live。
+- 这一步仍然只是在 runtime library 内把 attach/reconnect admission 说清楚，不提前承诺新的控制面协议。
+
 后续 deferred：
 
 - [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突和可见性边界。
