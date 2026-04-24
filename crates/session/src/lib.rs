@@ -339,6 +339,7 @@ impl SessionRecord {
                     pending.retain(|approval| approval.call.id != call.id);
                     let (turn_index, worker_prompt) = current_worker_turn.clone().unzip();
                     pending.push(PendingToolApproval {
+                        request_id: None,
                         trace_id: trace_id.clone(),
                         task_step_id: task_step_id.clone(),
                         turn_index,
@@ -366,32 +367,41 @@ impl SessionRecord {
 
     #[must_use]
     pub fn pending_tool_approval_for_resume(&self) -> Option<PendingToolApproval> {
-        Self::pending_tool_approval_from_events(&self.events).or_else(|| {
-            let snapshot = self.latest_snapshot.as_ref()?;
-            let pending = snapshot.pending_approval.clone()?;
-            let snapshot_event_count = snapshot.events_written as usize;
-            let resolved_after_snapshot =
-                self.events
-                    .iter()
-                    .skip(snapshot_event_count)
-                    .any(|event| match event {
-                        ExecutionEvent::ToolCallApproved { call_id, .. }
-                        | ExecutionEvent::ToolCallDenied { call_id, .. }
-                        | ExecutionEvent::ToolCallStarted { call_id, .. }
-                        | ExecutionEvent::ToolCallStdoutChunk { call_id, .. }
-                        | ExecutionEvent::ToolCallCompleted { call_id, .. }
-                        | ExecutionEvent::ToolCallFailed { call_id, .. } => {
-                            *call_id == pending.call.id
-                        }
-                        ExecutionEvent::SessionCancelled { .. } => true,
-                        _ => false,
-                    });
-            if resolved_after_snapshot {
-                None
-            } else {
-                Some(pending)
+        let snapshot = self.latest_snapshot.as_ref();
+        let snapshot_pending = snapshot.and_then(|snapshot| snapshot.pending_approval.clone());
+
+        if let Some(mut pending) = Self::pending_tool_approval_from_events(&self.events) {
+            if let Some(snapshot_pending) = snapshot_pending.as_ref()
+                && snapshot_pending.call.id == pending.call.id
+                && pending.request_id.is_none()
+            {
+                pending.request_id = snapshot_pending.request_id.clone();
             }
-        })
+            return Some(pending);
+        }
+
+        let snapshot = snapshot?;
+        let pending = snapshot_pending?;
+        let snapshot_event_count = snapshot.events_written as usize;
+        let resolved_after_snapshot =
+            self.events
+                .iter()
+                .skip(snapshot_event_count)
+                .any(|event| match event {
+                    ExecutionEvent::ToolCallApproved { call_id, .. }
+                    | ExecutionEvent::ToolCallDenied { call_id, .. }
+                    | ExecutionEvent::ToolCallStarted { call_id, .. }
+                    | ExecutionEvent::ToolCallStdoutChunk { call_id, .. }
+                    | ExecutionEvent::ToolCallCompleted { call_id, .. }
+                    | ExecutionEvent::ToolCallFailed { call_id, .. } => *call_id == pending.call.id,
+                    ExecutionEvent::SessionCancelled { .. } => true,
+                    _ => false,
+                });
+        if resolved_after_snapshot {
+            None
+        } else {
+            Some(pending)
+        }
     }
 
     #[must_use]
@@ -2571,10 +2581,10 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use xagents_core::{
-        AgentId, AgentRole, ExecutionState, PlanControlMetadata, PlanDecision, PlannerObservation,
-        QueueUpdateAction, ResumeProvenance, ResumedAppendState, TaskId, TaskQueue, TaskStep,
-        TaskStepId, TaskStepKind, TaskStepStatus, ToolCall, ToolCallId, ToolError, ToolErrorKind,
-        ToolFailureObservation, ToolResult,
+        AgentId, AgentRole, ExecutionState, PendingToolApprovalId, PlanControlMetadata,
+        PlanDecision, PlannerObservation, QueueUpdateAction, ResumeProvenance, ResumedAppendState,
+        TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, ToolCall,
+        ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -2839,6 +2849,7 @@ mod tests {
             .pending_tool_approval
             .expect("pending tool approval");
 
+        assert_eq!(pending.request_id, None);
         assert_eq!(pending.trace_id, Some(trace_id));
         assert_eq!(pending.task_step_id, Some(task_step_id));
         assert_eq!(pending.call, call);
@@ -2931,6 +2942,7 @@ mod tests {
         let task_id = TaskId::new();
         let call = pending_approval_call();
         let pending = PendingToolApproval {
+            request_id: Some(PendingToolApprovalId::new()),
             trace_id: Some(PlanningTraceId::new()),
             task_step_id: Some(TaskStepId::new()),
             turn_index: Some(7),
@@ -2988,6 +3000,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_context_recovers_snapshot_pending_tool_approval_without_request_id() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let call = pending_approval_call();
+        let pending = PendingToolApproval {
+            request_id: None,
+            trace_id: Some(PlanningTraceId::new()),
+            task_step_id: Some(TaskStepId::new()),
+            turn_index: Some(2),
+            worker_prompt: Some("shell:printf legacy pending".to_string()),
+            worker_source_request: Some("run legacy pending command".to_string()),
+            call: call.clone(),
+        };
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run legacy pending command".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id,
+                seq: 1,
+                turns_completed: 1,
+                last_compaction_seq: None,
+                state: ExecutionState::WaitingForApproval,
+                final_output: Some("waiting for approval".to_string()),
+                pending_approval: Some(pending.clone()),
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
+
+        let snapshot_path = store
+            .snapshots_dir(&session_id)
+            .expect("snapshot dir")
+            .join(format!("{:020}.json", 1));
+        let snapshot_json = fs::read_to_string(&snapshot_path)
+            .await
+            .expect("read snapshot json");
+        let legacy_snapshot_json = snapshot_json.replace("\"request_id\":null,", "");
+        fs::write(&snapshot_path, legacy_snapshot_json)
+            .await
+            .expect("rewrite legacy snapshot json");
+
+        let context = store
+            .resume(&session_id)
+            .await
+            .expect("resume")
+            .resumed_context();
+        let recovered = context
+            .pending_tool_approval
+            .expect("pending approval from legacy snapshot");
+
+        assert_eq!(recovered.request_id, None);
+        assert_eq!(recovered.trace_id, pending.trace_id);
+        assert_eq!(recovered.task_step_id, pending.task_step_id);
+        assert_eq!(recovered.call, call);
+    }
+
+    #[tokio::test]
     async fn resume_context_does_not_restore_snapshot_pending_after_later_approval() {
         let dir = tempdir().expect("tempdir");
         let store = FileSessionStore::new(dir.path());
@@ -2995,6 +3077,7 @@ mod tests {
         let task_id = TaskId::new();
         let call = pending_approval_call();
         let pending = PendingToolApproval {
+            request_id: Some(PendingToolApprovalId::new()),
             trace_id: None,
             task_step_id: None,
             turn_index: Some(1),

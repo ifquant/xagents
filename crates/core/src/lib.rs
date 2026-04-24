@@ -31,6 +31,7 @@ id_type!(TaskId);
 id_type!(SessionId);
 id_type!(EventId);
 id_type!(ToolCallId);
+id_type!(PendingToolApprovalId);
 id_type!(PlanningTraceId);
 id_type!(TaskStepId);
 
@@ -80,6 +81,8 @@ pub struct ToolCall {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingToolApproval {
+    #[serde(default)]
+    pub request_id: Option<PendingToolApprovalId>,
     pub trace_id: Option<PlanningTraceId>,
     pub task_step_id: Option<TaskStepId>,
     #[serde(default)]
@@ -1066,6 +1069,33 @@ mod tests {
             let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(decoded, event);
         }
+    }
+
+    #[test]
+    fn pending_tool_approval_deserializes_without_request_id() {
+        let json = serde_json::json!({
+            "trace_id": PlanningTraceId::new(),
+            "task_step_id": TaskStepId::new(),
+            "turn_index": 3,
+            "worker_prompt": "shell:printf legacy",
+            "worker_source_request": "run legacy request",
+            "call": {
+                "id": ToolCallId::new(),
+                "tool_name": "shell",
+                "arguments": Value::Null,
+                "requested_by": AgentId::new(),
+            }
+        });
+
+        let pending: PendingToolApproval =
+            serde_json::from_value(json).expect("deserialize legacy pending approval");
+
+        assert_eq!(pending.request_id, None);
+        assert_eq!(pending.turn_index, Some(3));
+        assert_eq!(
+            pending.worker_prompt.as_deref(),
+            Some("shell:printf legacy")
+        );
     }
 
     #[test]

@@ -19,15 +19,15 @@ use xagents_core::{
     DelegationMergeDirective, DelegationObservation, DelegationRequest, DelegationResult,
     DelegationResultContract, DelegationResultKind, DelegationResultPayload, DelegationStatus,
     ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
-    ModelFollowUpDirective, PendingToolApproval, PermissionDeniedObservation, PlanControlKind,
-    PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
-    PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    RecoveryClass, ResumeConfirmationPattern, ResumeConfirmationSource,
-    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
-    ResumeStopReason, ResumedAppendState, ReviewObservation, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
-    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    ModelFollowUpDirective, PendingToolApproval, PendingToolApprovalId,
+    PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
+    PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    PlanningTraceId, QueueUpdateAction, RecoveryClass, ResumeConfirmationPattern,
+    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
+    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
+    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId,
+    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
+    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -5644,6 +5644,7 @@ impl AgentRuntime {
                 ApprovalDecision::Pending { reason } => {
                     let snapshot_seq = events.len() as u64 + 1;
                     let pending_approval = PendingToolApproval {
+                        request_id: Some(PendingToolApprovalId::new()),
                         trace_id: planning_trace_id.clone(),
                         task_step_id: current_task_step_id.clone(),
                         turn_index: Some(turn_index),
@@ -8359,6 +8360,24 @@ mod tests {
         assert_eq!(snapshot.state, ExecutionState::WaitingForApproval);
         assert!(snapshot.pending_approval.is_some());
         assert!(resumed.resumed_context().pending_tool_approval.is_some());
+        assert!(
+            snapshot
+                .pending_approval
+                .as_ref()
+                .and_then(|pending| pending.request_id.as_ref())
+                .is_some()
+        );
+        assert_eq!(
+            snapshot
+                .pending_approval
+                .as_ref()
+                .and_then(|pending| pending.request_id.clone()),
+            resumed
+                .resumed_context()
+                .pending_tool_approval
+                .as_ref()
+                .and_then(|pending| pending.request_id.clone())
+        );
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::ToolCallRequested { call, .. } if call.tool_name == "shell"
@@ -8403,6 +8422,7 @@ mod tests {
                     .id;
                 assert_eq!(pending_handle.session_id, handle.session_id);
                 assert_eq!(pending_handle.task_id, Some(handle.task_id));
+                assert!(pending_handle.pending_approval.request_id.is_some());
                 assert_eq!(pending_handle.pending_approval.call.id, expected_call_id);
                 assert_eq!(pending_handle.pending_approval.call.tool_name, "shell");
                 assert_eq!(
@@ -8469,6 +8489,7 @@ mod tests {
             PendingToolApprovalInspection::Waiting(handle) => handle,
             other => panic!("expected Waiting inspection, got {other:?}"),
         };
+        assert!(pending_handle.pending_approval.request_id.is_some());
 
         assert_eq!(
             runtime
@@ -8514,6 +8535,7 @@ mod tests {
             PendingToolApprovalInspection::Waiting(pending_handle) => {
                 assert_eq!(pending_handle.session_id, session_id);
                 assert_eq!(pending_handle.task_id, None);
+                assert_eq!(pending_handle.pending_approval.request_id, None);
                 assert_eq!(pending_handle.pending_approval.call, call);
                 assert_eq!(
                     runtime
@@ -8525,6 +8547,36 @@ mod tests {
             }
             other => panic!("expected Waiting inspection, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn session_resume_preserves_pending_approval_request_id_from_waiting_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'request id snapshot\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&pending.session_id)
+            .await
+            .expect("resume pending session");
+        let snapshot_pending = resumed
+            .latest_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.pending_approval.clone())
+            .expect("snapshot pending approval");
+        let resumed_pending = resumed
+            .resumed_context()
+            .pending_tool_approval
+            .expect("resumed pending approval");
+
+        assert!(snapshot_pending.request_id.is_some());
+        assert_eq!(resumed_pending.request_id, snapshot_pending.request_id);
     }
 
     #[tokio::test]
@@ -8546,9 +8598,9 @@ mod tests {
             .await
             .expect("resume context")
             .pending_tool_approval
-            .expect("pending approval")
-            .call
-            .id;
+            .expect("pending approval");
+        assert!(pending_call_id.request_id.is_some());
+        let pending_call_id = pending_call_id.call.id;
 
         let approved = runtime
             .approve_pending_tool_call(
@@ -8683,9 +8735,9 @@ mod tests {
             .await
             .expect("resume context")
             .pending_tool_approval
-            .expect("pending approval")
-            .call
-            .id;
+            .expect("pending approval");
+        assert!(pending_call_id.request_id.is_some());
+        let pending_call_id = pending_call_id.call.id;
 
         let runtime_for_approval = Arc::clone(&runtime);
         let approved_session_id = pending_handle.session_id.clone();
@@ -9044,6 +9096,7 @@ mod tests {
             PendingToolApprovalInspection::Waiting(handle) => handle,
             other => panic!("expected Waiting inspection, got {other:?}"),
         };
+        assert!(approval_handle.pending_approval.request_id.is_some());
 
         let denied = runtime
             .deny_pending_tool_approval_handle(
@@ -9081,6 +9134,7 @@ mod tests {
             PendingToolApprovalInspection::Waiting(handle) => handle,
             other => panic!("expected Waiting inspection, got {other:?}"),
         };
+        assert!(pending_handle.pending_approval.request_id.is_some());
 
         runtime
             .deny_pending_tool_approval_handle(
@@ -9291,6 +9345,7 @@ mod tests {
             session_id: pending.session_id.clone(),
             task_id: Some(cancelled.task_id.clone()),
             pending_approval: PendingToolApproval {
+                request_id: None,
                 trace_id: None,
                 task_step_id: None,
                 turn_index: None,

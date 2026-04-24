@@ -75,9 +75,9 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 - `session_id`
 - `task_id`
-- 当前 pending tool call payload
+- 当前 pending approval payload（其中现在会显式带出独立 `request_id`）
 
-它的作用是把“inspect 到的审批边界”做成 first-class runtime handle，方便调用方直接继续 approve / deny，而不用再从多处 API 手工拼 `session_id` 和 pending call identity。这里明确还没有引入新的独立 request_id；那是后续阶段的工作，不在本提交里处理。
+它的作用是把“inspect 到的审批边界”做成 first-class runtime handle，方便调用方直接继续 approve / deny，而不用再从多处 API 手工拼 `session_id`、`task_id` 和当前 pending payload。这个 payload 现在会在 runtime 进入 `WaitingForApproval` 时 mint 一个独立 `request_id`，并在 snapshot / resume / inspection handle 里持续保留。
 
 在此基础上，runtime 现在还支持对这个 `PendingToolApprovalHandle` 做 typed resolution inspection：调用方可以显式检查这个 handle 当前是否仍然可解析，还是已经变成：
 
@@ -85,7 +85,7 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 - 当前已经不再 waiting
 - call id 已 stale / 不再指向当前 waiting boundary
 
-这一步仍然只是在 runtime 内部把“这个 handle 现在还能不能 resolve”说清楚，并没有引入新的 request lifecycle identity。
+这一步仍然只是在 runtime 内部把“这个 handle 现在还能不能 resolve”说清楚。要注意：虽然 `request_id` 现在已经被 mint / persist / surface 出来了，但本阶段的 resolver admission 仍然故意保持旧语义，继续按 `session_id + call.id` 判断，而没有切换到 `request_id`。
 
 这里要注意语义差别：waiting-for-approval 仍然不是 retained live ownership。runtime 进入 `WaitingForApproval` 时，live ownership 还是会像之前一样被注销；新的 typed inspection、handle 和 resolution inspection 只是把持久化下来的审批边界显式暴露出来，方便同进程调用方看见并解析当前 control boundary。
 
@@ -94,12 +94,12 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 - 这次公开的是 runtime library 内部进程内可用的 live handle
 - 现在只做 same-process attach admission visibility，还没有做 attach / reconnect control plane
 - waiting-for-approval inspection / handle 依赖 persisted snapshot / resumed context，不代表 session 仍然 live
-- pending approval handle 仍然只使用当前 session/call identity，尚未拆出独立 request_id
-- pending approval resolution inspection 仍然只判断当前 session/call identity 是否可解析，尚未拆出独立 request_id
+- pending approval handle 现在已经携带独立 `request_id`，并会在 runtime -> session -> resume 链路里持久化保留
+- pending approval resolution inspection 本阶段仍然只判断当前 `session_id + call.id` 是否可解析，尚未切换 resolver admission 到 `request_id`
 - 还没有做跨进程 live bridge protocol
 - 还没有新增 CLI live control 命令面
 
-也就是说，新的 live control 目前仍然只是库 API：可以在同一进程里检查当前 live attach admission，也可以检查并拿到 persisted approval boundary handle，还可以检查这个 handle 当前是否仍可解析；但这不是 CLI attach/reconnect，也不是 bridge/remote reconnect 承诺。
+也就是说，新的 live control 目前仍然只是库 API：可以在同一进程里检查当前 live attach admission，也可以检查并拿到带 `request_id` 的 persisted approval boundary handle，还可以检查这个 handle 当前是否仍可解析；但这不是 CLI attach/reconnect，也不是 bridge/remote reconnect 承诺。
 
 ## 仓库结构
 
@@ -179,7 +179,7 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 默认 `run` 仍然会自动分配新的 `session_id`；只有当你需要在首轮执行期间预先持有这个 id，用它驱动外部 `cancel` 或后续控制流时，才需要显式传入。
 同一个显式 `session_id` 不能重复 `run`：如果这个 id 已经 live，或者已经有持久化历史，runtime 会直接拒绝，避免把两个首轮执行混进同一个 session。已有 session 的唯一复用入口仍然是 `continue <session-id> ...`。
 
-如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，也可以先通过 runtime 的 typed attach admission API 检查当前 live entry 是 attachable、cancelled、terminalizing 还是根本不 live，再决定是否调用便利的 `attach_live_session(...)` 拿回当前 handle。如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility，并且继续使用当前 session/call identity，而不是新的 request_id；CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
+如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，也可以先通过 runtime 的 typed attach admission API 检查当前 live entry 是 attachable、cancelled、terminalizing 还是根本不 live，再决定是否调用便利的 `attach_live_session(...)` 拿回当前 handle。如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经会在 pending approval handle 里可见并持久化保留，但 resolver admission 在这个阶段仍然继续使用 `session_id + call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 
