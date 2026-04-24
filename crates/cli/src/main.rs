@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
-    ResumeProvenance, ResumeStopReason, SessionId, ToolCallId,
+    ResumeProvenance, ResumeStopReason, RuntimeCommand, RuntimeCommandId, RuntimeCommandOutput,
+    RuntimeCommandResult, SessionId, ToolCallId,
 };
 use xagents_protocol::{SCHEMA_BUNDLE_CONTRACT, SchemaBundle, export_schema_bundle};
 use xagents_runtime::{
@@ -513,12 +514,7 @@ async fn main() -> Result<()> {
         }
         Commands::Cancel { session_id, reason } => {
             let runtime = build_runtime(&cli.state_dir)?;
-            let handle = runtime
-                .cancel_session(SessionId(session_id), reason)
-                .await?;
-            for line in
-                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
-            {
+            for line in cancel_command_lines(&runtime, session_id, reason).await? {
                 println!("{line}");
             }
         }
@@ -786,6 +782,29 @@ fn build_runtime_for_profile(state_dir: &PathBuf, profile: &AgentProfile) -> Res
     let registry = CapabilityRegistry::with_builtins();
     registry.validate_profile(profile)?;
     Ok(build_runtime(state_dir)?.with_planner_router(registry.resolve_planner_router(profile)?))
+}
+
+fn cancel_runtime_command(session_id: String, reason: String) -> RuntimeCommand {
+    RuntimeCommand::cancel_session(SessionId(session_id), reason)
+}
+
+fn runtime_command_output_lines(result: RuntimeCommandResult) -> Vec<String> {
+    match result.output {
+        RuntimeCommandOutput::CancelSession(output) => {
+            session_handle_lines(&output.session_id, &output.state, &output.final_output).to_vec()
+        }
+    }
+}
+
+async fn cancel_command_lines(
+    runtime: &AgentRuntime,
+    session_id: String,
+    reason: String,
+) -> Result<Vec<String>> {
+    let result = runtime
+        .dispatch_command(cancel_runtime_command(session_id, reason))
+        .await?;
+    Ok(runtime_command_output_lines(result))
 }
 
 fn load_profile(profiles_dir: &PathBuf, profile_name: &str) -> Result<AgentProfile> {
@@ -1870,6 +1889,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cancel_subcommand_builds_runtime_cancel_command() {
+        let command = cancel_runtime_command("session-1".to_string(), "user cancel".to_string());
+
+        assert_eq!(command.id(), RuntimeCommandId::CancelSession);
+        match command {
+            RuntimeCommand::CancelSession(input) => {
+                assert_eq!(input.session_id, SessionId("session-1".to_string()));
+                assert_eq!(input.reason, "user cancel");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_cancel_command_output_keeps_session_handle_format() {
+        let result = RuntimeCommandResult {
+            metadata: xagents_core::RuntimeCommandMetadata::builtin(
+                RuntimeCommandId::CancelSession,
+            ),
+            output: RuntimeCommandOutput::CancelSession(xagents_core::CancelSessionCommandOutput {
+                session_id: SessionId("session-1".to_string()),
+                task_id: TaskId("task-1".to_string()),
+                state: ExecutionState::Cancelled,
+                final_output: "session cancelled: user cancel".to_string(),
+            }),
+        };
+
+        assert_eq!(
+            runtime_command_output_lines(result),
+            session_handle_lines(
+                &SessionId("session-1".to_string()),
+                &ExecutionState::Cancelled,
+                "session cancelled: user cancel",
+            )
+        );
+    }
+
     fn parse_schema_bundle_output(output: &str) -> SchemaBundle {
         serde_json::from_str(output).expect("valid schema bundle json")
     }
@@ -2246,6 +2302,7 @@ mod tests {
             active_window_start_seq: 1,
             active_events: Vec::new(),
             pending_tool_approval: Some(xagents_core::PendingToolApproval {
+                request_id: None,
                 trace_id: Some(PlanningTraceId("trace-1".to_string())),
                 task_step_id: Some(xagents_core::TaskStepId("step-1".to_string())),
                 turn_index: Some(2),

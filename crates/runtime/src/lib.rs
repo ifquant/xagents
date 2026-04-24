@@ -14,20 +14,22 @@ use xagents_brains::{
     ModelResponseKind,
 };
 use xagents_core::{
-    AgentId, AgentProfile, AgentRole, ApprovalDecision, CompactionArtifactV2,
-    ControlPlaneBudgetSnapshot, CriticReviewMode, CriticReviewObservation, DelegationMemoryEntry,
-    DelegationMergeDirective, DelegationObservation, DelegationRequest, DelegationResult,
-    DelegationResultContract, DelegationResultKind, DelegationResultPayload, DelegationStatus,
-    ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
-    ModelFollowUpDirective, PendingToolApproval, PendingToolApprovalId,
+    AgentId, AgentProfile, AgentRole, ApprovalDecision, CancelSessionCommandOutput,
+    CompactionArtifactV2, ControlPlaneBudgetSnapshot, CriticReviewMode, CriticReviewObservation,
+    DelegationMemoryEntry, DelegationMergeDirective, DelegationObservation, DelegationRequest,
+    DelegationResult, DelegationResultContract, DelegationResultKind, DelegationResultPayload,
+    DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest, Message,
+    MessageRole, ModelFollowUpDirective, PendingToolApproval, PendingToolApprovalId,
     PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
     PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
     PlanningTraceId, QueueUpdateAction, RecoveryClass, ResumeConfirmationPattern,
     ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
     ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
-    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId,
-    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
-    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    RuntimeCommand, RuntimeCommandId, RuntimeCommandMetadata, RuntimeCommandOutput,
+    RuntimeCommandResult, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -898,6 +900,7 @@ pub struct AgentRuntime {
     running_cancellations: Arc<Mutex<HashMap<SessionId, ToolCancellationHandle>>>,
     live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
     reconnect_ownership: Arc<Mutex<HashMap<SessionId, ReconnectOwnershipState>>>,
+    command_registry: RuntimeCommandRegistry,
     next_live_session_generation: AtomicU64,
     next_reconnect_claim_id: AtomicU64,
 }
@@ -944,6 +947,32 @@ enum ReconnectOwnershipClaimResult {
     RequiresReinspection,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeCommandRegistry {
+    built_ins: Vec<RuntimeCommandMetadata>,
+}
+
+impl RuntimeCommandRegistry {
+    #[must_use]
+    pub fn with_builtins() -> Self {
+        Self {
+            built_ins: vec![RuntimeCommandMetadata::builtin(
+                RuntimeCommandId::CancelSession,
+            )],
+        }
+    }
+
+    #[must_use]
+    pub fn built_ins(&self) -> &[RuntimeCommandMetadata] {
+        &self.built_ins
+    }
+
+    #[must_use]
+    pub fn metadata(&self, id: RuntimeCommandId) -> Option<&RuntimeCommandMetadata> {
+        self.built_ins.iter().find(|metadata| metadata.id == id)
+    }
+}
+
 #[async_trait]
 impl ToolOutputStream for RuntimeToolOutputStream<'_> {
     async fn stdout_chunk(&mut self, chunk: &str) -> Result<()> {
@@ -985,6 +1014,7 @@ impl AgentRuntime {
             running_cancellations: Arc::new(Mutex::new(HashMap::new())),
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             reconnect_ownership: Arc::new(Mutex::new(HashMap::new())),
+            command_registry: RuntimeCommandRegistry::with_builtins(),
             next_live_session_generation: AtomicU64::new(1),
             next_reconnect_claim_id: AtomicU64::new(1),
         }
@@ -1018,6 +1048,38 @@ impl AgentRuntime {
     #[must_use]
     pub fn capability_registry_with_builtins() -> CapabilityRegistry {
         CapabilityRegistry::with_builtins()
+    }
+
+    #[must_use]
+    pub fn command_registry(&self) -> &RuntimeCommandRegistry {
+        &self.command_registry
+    }
+
+    pub async fn dispatch_command(&self, command: RuntimeCommand) -> Result<RuntimeCommandResult> {
+        let metadata = self
+            .command_registry
+            .metadata(command.id())
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "runtime command `{}` is not registered",
+                    command.id().as_str()
+                )
+            })?;
+        match command {
+            RuntimeCommand::CancelSession(input) => {
+                let handle = self.cancel_session(input.session_id, input.reason).await?;
+                Ok(RuntimeCommandResult {
+                    metadata,
+                    output: RuntimeCommandOutput::CancelSession(CancelSessionCommandOutput {
+                        session_id: handle.session_id,
+                        task_id: handle.task_id,
+                        state: handle.state,
+                        final_output: handle.final_output,
+                    }),
+                })
+            }
+        }
     }
 
     fn validate_execution_profile(&self, profile: &AgentProfile) -> Result<()> {
@@ -9802,7 +9864,28 @@ mod tests {
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut saw_started_chunk = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&pending_handle.session_id)
+                .await
+                .expect("resume while waiting for started chunk");
+            saw_started_chunk = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "started\n"
+                )
+            });
+            if saw_started_chunk {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_started_chunk,
+            "approved tool should emit its first stdout chunk before cancellation"
+        );
+
         let cancelled = runtime
             .cancel_session(
                 pending_handle.session_id.clone(),
@@ -12493,6 +12576,54 @@ mod tests {
                 .to_string()
                 .contains("cannot continue cancelled session")
         );
+    }
+
+    #[test]
+    fn runtime_command_registry_exposes_builtin_cancel_command() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let metadata = runtime
+            .command_registry()
+            .metadata(RuntimeCommandId::CancelSession)
+            .expect("cancel command metadata");
+
+        assert_eq!(runtime.command_registry().built_ins().len(), 1);
+        assert_eq!(metadata.id, RuntimeCommandId::CancelSession);
+        assert_eq!(metadata.name, "cancel");
+        assert!(metadata.immediate);
+        assert!(metadata.user_invocable);
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_executes_builtin_cancel_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'before dispatch cancel\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+        let result = runtime
+            .dispatch_command(RuntimeCommand::cancel_session(
+                handle.session_id.clone(),
+                "dispatch interrupt".to_string(),
+            ))
+            .await
+            .expect("dispatch cancel command");
+
+        assert_eq!(result.metadata.id, RuntimeCommandId::CancelSession);
+        match result.output {
+            RuntimeCommandOutput::CancelSession(output) => {
+                assert_eq!(output.session_id, handle.session_id);
+                assert_eq!(output.state, ExecutionState::Cancelled);
+                assert!(output.final_output.contains("dispatch interrupt"));
+            }
+        }
     }
 
     #[tokio::test]

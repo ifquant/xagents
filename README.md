@@ -56,6 +56,8 @@
 
 runtime 库侧现在还额外公开了一个 in-process live session API：调用方可以启动 live run 后立刻拿到带显式 `session_id` 和 live generation ownership 的 `LiveSessionHandle`，同时持有独立的 completion task / future handle，并通过该 live handle 走 generation-aware 的 interrupt / cancel。
 
+在这些 same-process control surface 之上，runtime 现在也有了第一层 built-in command abstraction：`xagents-core` 定义了最小 `RuntimeCommand`/metadata/result contract，`xagents-runtime` 暴露内建 command registry 与 dispatch surface。当前只先落了一条竖切片 `cancel-session`，用来证明“command 可以作为 runtime 节点被执行”，而不是继续停留在 clap 子命令或文档层；还没有扩到 slash commands、plugin loader、remote filtering 或 UI command picker。
+
 在此基础上，runtime 现在还支持一个更小的 same-process attach admission surface：如果调用方已经知道某个 `session_id`，可以在同一进程里显式检查当前 live attach admission，并区分：
 
 - 当前 generation 可附着，返回 `LiveSessionHandle`
@@ -288,7 +290,7 @@ cargo run -p xagents-cli -- trace <session-id> <trace-id>
 cargo run -p xagents-cli -- continue <session-id> "继续"
 ```
 
-`cancel <session-id>` 会对同一个 persisted session 发出取消控制；如果当前 session 正在 live 执行 tool，也会命中 runtime 的 live cancel 路径：
+`cancel <session-id>` 会对同一个 persisted session 发出取消控制；如果当前 session 正在 live 执行 tool，也会命中 runtime 的 live cancel 路径。CLI 现在仍保持原来的参数形式，但内部已经改为通过 runtime built-in command registry/dispatch 执行这条控制命令，而不是直接从 CLI 调 `cancel_session(...)`：
 
 ```bash
 cargo run -p xagents-cli -- cancel <session-id> --reason "user interrupt"

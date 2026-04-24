@@ -562,12 +562,12 @@ cargo fmt --check
 
 ### Phase 33: Command Abstraction Foundation
 
-- [ ] 在 `core` 定义最小 command contract：命令种类、调用上下文、执行结果、availability / immediate / user-invocable 这类一等元数据。
-- [ ] 保持现有 clap subcommands 可用；本阶段不追 slash/UI 兼容，只增加 runtime-first command 中间层。
-- [ ] 在 `runtime` 引入最小 command registry / dispatch surface，让命令不再只能作为进程级子命令存在。
-- [ ] 先落一个 built-in runtime command 竖切片，证明 command contract 能进入运行时而不是停在 schema/doc。
-- [ ] 补 `core` / `runtime` targeted tests。
-- [ ] 同步 README、本文 checklist 和中文教程。
+- [x] 在 `core` 定义最小 command contract：命令种类、调用上下文、执行结果、availability / immediate / user-invocable 这类一等元数据。本轮先只覆盖一个 built-in `cancel-session` 命令的 typed input/output/result。
+- [x] 保持现有 clap subcommands 可用；本阶段不追 slash/UI 兼容，只增加 runtime-first command 中间层。CLI `cancel` 仍保持原 flags / 参数形式，只把内部实现改成走 runtime command dispatch。
+- [x] 在 `runtime` 引入最小 command registry / dispatch surface，让命令不再只能作为进程级子命令存在。本轮 registry 只注册一个 built-in cancel command，不扩 plugin/remote 入口。
+- [x] 先落一个 built-in runtime command 竖切片，证明 command contract 能进入运行时而不是停在 schema/doc。`cancel_session(...)` 现在被 wrapped 成第一条 built-in runtime command。
+- [x] 补 `core` / `runtime` targeted tests。本轮同时补了 CLI 侧薄 adapter 测试，锁住 cancel 子命令到 runtime command 的路由。
+- [x] 同步 README、本文 checklist 和中文教程。
 
 完成标准：
 

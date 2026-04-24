@@ -35,6 +35,89 @@ id_type!(PendingToolApprovalId);
 id_type!(PlanningTraceId);
 id_type!(TaskStepId);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum RuntimeCommandId {
+    CancelSession,
+}
+
+impl RuntimeCommandId {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CancelSession => "runtime.cancel-session",
+        }
+    }
+
+    #[must_use]
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::CancelSession => "cancel",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RuntimeCommandKind {
+    SessionControl,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RuntimeCommandScope {
+    Runtime,
+    Session,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeCommandAvailability {
+    pub scope: RuntimeCommandScope,
+    pub requires_session: bool,
+    pub supports_persisted_session: bool,
+    pub supports_live_session: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeCommandMetadata {
+    pub id: RuntimeCommandId,
+    pub name: String,
+    pub kind: RuntimeCommandKind,
+    pub immediate: bool,
+    pub user_invocable: bool,
+    pub availability: RuntimeCommandAvailability,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelSessionCommand {
+    pub session_id: SessionId,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum RuntimeCommand {
+    CancelSession(CancelSessionCommand),
+}
+
+impl RuntimeCommand {
+    #[must_use]
+    pub fn cancel_session(session_id: SessionId, reason: impl Into<String>) -> Self {
+        Self::CancelSession(CancelSessionCommand {
+            session_id,
+            reason: reason.into(),
+        })
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> RuntimeCommandId {
+        match self {
+            Self::CancelSession(_) => RuntimeCommandId::CancelSession,
+        }
+    }
+
+    #[must_use]
+    pub fn metadata(&self) -> RuntimeCommandMetadata {
+        RuntimeCommandMetadata::builtin(self.id())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum AgentRole {
     Coordinator,
@@ -743,6 +826,46 @@ pub enum ExecutionState {
     Failed,
     Cancelled,
     TimedOut,
+}
+
+impl RuntimeCommandMetadata {
+    #[must_use]
+    pub fn builtin(id: RuntimeCommandId) -> Self {
+        match id {
+            RuntimeCommandId::CancelSession => Self {
+                id,
+                name: id.cli_name().to_string(),
+                kind: RuntimeCommandKind::SessionControl,
+                immediate: true,
+                user_invocable: true,
+                availability: RuntimeCommandAvailability {
+                    scope: RuntimeCommandScope::Session,
+                    requires_session: true,
+                    supports_persisted_session: true,
+                    supports_live_session: true,
+                },
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CancelSessionCommandOutput {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub state: ExecutionState,
+    pub final_output: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RuntimeCommandOutput {
+    CancelSession(CancelSessionCommandOutput),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeCommandResult {
+    pub metadata: RuntimeCommandMetadata,
+    pub output: RuntimeCommandOutput,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2099,5 +2222,42 @@ mod tests {
                 resumed_append_state: ResumedAppendState::None,
             }
         );
+    }
+
+    #[test]
+    fn runtime_cancel_command_metadata_stays_runtime_first() {
+        let command = RuntimeCommand::cancel_session(
+            SessionId("session-1".to_string()),
+            "user cancel".to_string(),
+        );
+        let metadata = command.metadata();
+
+        assert_eq!(command.id(), RuntimeCommandId::CancelSession);
+        assert_eq!(metadata.id, RuntimeCommandId::CancelSession);
+        assert_eq!(metadata.name, "cancel");
+        assert_eq!(metadata.kind, RuntimeCommandKind::SessionControl);
+        assert!(metadata.immediate);
+        assert!(metadata.user_invocable);
+        assert_eq!(metadata.availability.scope, RuntimeCommandScope::Session);
+        assert!(metadata.availability.requires_session);
+        assert!(metadata.availability.supports_persisted_session);
+        assert!(metadata.availability.supports_live_session);
+    }
+
+    #[test]
+    fn runtime_command_result_round_trips() {
+        let result = RuntimeCommandResult {
+            metadata: RuntimeCommandMetadata::builtin(RuntimeCommandId::CancelSession),
+            output: RuntimeCommandOutput::CancelSession(CancelSessionCommandOutput {
+                session_id: SessionId("session-1".to_string()),
+                task_id: TaskId("task-1".to_string()),
+                state: ExecutionState::Cancelled,
+                final_output: "session cancelled: user cancel".to_string(),
+            }),
+        };
+
+        let json = serde_json::to_string(&result).expect("serialize");
+        let decoded: RuntimeCommandResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, result);
     }
 }
