@@ -73,20 +73,29 @@ pub struct PendingToolApprovalHandle {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PendingToolApprovalResolutionInspection {
-    Resolvable { task_id: Option<TaskId> },
+    Resolvable {
+        task_id: Option<TaskId>,
+    },
     MissingSnapshot,
     NotWaiting,
-    Cancelled { task_id: TaskId },
-    StaleCallId { current_call_id: ToolCallId },
+    Cancelled {
+        task_id: TaskId,
+    },
+    StaleHandle {
+        current_request_id: Option<PendingToolApprovalId>,
+        current_call_id: ToolCallId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum PendingToolApprovalHandleAdmission {
     Matched {
+        current_request_id: Option<PendingToolApprovalId>,
         current_call_id: ToolCallId,
         task_id: Option<TaskId>,
     },
     Stale {
+        current_request_id: Option<PendingToolApprovalId>,
         current_call_id: ToolCallId,
     },
 }
@@ -6243,9 +6252,13 @@ impl AgentRuntime {
                             Ok(PendingToolApprovalResolutionInspection::MissingSnapshot)
                         }
                     }
-                    PendingToolApprovalHandleAdmission::Stale { current_call_id } => Ok(
-                        PendingToolApprovalResolutionInspection::StaleCallId { current_call_id },
-                    ),
+                    PendingToolApprovalHandleAdmission::Stale {
+                        current_request_id,
+                        current_call_id,
+                    } => Ok(PendingToolApprovalResolutionInspection::StaleHandle {
+                        current_request_id,
+                        current_call_id,
+                    }),
                 }
             }
             PendingToolApprovalInspection::NotWaiting => {
@@ -6275,22 +6288,38 @@ impl AgentRuntime {
                 bail!("session is cancelled");
             }
         };
-        let current_call_id =
-            match Self::match_pending_tool_approval_handle(&current_handle, handle) {
-                PendingToolApprovalHandleAdmission::Matched {
-                    current_call_id,
-                    task_id: Some(_),
-                } => current_call_id,
-                PendingToolApprovalHandleAdmission::Matched { task_id: None, .. } => {
-                    bail!("pending approval session is missing snapshot");
-                }
-                PendingToolApprovalHandleAdmission::Stale { current_call_id } => {
+        let current_call_id = match Self::match_pending_tool_approval_handle(
+            &current_handle,
+            handle,
+        ) {
+            PendingToolApprovalHandleAdmission::Matched {
+                current_request_id: _,
+                current_call_id,
+                task_id: Some(_),
+            } => current_call_id,
+            PendingToolApprovalHandleAdmission::Matched {
+                current_request_id: _,
+                task_id: None,
+                ..
+            } => {
+                bail!("pending approval session is missing snapshot");
+            }
+            PendingToolApprovalHandleAdmission::Stale {
+                current_request_id,
+                current_call_id,
+            } => {
+                if let Some(current_request_id) = current_request_id {
                     bail!(
-                        "pending tool approval handle mismatch: expected current call id `{}`",
-                        current_call_id.0
+                        "pending tool approval handle mismatch: expected current request id `{}`",
+                        current_request_id.0
                     );
                 }
-            };
+                bail!(
+                    "pending tool approval handle mismatch: expected current call id `{}`",
+                    current_call_id.0
+                );
+            }
+        };
         self.approve_pending_tool_call(handle.session_id.clone(), current_call_id, profile)
             .await
     }
@@ -6314,22 +6343,38 @@ impl AgentRuntime {
                 bail!("session is cancelled");
             }
         };
-        let current_call_id =
-            match Self::match_pending_tool_approval_handle(&current_handle, handle) {
-                PendingToolApprovalHandleAdmission::Matched {
-                    current_call_id,
-                    task_id: Some(_),
-                } => current_call_id,
-                PendingToolApprovalHandleAdmission::Matched { task_id: None, .. } => {
-                    bail!("pending approval session is missing snapshot");
-                }
-                PendingToolApprovalHandleAdmission::Stale { current_call_id } => {
+        let current_call_id = match Self::match_pending_tool_approval_handle(
+            &current_handle,
+            handle,
+        ) {
+            PendingToolApprovalHandleAdmission::Matched {
+                current_request_id: _,
+                current_call_id,
+                task_id: Some(_),
+            } => current_call_id,
+            PendingToolApprovalHandleAdmission::Matched {
+                current_request_id: _,
+                task_id: None,
+                ..
+            } => {
+                bail!("pending approval session is missing snapshot");
+            }
+            PendingToolApprovalHandleAdmission::Stale {
+                current_request_id,
+                current_call_id,
+            } => {
+                if let Some(current_request_id) = current_request_id {
                     bail!(
-                        "pending tool approval handle mismatch: expected current call id `{}`",
-                        current_call_id.0
+                        "pending tool approval handle mismatch: expected current request id `{}`",
+                        current_request_id.0
                     );
                 }
-            };
+                bail!(
+                    "pending tool approval handle mismatch: expected current call id `{}`",
+                    current_call_id.0
+                );
+            }
+        };
         self.deny_pending_tool_call(handle.session_id.clone(), current_call_id, reason, profile)
             .await
     }
@@ -6351,11 +6396,13 @@ impl AgentRuntime {
         };
         if matches {
             PendingToolApprovalHandleAdmission::Matched {
+                current_request_id: current_handle.pending_approval.request_id.clone(),
                 current_call_id: current_handle.pending_approval.call.id.clone(),
                 task_id: current_handle.task_id.clone(),
             }
         } else {
             PendingToolApprovalHandleAdmission::Stale {
+                current_request_id: current_handle.pending_approval.request_id.clone(),
                 current_call_id: current_handle.pending_approval.call.id.clone(),
             }
         }
@@ -9451,7 +9498,7 @@ mod tests {
             .expect("inspect stale request-id handle");
         assert!(matches!(
             resolution,
-            PendingToolApprovalResolutionInspection::StaleCallId { .. }
+            PendingToolApprovalResolutionInspection::StaleHandle { .. }
         ));
 
         let approve_error = runtime
