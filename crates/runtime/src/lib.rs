@@ -59,9 +59,16 @@ pub enum LiveSessionAttachResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PendingToolApprovalInspection {
-    Waiting(PendingToolApproval),
+    Waiting(PendingToolApprovalHandle),
     NotWaiting,
     Cancelled { task_id: TaskId },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingToolApprovalHandle {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub pending_approval: PendingToolApproval,
 }
 
 #[derive(Debug)]
@@ -6183,10 +6190,52 @@ impl AgentRuntime {
                 task_id: snapshot.task_id.clone(),
             });
         }
-        if let Some(pending) = record.resumed_context().pending_tool_approval {
-            return Ok(PendingToolApprovalInspection::Waiting(pending));
+        if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
+            let task_id = record
+                .latest_snapshot
+                .as_ref()
+                .ok_or_else(|| anyhow!("pending approval session is missing snapshot"))?
+                .task_id
+                .clone();
+            return Ok(PendingToolApprovalInspection::Waiting(
+                PendingToolApprovalHandle {
+                    session_id: session_id.clone(),
+                    task_id,
+                    pending_approval,
+                },
+            ));
         }
         Ok(PendingToolApprovalInspection::NotWaiting)
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn approve_pending_tool_approval_handle(
+        &self,
+        handle: &PendingToolApprovalHandle,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
+        self.approve_pending_tool_call(
+            handle.session_id.clone(),
+            handle.pending_approval.call.id.clone(),
+            profile,
+        )
+        .await
+    }
+
+    #[instrument(skip(self, handle, profile))]
+    pub async fn deny_pending_tool_approval_handle(
+        &self,
+        handle: &PendingToolApprovalHandle,
+        reason: String,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
+        self.deny_pending_tool_call(
+            handle.session_id.clone(),
+            handle.pending_approval.call.id.clone(),
+            reason,
+            profile,
+        )
+        .await
     }
 
     #[must_use]
@@ -8305,10 +8354,22 @@ mod tests {
             .await
             .expect("inspect pending approval");
         match inspection {
-            PendingToolApprovalInspection::Waiting(pending) => {
-                assert_eq!(pending.call.tool_name, "shell");
+            PendingToolApprovalInspection::Waiting(pending_handle) => {
+                let expected_call_id = runtime
+                    .resume_context(&pending_handle.session_id)
+                    .await
+                    .expect("resume context")
+                    .pending_tool_approval
+                    .expect("pending approval")
+                    .call
+                    .id;
+                assert_eq!(pending_handle.session_id, handle.session_id);
+                assert_eq!(pending_handle.task_id, handle.task_id);
+                assert_eq!(pending_handle.pending_approval.call.id, expected_call_id);
+                assert_eq!(pending_handle.pending_approval.call.tool_name, "shell");
                 assert_eq!(
-                    pending
+                    pending_handle
+                        .pending_approval
                         .call
                         .arguments
                         .get("command")
@@ -8414,6 +8475,39 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn inspected_pending_approval_handle_can_be_approved_through_thin_resolution_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending_handle = runtime
+            .start_task(
+                "shell:printf 'approved from handle\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending_handle.session_id)
+            .await
+            .expect("inspect pending approval");
+        let approval_handle = match inspection {
+            PendingToolApprovalInspection::Waiting(handle) => handle,
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        };
+
+        let approved = runtime
+            .approve_pending_tool_approval_handle(&approval_handle, profile)
+            .await
+            .expect("approve pending tool from handle");
+
+        assert_eq!(approved.state, ExecutionState::Completed);
+        assert_eq!(approved.task_id, approval_handle.task_id);
+        assert_eq!(approved.final_output.trim(), "approved from handle");
     }
 
     #[tokio::test]
@@ -8776,6 +8870,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspected_pending_approval_handle_can_be_denied_through_thin_resolution_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'deny from handle\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let approval_handle = match inspection {
+            PendingToolApprovalInspection::Waiting(handle) => handle,
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        };
+
+        let denied = runtime
+            .deny_pending_tool_approval_handle(
+                &approval_handle,
+                "tool shell is not auto-approved".to_string(),
+                profile,
+            )
+            .await
+            .expect("deny pending tool from handle");
+
+        assert_eq!(denied.state, ExecutionState::Failed);
+        assert_eq!(denied.task_id, approval_handle.task_id);
+    }
+
+    #[tokio::test]
     async fn cannot_approve_resolved_pending_tool_call_twice() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -8832,6 +8963,38 @@ mod tests {
             .approve_pending_tool_call(pending_handle.session_id, ToolCallId::new(), profile)
             .await
             .expect_err("stale call id should fail");
+
+        assert!(error.to_string().contains("call id mismatch"));
+    }
+
+    #[tokio::test]
+    async fn stale_pending_tool_approval_handle_call_id_still_fails_as_before() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'stale handle approval\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let mut approval_handle = match inspection {
+            PendingToolApprovalInspection::Waiting(handle) => handle,
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        };
+        approval_handle.pending_approval.call.id = ToolCallId::new();
+
+        let error = runtime
+            .approve_pending_tool_approval_handle(&approval_handle, profile)
+            .await
+            .expect_err("stale call id should fail through handle path");
 
         assert!(error.to_string().contains("call id mismatch"));
     }
