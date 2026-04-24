@@ -423,6 +423,7 @@ cargo fmt --check
 - [x] 再补 typed attach admission API，显式区分 `NotLive`、`Cancelled`、`Terminalizing` 和 `Attached`，而不是把非 attachable 状态全部折叠成 `None`。
 - [x] 对 waiting-for-approval persisted boundary 增加独立 typed inspection，显式区分 `Waiting(PendingToolApproval)`、`NotWaiting` 和 `Cancelled`，同时保持 waiting session 不再占有 live ownership。
 - [x] 把 waiting inspection 的 `Waiting(...)` 分支进一步收口成 runtime-only `PendingToolApprovalHandle`，直接携带 `session_id`、`task_id` 和当前 pending payload，并提供薄 resolve helper；本阶段仍然明确不引入独立 request_id。
+- [x] 再补 typed resolution inspection，显式回答一个 `PendingToolApprovalHandle` 当前是否仍然可解析、已经 cancelled、已经不再 waiting，还是 call id 已 stale；本阶段仍然继续使用 `session_id + call.id`，不引入独立 request_id。
 - [x] 同步 README 和中文教程，明确这一步仍然只是 same-process runtime attach admission visibility，不是 CLI attach/reconnect，也不是 bridge protocol。
 
 完成标准：
@@ -431,6 +432,7 @@ cargo fmt --check
 - runtime 调用方还能显式看见“为什么当前不能 attach”，而不是只能得到空值。
 - runtime 调用方还能显式检查 persisted approval boundary，而不用把 waiting-for-approval 误判成 retained live session。
 - runtime 调用方还能直接持有 pending approval handle 并通过薄 helper 继续解析当前审批请求，不需要自行拼装 `session_id + call_id`。
+- runtime 调用方还能在真正 resolve 前，typed 地确认这个 handle 当前是否仍然可解析。
 - 这一步不引入 CLI live control、跨进程 attach/reconnect、bridge/remote reconnect 协议。
 
 后续 deferred：

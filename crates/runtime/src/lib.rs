@@ -71,6 +71,14 @@ pub struct PendingToolApprovalHandle {
     pub pending_approval: PendingToolApproval,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingToolApprovalResolutionInspection {
+    Resolvable { task_id: Option<TaskId> },
+    NotWaiting,
+    Cancelled { task_id: TaskId },
+    StaleCallId { current_call_id: ToolCallId },
+}
+
 #[derive(Debug)]
 pub struct StartedLiveSession {
     pub live: LiveSessionHandle,
@@ -6205,6 +6213,34 @@ impl AgentRuntime {
         Ok(PendingToolApprovalInspection::NotWaiting)
     }
 
+    pub async fn inspect_pending_tool_approval_handle(
+        &self,
+        handle: &PendingToolApprovalHandle,
+    ) -> Result<PendingToolApprovalResolutionInspection> {
+        match self
+            .inspect_pending_tool_approval(&handle.session_id)
+            .await?
+        {
+            PendingToolApprovalInspection::Waiting(current_handle) => {
+                if current_handle.pending_approval.call.id == handle.pending_approval.call.id {
+                    Ok(PendingToolApprovalResolutionInspection::Resolvable {
+                        task_id: current_handle.task_id,
+                    })
+                } else {
+                    Ok(PendingToolApprovalResolutionInspection::StaleCallId {
+                        current_call_id: current_handle.pending_approval.call.id,
+                    })
+                }
+            }
+            PendingToolApprovalInspection::NotWaiting => {
+                Ok(PendingToolApprovalResolutionInspection::NotWaiting)
+            }
+            PendingToolApprovalInspection::Cancelled { task_id } => {
+                Ok(PendingToolApprovalResolutionInspection::Cancelled { task_id })
+            }
+        }
+    }
+
     #[instrument(skip(self, profile))]
     pub async fn approve_pending_tool_approval_handle(
         &self,
@@ -8410,6 +8446,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn freshly_inspected_pending_approval_handle_reports_resolvable() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'resolvable pending\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let pending_handle = match inspection {
+            PendingToolApprovalInspection::Waiting(handle) => handle,
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        };
+
+        assert_eq!(
+            runtime
+                .inspect_pending_tool_approval_handle(&pending_handle)
+                .await
+                .expect("inspect pending approval handle"),
+            PendingToolApprovalResolutionInspection::Resolvable {
+                task_id: pending_handle.task_id,
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_pending_tool_approval_recovers_event_only_pending_boundary_without_task_id() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -8510,6 +8577,43 @@ mod tests {
                 ))
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_pending_approval_handle_reports_not_waiting_after_resolution() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'approve then inspect\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let pending_handle = match inspection {
+            PendingToolApprovalInspection::Waiting(handle) => handle,
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        };
+
+        runtime
+            .approve_pending_tool_approval_handle(&pending_handle, profile)
+            .await
+            .expect("approve pending tool");
+
+        assert_eq!(
+            runtime
+                .inspect_pending_tool_approval_handle(&pending_handle)
+                .await
+                .expect("inspect resolved handle"),
+            PendingToolApprovalResolutionInspection::NotWaiting
         );
     }
 
@@ -8943,6 +9047,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn denied_pending_approval_handle_reports_not_waiting_after_resolution() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'deny then inspect\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let pending_handle = match inspection {
+            PendingToolApprovalInspection::Waiting(handle) => handle,
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        };
+
+        runtime
+            .deny_pending_tool_approval_handle(
+                &pending_handle,
+                "tool shell is not auto-approved".to_string(),
+                profile,
+            )
+            .await
+            .expect("deny pending tool");
+
+        assert_eq!(
+            runtime
+                .inspect_pending_tool_approval_handle(&pending_handle)
+                .await
+                .expect("inspect denied handle"),
+            PendingToolApprovalResolutionInspection::NotWaiting
+        );
+    }
+
+    #[tokio::test]
     async fn cannot_approve_resolved_pending_tool_call_twice() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -9033,6 +9179,15 @@ mod tests {
             .expect_err("stale call id should fail through handle path");
 
         assert!(error.to_string().contains("call id mismatch"));
+
+        let resolution = runtime
+            .inspect_pending_tool_approval_handle(&approval_handle)
+            .await
+            .expect("inspect stale handle");
+        assert!(matches!(
+            resolution,
+            PendingToolApprovalResolutionInspection::StaleCallId { .. }
+        ));
     }
 
     #[tokio::test]
@@ -9112,6 +9267,41 @@ mod tests {
                 .await
                 .expect("inspect cancelled session"),
             PendingToolApprovalInspection::Cancelled {
+                task_id: cancelled.task_id.clone(),
+            }
+        );
+
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect cancelled session");
+        let pending_handle = PendingToolApprovalHandle {
+            session_id: pending.session_id.clone(),
+            task_id: Some(cancelled.task_id.clone()),
+            pending_approval: PendingToolApproval {
+                trace_id: None,
+                task_step_id: None,
+                turn_index: None,
+                worker_prompt: None,
+                worker_source_request: None,
+                call: ToolCall {
+                    id: ToolCallId::new(),
+                    tool_name: "shell".to_string(),
+                    arguments: serde_json::json!({ "command": "printf cancelled" }),
+                    requested_by: AgentId::new(),
+                },
+            },
+        };
+        assert!(matches!(
+            inspection,
+            PendingToolApprovalInspection::Cancelled { .. }
+        ));
+        assert_eq!(
+            runtime
+                .inspect_pending_tool_approval_handle(&pending_handle)
+                .await
+                .expect("inspect cancelled handle"),
+            PendingToolApprovalResolutionInspection::Cancelled {
                 task_id: cancelled.task_id,
             }
         );
