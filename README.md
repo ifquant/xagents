@@ -54,6 +54,17 @@
 - daemon / RPC
 - 完整 TUI / Claude Code 风格命令兼容
 
+runtime 库侧现在还额外公开了一个 in-process live session API：调用方可以启动 live run 后立刻拿到带显式 `session_id` 和 live generation ownership 的 `LiveSessionHandle`，同时持有独立的 completion task / future handle，并通过该 live handle 走 generation-aware 的 interrupt / cancel。
+
+这里要刻意区分边界：
+
+- 这次公开的是 runtime library 内部进程内可用的 live handle
+- 还没有做 attach / reconnect
+- 还没有做跨进程 live bridge protocol
+- 还没有新增 CLI live control 命令面
+
+也就是说，新的 live control 目前是库 API，不是新的 CLI 操作面承诺。
+
 ## 仓库结构
 
 ```text
@@ -131,6 +142,8 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 
 默认 `run` 仍然会自动分配新的 `session_id`；只有当你需要在首轮执行期间预先持有这个 id，用它驱动外部 `cancel` 或后续控制流时，才需要显式传入。
 同一个显式 `session_id` 不能重复 `run`：如果这个 id 已经 live，或者已经有持久化历史，runtime 会直接拒绝，避免把两个首轮执行混进同一个 session。已有 session 的唯一复用入口仍然是 `continue <session-id> ...`。
+
+如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。这个句柄只覆盖当前进程内的 live generation control；attach/reconnect 和 CLI live control 仍然是后续阶段。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 

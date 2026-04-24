@@ -401,6 +401,32 @@ cargo fmt --check
 - 显式 session identity 不会因为重复 start 把两个 run 混进同一个 durable session。
 - 这一步只做 runtime admission fence，不引入跨进程锁或 attach/reconnect 协议。
 
+### Phase 25: Public Live Session Handle
+
+- [x] 在 runtime 公开一等 `LiveSessionHandle`，让调用方在首轮 live 执行开始后立刻持有显式 `session_id` 与 live generation ownership，而不是只拿到内部 task 状态。
+- [x] 在 runtime 公开 start-live 入口：启动后立即返回 `LiveSessionHandle`，并同时返回独立的 completion task / future handle，避免把“开始执行”和“等待完成”绑死成同一个阻塞调用。
+- [x] 在 `LiveSessionHandle` 上公开 generation-aware interrupt / cancel 路径，保证 stale handle 只能影响自己所属的 live generation。
+- [x] 补 runtime 回归测试，证明同一 `session_id` 上旧 generation 的 live handle 不会取消新 generation。
+- [x] 同步 README 和中文教程，明确这是 runtime library surface，而不是 attach/reconnect 或新的 CLI live control。
+
+完成标准：
+
+- runtime 外部调用者现在可以 first-class 持有“谁在 live 跑、归谁控制”的公开句柄。
+- live cancel / interrupt 已具备 generation ownership fence，不会出现旧 handle 误杀新 generation 的并发问题。
+- 本阶段仍然不引入 attach/reconnect、跨进程 live bridge protocol 或新的 CLI live control 命令。
+
+### Phase 26: Live Attach / Reconnect And CLI Control Plane
+
+- [ ] 设计 live session attach / reconnect 语义，明确跨调用方重新拿回 live ownership 时的 admission、冲突和可见性边界。
+- [ ] 只有在 attach / reconnect 语义固定后，才设计新的 CLI live control 命令或桥接协议；不要让 CLI 直接持有临时 runtime 句柄语义。
+- [ ] 如果需要跨进程或远端控制，再单独定义 live bridge protocol，而不是把本地 in-process handle 直接外泄成协议承诺。
+- [ ] 补对应 runtime / CLI / 文档测试与教程。
+
+完成标准：
+
+- attach/reconnect、CLI live control、bridge protocol 必须作为独立控制面来设计，而不是隐式复用本地 in-process handle。
+- 在这一步真正开始前，README / 教程都应继续把它们标为 deferred，而不是暗示已经可用。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
 use xagents_brains::{
@@ -39,6 +40,19 @@ pub struct SessionHandle {
     pub task_id: TaskId,
     pub final_output: String,
     pub state: ExecutionState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveSessionHandle {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub generation: u64,
+}
+
+#[derive(Debug)]
+pub struct StartedLiveSession {
+    pub live: LiveSessionHandle,
+    pub completion: JoinHandle<Result<SessionHandle>>,
 }
 
 #[derive(Clone, Debug)]
@@ -756,6 +770,12 @@ struct LiveSessionLease {
     generation: u64,
 }
 
+#[derive(Clone, Debug)]
+struct ReservedLiveSession {
+    task_id: TaskId,
+    lease: LiveSessionLease,
+}
+
 #[async_trait]
 impl ToolOutputStream for RuntimeToolOutputStream<'_> {
     async fn stdout_chunk(&mut self, chunk: &str) -> Result<()> {
@@ -917,6 +937,14 @@ impl AgentRuntime {
         let live = live_sessions.get_mut(session_id)?;
         live.cancelled = true;
         Some(live.clone())
+    }
+
+    fn live_session_state(&self, session_id: &SessionId) -> Option<LiveSessionState> {
+        self.live_sessions
+            .lock()
+            .expect("live session registry")
+            .get(session_id)
+            .cloned()
     }
 
     fn live_session_cancelled_handle(
@@ -4153,6 +4181,17 @@ impl AgentRuntime {
         Ok(())
     }
 
+    async fn reserve_live_session_for_start(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<ReservedLiveSession> {
+        self.ensure_session_id_available_for_start(session_id)
+            .await?;
+        let task_id = TaskId::new();
+        let lease = self.register_live_session(session_id, &task_id);
+        Ok(ReservedLiveSession { task_id, lease })
+    }
+
     #[instrument(skip(self, profile))]
     pub async fn start_task_with_session_id(
         &self,
@@ -4161,20 +4200,63 @@ impl AgentRuntime {
         profile: AgentProfile,
     ) -> Result<SessionHandle> {
         self.validate_execution_profile(&profile)?;
-        self.ensure_session_id_available_for_start(&session_id)
-            .await?;
-        let task_id = TaskId::new();
+        let reserved_live = self.reserve_live_session_for_start(&session_id).await?;
         self.run_session(
             session_id,
-            task_id,
+            reserved_live.task_id,
             input,
             profile,
             Vec::new(),
             None,
             0,
             None,
+            Some(reserved_live.lease),
         )
         .await
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn start_task_live(
+        self: &Arc<Self>,
+        input: String,
+        profile: AgentProfile,
+    ) -> Result<StartedLiveSession> {
+        let session_id = self.allocate_session_id();
+        self.start_task_live_with_session_id(session_id, input, profile)
+            .await
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn start_task_live_with_session_id(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        input: String,
+        profile: AgentProfile,
+    ) -> Result<StartedLiveSession> {
+        self.validate_execution_profile(&profile)?;
+        let reserved_live = self.reserve_live_session_for_start(&session_id).await?;
+        let live = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: reserved_live.task_id.clone(),
+            generation: reserved_live.lease.generation,
+        };
+        let runtime = Arc::clone(self);
+        let completion = tokio::spawn(async move {
+            runtime
+                .run_session(
+                    session_id,
+                    reserved_live.task_id,
+                    input,
+                    profile,
+                    Vec::new(),
+                    None,
+                    0,
+                    None,
+                    Some(reserved_live.lease),
+                )
+                .await
+        });
+        Ok(StartedLiveSession { live, completion })
     }
 
     #[instrument(skip(self, profile))]
@@ -4210,6 +4292,7 @@ impl AgentRuntime {
                 .latest_compaction
                 .as_ref()
                 .map(|compaction| compaction.seq),
+            None,
         )
         .await
     }
@@ -4225,6 +4308,7 @@ impl AgentRuntime {
         resumed_context: Option<ResumedContext>,
         initial_turns_completed: u32,
         initial_last_compaction_seq: Option<u64>,
+        reserved_live_session_lease: Option<LiveSessionLease>,
     ) -> Result<SessionHandle> {
         let coordinator_id = AgentId::new();
         let worker_id = AgentId::new();
@@ -4312,7 +4396,8 @@ impl AgentRuntime {
             observation: initial_observation,
         })]);
         let mut active_queue: Option<ActiveQueueState> = None;
-        let live_session_lease = self.register_live_session(&session_id, &task_id);
+        let live_session_lease = reserved_live_session_lease
+            .unwrap_or_else(|| self.register_live_session(&session_id, &task_id));
 
         self.persist_event(
             &session_id,
@@ -6063,7 +6148,45 @@ impl AgentRuntime {
         session_id: SessionId,
         reason: String,
     ) -> Result<SessionHandle> {
+        self.cancel_session_with_generation(session_id, reason, None)
+            .await
+    }
+
+    #[instrument(skip(self, live_handle))]
+    pub async fn interrupt_live_session(
+        &self,
+        live_handle: &LiveSessionHandle,
+        reason: String,
+    ) -> Result<SessionHandle> {
+        self.cancel_session_with_generation(
+            live_handle.session_id.clone(),
+            reason,
+            Some(live_handle.generation),
+        )
+        .await
+    }
+
+    async fn cancel_session_with_generation(
+        &self,
+        session_id: SessionId,
+        reason: String,
+        expected_generation: Option<u64>,
+    ) -> Result<SessionHandle> {
         let running_cancellation = self.running_tool_cancellation(&session_id);
+        if let Some(expected_generation) = expected_generation {
+            let Some(live_session_state) = self.live_session_state(&session_id) else {
+                bail!(
+                    "cannot interrupt stale live session handle for `{}`",
+                    session_id.0
+                );
+            };
+            if live_session_state.generation != expected_generation {
+                bail!(
+                    "cannot interrupt stale live session handle for `{}`",
+                    session_id.0
+                );
+            }
+        }
         let live_session = self.cancel_live_session(&session_id);
         let record = self.session_store.resume(&session_id).await?;
         let snapshot = record.latest_snapshot.as_ref();
@@ -7593,6 +7716,108 @@ mod tests {
 
         let finished = running.await.expect("join").expect("first run result");
         assert_eq!(finished.session_id, session_id);
+    }
+
+    #[tokio::test]
+    async fn live_handle_interrupts_first_turn_before_snapshot_exists() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("live-handle-cancel-marker");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId("live-handle-session".to_string());
+
+        let started = runtime
+            .start_task_live_with_session_id(
+                session_id.clone(),
+                "shell:printf 'started\\n'; sleep 1; printf done > live-handle-cancel-marker"
+                    .to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        assert_eq!(started.live.session_id, session_id);
+
+        let mut observed_started = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume while live handle is running");
+            observed_started = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "started\n"
+                )
+            });
+            if observed_started {
+                assert!(
+                    resumed.latest_snapshot.is_none(),
+                    "live handle cancel regression must run before a snapshot exists"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(observed_started, "live handle run should become observable");
+
+        let cancelled = runtime
+            .interrupt_live_session(&started.live, "user interrupt".to_string())
+            .await
+            .expect("interrupt live handle");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+        assert!(
+            cancelled
+                .final_output
+                .contains("session cancelled: user interrupt")
+        );
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+        assert_eq!(finished.final_output, "session cancelled");
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "interrupted live-handle shell command should not keep running"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_live_handle_cannot_interrupt_new_generation_with_same_session_id() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("stale-live-handle".to_string());
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+        let stale_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: first_task_id,
+            generation: first_lease.generation,
+        };
+
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+        let current_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: second_task_id.clone(),
+            generation: second_lease.generation,
+        };
+
+        let error = runtime
+            .interrupt_live_session(&stale_handle, "user interrupt".to_string())
+            .await
+            .expect_err("stale live handle should not interrupt newer generation");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt stale live session handle")
+        );
+
+        let cancelled = runtime
+            .interrupt_live_session(&current_handle, "user interrupt".to_string())
+            .await
+            .expect("current live handle can interrupt");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(cancelled.task_id, second_task_id);
     }
 
     #[tokio::test]
