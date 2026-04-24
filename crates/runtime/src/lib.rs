@@ -10601,6 +10601,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_attach_reconnect_admission_reports_live_cancelled_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime
+            .cancel_live_session(&session_id)
+            .expect("cancelled live session");
+
+        assert_eq!(
+            runtime
+                .inspect_attach_reconnect_admission(&session_id)
+                .await
+                .expect("attach/reconnect admission"),
+            AttachReconnectAdmissionInspection::Cancelled(CancelledSessionBoundary {
+                session_id,
+                task_id,
+                live_generation: Some(lease.generation),
+                final_output: Some("session cancelled".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attach_reconnect_admission_prefers_persisted_cancel_reason_over_live_cancelled_fallback()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime
+            .cancel_live_session(&session_id)
+            .expect("cancelled live session");
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Cancelled,
+                final_output: Some("session cancelled: precise reconnect reason".to_string()),
+                pending_approval: None,
+                events_written: 1,
+            })
+            .await
+            .expect("write cancelled snapshot");
+
+        assert_eq!(
+            runtime
+                .inspect_attach_reconnect_admission(&session_id)
+                .await
+                .expect("attach/reconnect admission"),
+            AttachReconnectAdmissionInspection::Cancelled(CancelledSessionBoundary {
+                session_id,
+                task_id,
+                live_generation: Some(lease.generation),
+                final_output: Some("session cancelled: precise reconnect reason".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_attach_reconnect_admission_keeps_completed_failed_and_timed_out_distinct() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
