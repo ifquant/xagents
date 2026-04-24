@@ -485,9 +485,25 @@ cargo fmt --check
 - 调用方不必再手写“先 inspect admission，再把 attachable 分支转成 handle”的重复胶水代码。
 - 这一步仍然只覆盖 runtime library 内的同进程控制面，不提前承诺 CLI、bridge 或远端 reconnect 语义。
 
+### Phase 30: Same-Process Reconnect Ownership Lease
+
+- [x] 在已有 `attach_reconnect_session(...)` 之上增加 runtime-only reconnect claimant lease；success 分支继续复用 live generation，但不把 reconnect ownership 混进 `LiveSessionHandle` 本身。
+- [x] `attach_reconnect_session(...)` success 时 mint 独立 `ReconnectOwnershipClaim`；同一 live generation 上第二个 same-process attach 不再返回第二个 success，而是返回 typed ownership conflict。
+- [x] 新增 runtime-only claim release API，并让 release 按 `generation + claim_id` 生效，避免 stale release 清掉较新的 claim。
+- [x] 保持 ownership generation-scoped：新 live generation 不会被旧 claimant 阻塞；existing waiting-for-approval、terminalizing、cancelled、`Completed` / `Failed` / `TimedOut`、missing 仍然优先返回各自既有 typed blocked reason。
+- [x] 保持 strictly runtime-only：不改 `inspect_session_control_boundary(...)`、`inspect_attach_reconnect_admission(...)`、`attach_live_session(...)`、`interrupt_live_session(...)`、pending approval resolution、CLI reconnect、bridge protocol。
+- [x] 补 targeted runtime tests，覆盖首个 attach claim、ownership conflict、release 后重 attach、stale release、不阻塞新 generation，以及 blocked reasons 优先级。
+- [x] 同步 README 和中文教程，明确这一步只是 same-process runtime ownership/conflict semantics，不是 CLI reconnect，也不是 bridge/protocol 工作。
+
+完成标准：
+
+- same-process runtime 调用方在 attach/reconnect success 后，会拿到独立的 reconnect claimant lease，而不是隐式共享 live execution handle。
+- 同一 live generation 的 reconnect ownership 冲突现在是显式 typed runtime 结果，不再默默给出第二个 success。
+- 这一步仍然只收口 runtime library 内部 ownership/conflict 语义，不把 CLI、bridge、跨进程 reconnect 提前定死。
+
 后续 deferred：
 
-- [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突和可见性边界。
+- [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突、claim release 和可见性边界。
 - [ ] 只有在 attach / reconnect 语义固定后，才设计新的 CLI live control 命令或桥接协议；不要让 CLI 直接持有临时 runtime 句柄语义。
 - [ ] 如果需要跨进程或远端控制，再单独定义 live bridge protocol，而不是把本地 in-process handle 直接外泄成协议承诺。
 - [ ] 补对应的控制面测试与教程。

@@ -111,12 +111,20 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 这一步仍然只是 runtime library 内部的 same-process admission groundwork。它不改变 `attach_live_session(...)`、`interrupt_live_session(...)`、pending approval resolution 或 unified control-boundary inspection 的原有语义；也仍然不是 CLI reconnect、bridge protocol 或跨进程 live ownership 恢复。
 
-在这层 typed admission inspection 之上，runtime 现在还额外提供了一个同样严格限定在 same-process 的 atomic attempt API：调用方可以直接对 `session_id` 调用 `attach_reconnect_session(...)`，一次性拿到两类结果之一：
+在这层 typed admission inspection 之上，runtime 现在还额外提供了一个同样严格限定在 same-process 的 atomic attempt API：调用方可以直接对 `session_id` 调用 `attach_reconnect_session(...)`，一次性拿到三类结果之一：
 
-- 当前 generation 已 attach 成功，直接返回 attached `LiveSessionHandle`
+- 当前 generation 已 attach 成功，并 mint 一个 runtime-only 的 reconnect ownership claim；成功结果会同时返回 live `LiveSessionHandle` 和独立 `ReconnectOwnershipClaim`
+- 当前 live generation 已经被同进程里的另一个 reconnect claimant 占有，此时不会再返回第二个 success，而是显式返回 typed `OwnershipConflict`
 - 当前不能 attach/reconnect，但会继续保留和 admission inspection 一致的 typed blocked reason：waiting-for-approval、terminalizing、cancelled、`Completed` / `Failed` / `TimedOut`、missing
 
-这个 API 的意义只是把“先 inspect，再根据 attachable 分支单独 attach”收口成一次 runtime 调用，避免同进程调用方自己手写重复的 fan-out 逻辑。它仍然不会改变 `attach_live_session(...)` 这个便利 API 折叠成 `Option<LiveSessionHandle>` 的旧语义，也不会把 attach/reconnect 扩展成 CLI 或 bridge protocol 承诺。
+这个 API 的意义不再只是把“先 inspect，再根据 attachable 分支单独 attach”收口成一次 runtime 调用，还把 same-process reconnect ownership 做成 first-class runtime 语义。这里要刻意区分：
+
+- live execution handle 仍然是 `LiveSessionHandle`
+- reconnect ownership 现在是单独的 runtime-only claimant lease，不会复用 live handle 本身
+- runtime 额外提供了 release API，用来显式释放这个 reconnect claim
+- ownership 是 generation-scoped：新 live generation 不会被旧 claimant 卡住，旧 claim 的 stale release 也不会清掉新 generation 的 claim
+
+这一步仍然不会改变 `attach_live_session(...)` 这个便利 API 折叠成 `Option<LiveSessionHandle>` 的旧语义，也不会把 attach/reconnect 扩展成 CLI 或 bridge protocol 承诺。
 
 这里要刻意区分边界：
 
@@ -130,7 +138,7 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 - 还没有做跨进程 live bridge protocol
 - 还没有新增 CLI live control 命令面
 
-也就是说，新的 live control 目前仍然只是库 API：可以在同一进程里检查当前 live attach admission，也可以检查并拿到带 `request_id` 的 persisted approval boundary handle，还可以检查这个 handle 当前是否仍可解析，或者直接用 `session_id + request_id` 调用新的 raw approve / deny API；但这不是 CLI attach/reconnect，也不是 bridge/remote reconnect 承诺。
+也就是说，新的 live control 目前仍然只是库 API：可以在同一进程里检查当前 live attach admission，也可以做一次 attach/reconnect attempt 并拿到 generation-scoped reconnect claim / ownership conflict，还可以检查并拿到带 `request_id` 的 persisted approval boundary handle，或者直接用 `session_id + request_id` 调用新的 raw approve / deny API；但这不是 CLI attach/reconnect，也不是 bridge/remote reconnect 承诺。
 
 ## 仓库结构
 
@@ -213,7 +221,9 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，现在有两条 runtime-only 路径：
 
 - 如果你只想看 admission / blocked reason，可以先调用 typed attach admission inspection
-- 如果你就是想做一次 same-process atomic attach/reconnect attempt，可以直接调用 `attach_reconnect_session(...)`，拿到 attached `LiveSessionHandle` 或同样 typed 的 blocked reason
+- 如果你就是想做一次 same-process atomic attach/reconnect attempt，可以直接调用 `attach_reconnect_session(...)`，拿到 `LiveSessionHandle + ReconnectOwnershipClaim`、typed `OwnershipConflict`，或同样 typed 的 blocked reason
+
+如果 attach/reconnect success 返回了 `ReconnectOwnershipClaim`，调用方可以在不再持有该 reconnect ownership 时调用 runtime-only release API 主动释放。这个 claimant lease 只在当前进程内有意义，也只对对应 live generation 生效。
 
 保留的 `attach_live_session(...)` 仍然只是一个把非 attachable 情况全部折叠成 `None` 的便利 API。
 
