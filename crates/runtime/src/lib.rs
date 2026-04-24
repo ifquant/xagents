@@ -995,6 +995,7 @@ pub struct AgentRuntime {
     brain_registry: BrainRegistry,
     working_dir: PathBuf,
     running_cancellations: Arc<Mutex<HashMap<SessionId, ToolCancellationHandle>>>,
+    session_cancel_resolution_locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
     reconnect_ownership: Arc<Mutex<HashMap<SessionId, ReconnectOwnershipState>>>,
     command_registry: RuntimeCommandRegistry,
@@ -1109,6 +1110,7 @@ impl AgentRuntime {
             brain_registry: BrainRegistry::with_builtins(),
             working_dir: working_dir.into(),
             running_cancellations: Arc::new(Mutex::new(HashMap::new())),
+            session_cancel_resolution_locks: Arc::new(Mutex::new(HashMap::new())),
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             reconnect_ownership: Arc::new(Mutex::new(HashMap::new())),
             command_registry: RuntimeCommandRegistry::with_builtins(),
@@ -1222,6 +1224,23 @@ impl AgentRuntime {
             .lock()
             .expect("running cancellation registry")
             .remove(session_id);
+    }
+
+    async fn lock_session_cancel_resolution(
+        &self,
+        session_id: &SessionId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .session_cancel_resolution_locks
+                .lock()
+                .expect("session cancel resolution lock registry");
+            locks
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
     }
 
     fn running_tool_cancellation(&self, session_id: &SessionId) -> Option<ToolCancellationHandle> {
@@ -7491,12 +7510,14 @@ impl AgentRuntime {
         reason: String,
         expected_generation: Option<u64>,
     ) -> Result<SessionHandle> {
+        let _cancel_resolution_lock = self.lock_session_cancel_resolution(&session_id).await;
         match self
             .prepare_session_cancel_resolution(session_id, expected_generation)
             .await?
         {
             PreparedSessionCancelResolution::AlreadyCancelled(handle) => Ok(handle),
             PreparedSessionCancelResolution::Pending(prepared) => {
+                wait_for_session_cancel_resolution_test_hook(&prepared.session_id).await;
                 self.finish_session_cancel_resolution(prepared, reason)
                     .await
             }
@@ -8022,6 +8043,9 @@ impl AgentRuntime {
 #[cfg(not(test))]
 async fn wait_for_matrix_observation_test_hook(_session_id: &SessionId) {}
 
+#[cfg(not(test))]
+async fn wait_for_session_cancel_resolution_test_hook(_session_id: &SessionId) {}
+
 #[cfg(test)]
 #[derive(Clone)]
 struct MatrixObservationTestHook {
@@ -8049,6 +8073,37 @@ async fn wait_for_matrix_observation_test_hook(session_id: &SessionId) {
         }
     };
     if let Some(hook) = hook {
+        hook.observed.notify_waiters();
+        hook.release.notified().await;
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct SessionCancelResolutionTestHook {
+    session_id: SessionId,
+    observed: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+static SESSION_CANCEL_RESOLUTION_TEST_HOOK: Mutex<Option<SessionCancelResolutionTestHook>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+async fn wait_for_session_cancel_resolution_test_hook(session_id: &SessionId) {
+    let hook = {
+        SESSION_CANCEL_RESOLUTION_TEST_HOOK
+            .lock()
+            .expect("session cancel resolution test hook")
+            .as_ref()
+            .filter(|hook| hook.session_id == *session_id)
+            .cloned()
+    };
+    if let Some(hook) = hook
+        && hook.armed.swap(false, Ordering::SeqCst)
+    {
         hook.observed.notify_waiters();
         hook.release.notified().await;
     }
@@ -8968,6 +9023,94 @@ mod tests {
         );
 
         control_request
+    }
+
+    fn install_session_cancel_resolution_test_hook(
+        session_id: SessionId,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *SESSION_CANCEL_RESOLUTION_TEST_HOOK
+            .lock()
+            .expect("session cancel resolution test hook") =
+            Some(SessionCancelResolutionTestHook {
+                session_id,
+                observed: observed.clone(),
+                release: release.clone(),
+                armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+        (observed, release)
+    }
+
+    fn clear_session_cancel_resolution_test_hook() {
+        SESSION_CANCEL_RESOLUTION_TEST_HOOK
+            .lock()
+            .expect("session cancel resolution test hook")
+            .take();
+    }
+
+    fn cancelled_reason(final_output: &str) -> &str {
+        final_output
+            .strip_prefix("session cancelled: ")
+            .expect("cancelled output reason")
+    }
+
+    async fn assert_single_cancel_resolution(
+        runtime: &AgentRuntime,
+        session_id: &SessionId,
+        expected_task_id: &TaskId,
+        expected_reason: &str,
+    ) {
+        let resumed = runtime
+            .resume_session(session_id)
+            .await
+            .expect("resume cancelled session");
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::SessionCancelled { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::SessionCompleted { .. }))
+                .count(),
+            0
+        );
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::SessionSnapshotted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            resumed
+                .latest_snapshot
+                .as_ref()
+                .map(|snapshot| &snapshot.state),
+            Some(&ExecutionState::Cancelled)
+        );
+        assert_eq!(
+            resumed
+                .latest_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.final_output.clone()),
+            Some(format!("session cancelled: {expected_reason}"))
+        );
+
+        assert_session_cancel_control_request(
+            runtime,
+            session_id,
+            expected_task_id,
+            expected_reason,
+        )
+        .await;
     }
 
     async fn remove_request_id_from_latest_snapshot(
@@ -13987,6 +14130,122 @@ mod tests {
             "first interrupt",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_cancel_session_callers_share_one_cancel_resolution() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId("concurrent-cancel-callers".to_string());
+        let task_id = TaskId::new();
+        let _live_lease = runtime.register_live_session(&session_id, &task_id);
+
+        let (observed, release) = install_session_cancel_resolution_test_hook(session_id.clone());
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+
+        let first_runtime = Arc::clone(&runtime);
+        let first_session_id = session_id.clone();
+        let first_start = Arc::clone(&start);
+        let first = tokio::spawn(async move {
+            first_start.wait().await;
+            first_runtime
+                .cancel_session(first_session_id, "first concurrent cancel".to_string())
+                .await
+        });
+
+        let second_runtime = Arc::clone(&runtime);
+        let second_session_id = session_id.clone();
+        let second_start = Arc::clone(&start);
+        let second = tokio::spawn(async move {
+            second_start.wait().await;
+            second_runtime
+                .cancel_session(second_session_id, "second concurrent cancel".to_string())
+                .await
+        });
+
+        start.wait().await;
+        observed.notified().await;
+        tokio::task::yield_now().await;
+        release.notify_waiters();
+
+        let first = first.await.expect("first join").expect("first cancel");
+        let second = second.await.expect("second join").expect("second cancel");
+        clear_session_cancel_resolution_test_hook();
+
+        assert_eq!(first.state, ExecutionState::Cancelled);
+        assert_eq!(second.state, ExecutionState::Cancelled);
+        assert_eq!(second.final_output, first.final_output);
+        assert_eq!(second.task_id, first.task_id);
+
+        assert_eq!(first.task_id, task_id);
+        let winner_reason = cancelled_reason(&first.final_output).to_string();
+        assert!(
+            winner_reason == "first concurrent cancel"
+                || winner_reason == "second concurrent cancel"
+        );
+        assert_single_cancel_resolution(&runtime, &session_id, &task_id, &winner_reason).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_session_and_interrupt_live_session_share_one_cancel_resolution() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId("cancel-interrupt-race".to_string());
+        let task_id = TaskId::new();
+        let live_lease = runtime.register_live_session(&session_id, &task_id);
+        let live_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: task_id.clone(),
+            generation: live_lease.generation,
+        };
+
+        let (observed, release) = install_session_cancel_resolution_test_hook(session_id.clone());
+        let start = Arc::new(tokio::sync::Barrier::new(3));
+
+        let cancel_runtime = Arc::clone(&runtime);
+        let cancel_session_id = session_id.clone();
+        let cancel_start = Arc::clone(&start);
+        let cancel = tokio::spawn(async move {
+            cancel_start.wait().await;
+            cancel_runtime
+                .cancel_session(cancel_session_id, "session-id cancel".to_string())
+                .await
+        });
+
+        let interrupt_runtime = Arc::clone(&runtime);
+        let interrupt_live_handle = live_handle.clone();
+        let interrupt_start = Arc::clone(&start);
+        let interrupt = tokio::spawn(async move {
+            interrupt_start.wait().await;
+            interrupt_runtime
+                .interrupt_live_session(&interrupt_live_handle, "live-handle interrupt".to_string())
+                .await
+        });
+
+        start.wait().await;
+        observed.notified().await;
+        tokio::task::yield_now().await;
+        release.notify_waiters();
+
+        let cancel = cancel
+            .await
+            .expect("cancel join")
+            .expect("session-id cancel");
+        let interrupt = interrupt
+            .await
+            .expect("interrupt join")
+            .expect("live-handle interrupt");
+        clear_session_cancel_resolution_test_hook();
+
+        assert_eq!(cancel.state, ExecutionState::Cancelled);
+        assert_eq!(interrupt.state, ExecutionState::Cancelled);
+        assert_eq!(interrupt.final_output, cancel.final_output);
+        assert_eq!(interrupt.task_id, cancel.task_id);
+
+        assert_eq!(cancel.task_id, task_id);
+        let winner_reason = cancelled_reason(&cancel.final_output).to_string();
+        assert!(winner_reason == "session-id cancel" || winner_reason == "live-handle interrupt");
+        assert_single_cancel_resolution(&runtime, &session_id, &task_id, &winner_reason).await;
     }
 
     #[tokio::test]
