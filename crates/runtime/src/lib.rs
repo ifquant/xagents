@@ -253,6 +253,22 @@ struct PreparedPendingToolApprovalResolution {
     last_compaction_seq: Option<u64>,
 }
 
+#[derive(Debug)]
+enum PreparedSessionCancelResolution {
+    AlreadyCancelled(SessionHandle),
+    Pending(PendingSessionCancelResolution),
+}
+
+#[derive(Debug)]
+struct PendingSessionCancelResolution {
+    session_id: SessionId,
+    task_id: TaskId,
+    events: Vec<ExecutionEvent>,
+    turns_completed: u32,
+    last_compaction_seq: Option<u64>,
+    running_cancellation: Option<ToolCancellationHandle>,
+}
+
 struct SessionControlObservation {
     record: SessionRecord,
     boundary: SessionControlBoundaryInspection,
@@ -7348,7 +7364,7 @@ impl AgentRuntime {
         session_id: SessionId,
         reason: String,
     ) -> Result<SessionHandle> {
-        self.cancel_session_with_generation(session_id, reason, None)
+        self.run_session_cancel_resolution(session_id, reason, None)
             .await
     }
 
@@ -7358,7 +7374,7 @@ impl AgentRuntime {
         live_handle: &LiveSessionHandle,
         reason: String,
     ) -> Result<SessionHandle> {
-        self.cancel_session_with_generation(
+        self.run_session_cancel_resolution(
             live_handle.session_id.clone(),
             reason,
             Some(live_handle.generation),
@@ -7373,7 +7389,7 @@ impl AgentRuntime {
         reason: String,
     ) -> Result<SessionHandle> {
         self.validate_reconnect_claim_interrupt(attached_handle)?;
-        self.cancel_session_with_generation(
+        self.run_session_cancel_resolution(
             attached_handle.live.session_id.clone(),
             reason,
             Some(attached_handle.live.generation),
@@ -7381,12 +7397,11 @@ impl AgentRuntime {
         .await
     }
 
-    async fn cancel_session_with_generation(
+    async fn prepare_session_cancel_resolution(
         &self,
         session_id: SessionId,
-        reason: String,
         expected_generation: Option<u64>,
-    ) -> Result<SessionHandle> {
+    ) -> Result<PreparedSessionCancelResolution> {
         let running_cancellation = self.running_tool_cancellation(&session_id);
         let record = self.session_store.resume(&session_id).await?;
         let snapshot = record.latest_snapshot.as_ref();
@@ -7400,39 +7415,58 @@ impl AgentRuntime {
             .map(|snapshot| snapshot.task_id.clone())
             .or_else(|| live_session.as_ref().map(|live| live.task_id.clone()))
             .ok_or_else(|| anyhow!("cannot cancel session without snapshot"))?;
-        if snapshot.is_some_and(|snapshot| snapshot.state == ExecutionState::Cancelled) {
-            return Ok(SessionHandle {
+        if let Some(snapshot) =
+            snapshot.filter(|snapshot| snapshot.state == ExecutionState::Cancelled)
+        {
+            return Ok(PreparedSessionCancelResolution::AlreadyCancelled(
+                SessionHandle {
+                    session_id,
+                    task_id,
+                    final_output: snapshot
+                        .final_output
+                        .clone()
+                        .unwrap_or_else(|| "session cancelled".to_string()),
+                    state: ExecutionState::Cancelled,
+                },
+            ));
+        }
+        Ok(PreparedSessionCancelResolution::Pending(
+            PendingSessionCancelResolution {
                 session_id,
                 task_id,
-                final_output: snapshot
-                    .expect("cancelled snapshot")
-                    .final_output
-                    .clone()
-                    .unwrap_or_else(|| "session cancelled".to_string()),
-                state: ExecutionState::Cancelled,
-            });
-        }
-        if let Some(running_cancellation) = running_cancellation.as_ref() {
+                events: record.events,
+                turns_completed: snapshot.map_or(0, |snapshot| snapshot.turns_completed),
+                last_compaction_seq: snapshot.and_then(|snapshot| snapshot.last_compaction_seq),
+                running_cancellation,
+            },
+        ))
+    }
+
+    async fn finish_session_cancel_resolution(
+        &self,
+        mut prepared: PendingSessionCancelResolution,
+        reason: String,
+    ) -> Result<SessionHandle> {
+        if let Some(running_cancellation) = prepared.running_cancellation.take() {
             running_cancellation.cancel();
         }
-        let mut events = record.events;
         self.persist_event(
-            &session_id,
-            &mut events,
+            &prepared.session_id,
+            &mut prepared.events,
             ExecutionEvent::SessionCancelled {
                 reason: reason.clone(),
             },
         )
         .await?;
         let final_output = format!("session cancelled: {reason}");
-        let snapshot_seq = events.len() as u64 + 1;
+        let snapshot_seq = prepared.events.len() as u64 + 1;
         self.session_store
             .snapshot(&SessionSnapshot {
-                session_id: session_id.clone(),
-                task_id: task_id.clone(),
+                session_id: prepared.session_id.clone(),
+                task_id: prepared.task_id.clone(),
                 seq: snapshot_seq,
-                turns_completed: snapshot.map_or(0, |snapshot| snapshot.turns_completed),
-                last_compaction_seq: snapshot.and_then(|snapshot| snapshot.last_compaction_seq),
+                turns_completed: prepared.turns_completed,
+                last_compaction_seq: prepared.last_compaction_seq,
                 state: ExecutionState::Cancelled,
                 final_output: Some(final_output.clone()),
                 pending_approval: None,
@@ -7440,13 +7474,33 @@ impl AgentRuntime {
             })
             .await?;
         let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
-        self.session_store.append(&session_id, &snapshotted).await?;
+        self.session_store
+            .append(&prepared.session_id, &snapshotted)
+            .await?;
         Ok(SessionHandle {
-            session_id,
-            task_id,
+            session_id: prepared.session_id,
+            task_id: prepared.task_id,
             final_output,
             state: ExecutionState::Cancelled,
         })
+    }
+
+    async fn run_session_cancel_resolution(
+        &self,
+        session_id: SessionId,
+        reason: String,
+        expected_generation: Option<u64>,
+    ) -> Result<SessionHandle> {
+        match self
+            .prepare_session_cancel_resolution(session_id, expected_generation)
+            .await?
+        {
+            PreparedSessionCancelResolution::AlreadyCancelled(handle) => Ok(handle),
+            PreparedSessionCancelResolution::Pending(prepared) => {
+                self.finish_session_cancel_resolution(prepared, reason)
+                    .await
+            }
+        }
     }
 
     fn pending_tool_approval(record: &SessionRecord) -> Result<PendingToolApproval> {
@@ -8033,9 +8087,9 @@ mod tests {
         ActionProvider, BrainRegistry, KnowledgeProvider, ModelProvider, NullBrainProvider,
     };
     use xagents_core::{
-        ControlRequestKind, ControlRequestResolutionSummary, ControlRequestState, ExecutionState,
-        PlanControlKindHistoryEntry, PlanControlMetadata, ResumedAppendState, ToolPermissionLevel,
-        ToolSpec,
+        ControlRequestKind, ControlRequestRecord, ControlRequestResolutionSummary,
+        ControlRequestState, ExecutionState, PlanControlKindHistoryEntry, PlanControlMetadata,
+        ResumedAppendState, ToolPermissionLevel, ToolSpec,
     };
     use xagents_session::FileSessionStore;
     use xagents_tools::{BasicToolExecutor, ToolOutputStream};
@@ -8887,6 +8941,35 @@ mod tests {
         .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(4, 6)))
     }
 
+    async fn assert_session_cancel_control_request(
+        runtime: &AgentRuntime,
+        session_id: &SessionId,
+        expected_task_id: &TaskId,
+        expected_reason: &str,
+    ) -> ControlRequestRecord {
+        let control_request = runtime
+            .inspect_control_request(session_id)
+            .await
+            .expect("inspect control request")
+            .expect("session cancel control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::SessionCancel);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(control_request.target.session_id, *session_id);
+        assert_eq!(
+            control_request.target.task_id,
+            Some(expected_task_id.clone())
+        );
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Cancelled {
+                reason: Some(expected_reason.to_string()),
+            })
+        );
+
+        control_request
+    }
+
     async fn remove_request_id_from_latest_snapshot(
         dir: &tempfile::TempDir,
         session_id: &SessionId,
@@ -9126,6 +9209,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_session_and_interrupt_live_session_project_same_cancel_control_request() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        let cancelled_by_session = runtime
+            .cancel_session(cancelled_session_id.clone(), "session cancel".to_string())
+            .await
+            .expect("cancel live session by session id");
+        assert_eq!(cancelled_by_session.state, ExecutionState::Cancelled);
+        assert_session_cancel_control_request(
+            &runtime,
+            &cancelled_session_id,
+            &cancelled_by_session.task_id,
+            "session cancel",
+        )
+        .await;
+
+        let interrupted_session_id = SessionId::new();
+        let interrupted_task_id = TaskId::new();
+        let interrupted_lease =
+            runtime.register_live_session(&interrupted_session_id, &interrupted_task_id);
+        let interrupted_live = LiveSessionHandle {
+            session_id: interrupted_session_id.clone(),
+            task_id: interrupted_task_id,
+            generation: interrupted_lease.generation,
+        };
+        let interrupted = runtime
+            .interrupt_live_session(&interrupted_live, "live interrupt".to_string())
+            .await
+            .expect("interrupt live session");
+        assert_eq!(interrupted.state, ExecutionState::Cancelled);
+        assert_session_cancel_control_request(
+            &runtime,
+            &interrupted_session_id,
+            &interrupted.task_id,
+            "live interrupt",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn stale_live_handle_cannot_interrupt_new_generation_with_same_session_id() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -9162,6 +9289,57 @@ mod tests {
             .expect("current live handle can interrupt");
         assert_eq!(cancelled.state, ExecutionState::Cancelled);
         assert_eq!(cancelled.task_id, second_task_id);
+    }
+
+    #[tokio::test]
+    async fn stale_live_interrupt_leaves_control_request_observation_unchanged() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("stale-live-control-request".to_string());
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+        let stale_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: first_task_id,
+            generation: first_lease.generation,
+        };
+
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+        let current_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: second_task_id.clone(),
+            generation: second_lease.generation,
+        };
+
+        runtime
+            .interrupt_live_session(&current_handle, "current interrupt".to_string())
+            .await
+            .expect("cancel current live generation");
+        let before = assert_session_cancel_control_request(
+            &runtime,
+            &session_id,
+            &second_task_id,
+            "current interrupt",
+        )
+        .await;
+
+        let error = runtime
+            .interrupt_live_session(&stale_handle, "stale interrupt".to_string())
+            .await
+            .expect_err("stale live handle should not mutate control request");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt stale live session handle")
+        );
+
+        let after = runtime
+            .inspect_control_request(&session_id)
+            .await
+            .expect("inspect control request after stale interrupt")
+            .expect("session cancel control request after stale interrupt");
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -12101,6 +12279,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_interrupt_projects_same_cancel_control_request() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        let cancelled = runtime
+            .interrupt_attached_reconnect_session(&attached, "reconnect interrupt".to_string())
+            .await
+            .expect("interrupt reconnect owner");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+        assert_session_cancel_control_request(
+            &runtime,
+            &session_id,
+            &cancelled.task_id,
+            "reconnect interrupt",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn second_same_process_attach_reconnect_returns_explicit_ownership_conflict() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -12472,6 +12679,63 @@ mod tests {
         assert_eq!(cancelled.state, ExecutionState::Cancelled);
         assert_eq!(cancelled.task_id, second_task_id);
         assert_eq!(second_handle.live.generation, second_lease.generation);
+    }
+
+    #[tokio::test]
+    async fn stale_reconnect_interrupt_leaves_control_request_observation_unchanged() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first reconnect owner");
+        };
+        assert_eq!(first_handle.live.generation, first_lease.generation);
+
+        runtime.register_live_session(&session_id, &second_task_id);
+        let second = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("second attach");
+        let AttachReconnectAttemptResult::Attached(second_handle) = second else {
+            panic!("expected second reconnect owner");
+        };
+
+        runtime
+            .interrupt_attached_reconnect_session(&second_handle, "current generation".to_string())
+            .await
+            .expect("cancel current reconnect owner");
+        let before = assert_session_cancel_control_request(
+            &runtime,
+            &session_id,
+            &second_task_id,
+            "current generation",
+        )
+        .await;
+
+        let error = runtime
+            .interrupt_attached_reconnect_session(&first_handle, "older generation".to_string())
+            .await
+            .expect_err("stale reconnect owner should not mutate control request");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt with stale reconnect ownership claim")
+        );
+
+        let after = runtime
+            .inspect_control_request(&session_id)
+            .await
+            .expect("inspect control request after stale reconnect interrupt")
+            .expect("session cancel control request after stale reconnect interrupt");
+        assert_eq!(after, before);
     }
 
     #[tokio::test]
@@ -13672,6 +13936,57 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn second_cancel_via_session_id_reuses_existing_cancelled_result() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let live_lease = runtime.register_live_session(&session_id, &task_id);
+        let live_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id,
+            generation: live_lease.generation,
+        };
+        let first = runtime
+            .interrupt_live_session(&live_handle, "first interrupt".to_string())
+            .await
+            .expect("first cancel");
+        let after_first = runtime
+            .resume_session(&session_id)
+            .await
+            .expect("resume after first cancel");
+        let event_count_after_first = after_first.events.len();
+
+        let second = runtime
+            .cancel_session(session_id.clone(), "second interrupt".to_string())
+            .await
+            .expect("second cancel through session id");
+        let after_second = runtime
+            .resume_session(&session_id)
+            .await
+            .expect("resume after second cancel");
+
+        assert_eq!(second.state, ExecutionState::Cancelled);
+        assert_eq!(second.final_output, first.final_output);
+        assert_eq!(after_second.events.len(), event_count_after_first);
+        assert_eq!(
+            after_second
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::SessionCancelled { .. }))
+                .count(),
+            1
+        );
+        assert_session_cancel_control_request(
+            &runtime,
+            &session_id,
+            &first.task_id,
+            "first interrupt",
+        )
+        .await;
     }
 
     #[tokio::test]
