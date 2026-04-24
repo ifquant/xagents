@@ -4118,8 +4118,24 @@ impl AgentRuntime {
 
     #[instrument(skip(self, profile))]
     pub async fn start_task(&self, input: String, profile: AgentProfile) -> Result<SessionHandle> {
+        let session_id = self.allocate_session_id();
+        self.start_task_with_session_id(session_id, input, profile)
+            .await
+    }
+
+    #[must_use]
+    pub fn allocate_session_id(&self) -> SessionId {
+        SessionId::new()
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn start_task_with_session_id(
+        &self,
+        session_id: SessionId,
+        input: String,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
         self.validate_execution_profile(&profile)?;
-        let session_id = SessionId::new();
         let task_id = TaskId::new();
         self.run_session(
             session_id,
@@ -7436,6 +7452,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_task_with_session_id_preserves_explicit_session_identity() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("explicit-session".to_string());
+
+        let handle = runtime
+            .start_task_with_session_id(
+                session_id.clone(),
+                "shell:printf 'explicit session\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.session_id, session_id);
+        assert_eq!(handle.state, ExecutionState::Completed);
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert_eq!(resumed.session_id, session_id);
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionStarted { session_id: started_session_id, .. }
+                if *started_session_id == session_id
+        )));
+    }
+
+    #[tokio::test]
     async fn streaming_tool_stdout_chunks_are_persisted_before_completion() {
         let dir = tempdir().expect("tempdir");
         let runtime = AgentRuntime::new(
@@ -7813,23 +7856,16 @@ mod tests {
         let marker = dir.path().join("first-turn-live-cancel-marker");
         let runtime = Arc::new(runtime_for(&dir));
         let session_id = SessionId::new();
-        let task_id = TaskId::new();
         let running_session_id = session_id.clone();
-        let running_task_id = task_id.clone();
 
         let runtime_for_run = Arc::clone(&runtime);
         let running = tokio::spawn(async move {
             runtime_for_run
-                .run_session(
+                .start_task_with_session_id(
                     running_session_id,
-                    running_task_id,
                     "shell:printf 'started\\n'; sleep 1; printf done > first-turn-live-cancel-marker"
                         .to_string(),
                     shell_auto_approved_profile(),
-                    Vec::new(),
-                    None,
-                    0,
-                    None,
                 )
                 .await
         });

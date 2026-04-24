@@ -123,11 +123,13 @@ cargo run -p xagents-cli -- run "search:needle:."
 cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
 ```
 
-跑一个最小多轮示例：
+如果需要在首轮执行开始前就固定 session identity，可以显式传入 `--session-id`：
 
 ```bash
-cargo run -p xagents-cli -- run --profile coding-default "search:needle:."
+cargo run -p xagents-cli -- run --session-id my-session --profile coding-default "search:needle:."
 ```
+
+默认 `run` 仍然会自动分配新的 `session_id`；只有当你需要在首轮执行期间预先持有这个 id，用它驱动外部 `cancel` 或后续控制流时，才需要显式传入。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 

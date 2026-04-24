@@ -37,6 +37,8 @@ struct Cli {
 enum Commands {
     /// Run a new task.
     Run {
+        #[arg(long)]
+        session_id: Option<String>,
         #[arg(long, default_value = "coding-default")]
         profile: String,
         input: String,
@@ -463,10 +465,21 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Run { profile, input } => {
+        Commands::Run {
+            session_id,
+            profile,
+            input,
+        } => {
             let profile = load_profile(&cli.profiles_dir, &profile)?;
             let runtime = build_runtime_for_profile(&cli.state_dir, &profile)?;
-            let handle = runtime.start_task(input, profile).await?;
+            let handle = match session_id {
+                Some(session_id) => {
+                    runtime
+                        .start_task_with_session_id(SessionId(session_id), input, profile)
+                        .await?
+                }
+                None => runtime.start_task(input, profile).await?,
+            };
             for line in
                 session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
             {
@@ -2105,6 +2118,33 @@ mod tests {
     }
 
     #[test]
+    fn run_command_accepts_explicit_session_id() {
+        let cli = Cli::try_parse_from([
+            "xagents-cli",
+            "run",
+            "--session-id",
+            "session-1",
+            "--profile",
+            "coding-default",
+            "shell:printf 'hi\\n'",
+        ])
+        .expect("parse run command");
+
+        match cli.command {
+            Commands::Run {
+                session_id,
+                profile,
+                input,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("session-1"));
+                assert_eq!(profile, "coding-default");
+                assert_eq!(input, "shell:printf 'hi\\n'");
+            }
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
     fn trace_list_session_header_output_lines_are_stable() {
         assert_eq!(
             trace_list_session_header_lines(&SessionId("session-1".to_string())),
@@ -2460,6 +2500,20 @@ mod tests {
         assert!(help.contains("approve"));
         assert!(help.contains("deny"));
         assert!(help.contains("pending tool call"));
+    }
+
+    #[test]
+    fn cli_help_describes_explicit_run_session_id() {
+        let mut help = Vec::new();
+        Commands::augment_subcommands(clap::Command::new("xagents-cli"))
+            .find_subcommand_mut("run")
+            .expect("run subcommand")
+            .write_long_help(&mut help)
+            .unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("--session-id"));
+        assert!(help.contains("Run a new task"));
     }
 
     #[test]

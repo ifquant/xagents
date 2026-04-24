@@ -366,6 +366,29 @@ cargo fmt --check
 - 操作者不再需要直接翻 JSONL 才能继续 pending approval 或取消 session。
 - 本阶段只公开已有 runtime/session 能力，不引入 live handle、attach/reconnect 或新的 control protocol。
 
+### Phase 22: Explicit Runtime Session Identity
+
+- [x] 给 runtime 增加显式 session identity 入口：允许调用方先拿到 `session_id`，再用它启动首轮 task。
+- [x] 保持默认 `start_task(...)` 语义不变，只把“显式 session id”做成附加 public API。
+- [x] 补 runtime 回归测试，证明显式 session id 会写入真实事件流，并且首轮 live cancel 可通过 public API 触发。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- 首轮 public session identity 不再只能依赖内部 `run_session(...)` 测试入口。
+- 这一步仍然不引入 public live handle；只是把首轮 session id 变成可外部持有的一等输入。
+
+### Phase 23: CLI Explicit Run Session Id
+
+- [x] 给 CLI `run` 增加可选 `--session-id`，把 Phase 22 的 runtime API 暴露给操作面。
+- [x] 补 CLI 单测和 README 示例，说明默认仍自动分配 session id，只有需要外部控制时才显式传入。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- 外部调用者如果要在首轮执行期间预先掌握 session identity，不需要再改库调用代码或走内部测试 helper。
+- 本阶段仍不扩 attach/reconnect/live handle；只公开显式 identity。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：
