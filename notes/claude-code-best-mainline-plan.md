@@ -426,6 +426,7 @@ cargo fmt --check
 - [x] 再补 typed resolution inspection，显式回答一个 `PendingToolApprovalHandle` 当前是否仍然可解析、已经 cancelled、已经不再 waiting，还是 call id 已 stale。
 - [x] 为 pending approval 边界补独立 `request_id`：runtime 进入 waiting 时 mint，snapshot / resume / inspection handle 全链路保留并显式暴露；但这一步只增加 request identity visibility，还不把 resolver admission 切到 `request_id`。
 - [x] 把 `PendingToolApprovalHandle` admission 切到 request-id-first：当前 waiting boundary 和 inspected handle 都有 `request_id` 时优先比较 `request_id`，否则回退到 `call.id` 兼容 legacy snapshot / event-only pending approval；薄 resolve helper 与 resolution inspection 共用同一 matcher。
+- [x] 在不改变旧 `approve_pending_tool_call(...)` / `deny_pending_tool_call(...)` 语义的前提下，再补 request-id-native raw runtime approve / deny：新 API 直接按 `session_id + request_id` resolve 当前 waiting boundary，并对 cancelled、not waiting、stale request_id、legacy `request_id = None` 做显式分支；旧 `call.id` API 保留为兼容路径。
 - [x] 同步 README 和中文教程，明确这一步仍然只是 same-process runtime attach admission visibility，不是 CLI attach/reconnect，也不是 bridge protocol。
 
 完成标准：
@@ -437,6 +438,7 @@ cargo fmt --check
 - runtime 调用方还能在真正 resolve 前，typed 地确认这个 handle 当前是否仍然可解析。
 - runtime 调用方还能看到稳定的 pending approval `request_id`，并确认它能跨 waiting snapshot / resume 保留下来。
 - runtime 调用方还能依赖 `request_id` 作为 pending approval handle 的主 admission 键，同时保持 legacy snapshot / event-only 的 `call.id` fallback。
+- runtime 调用方还能直接使用 `session_id + request_id` 的 raw approve / deny 入口，不必先拿 handle 再回退到 `call.id`；但 legacy snapshot / event-only pending approval 仍明确要求走旧 `call.id` 兼容路径。
 - 这一步不引入 CLI live control、跨进程 attach/reconnect、bridge/remote reconnect 协议。
 
 后续 deferred：

@@ -97,10 +97,11 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 - pending approval handle 现在已经携带独立 `request_id`，并会在 runtime -> session -> resume 链路里持久化保留
 - pending approval handle admission 现在已经优先使用 `request_id`，只有 legacy snapshot / event-only pending approval 才回退到 `call.id`
 - pending approval resolution inspection 和薄 resolve helper 现在都遵循同一条 admission 规则：`request_id` 优先，`call.id` 兜底
+- raw runtime approve / deny 现在也提供了 `session_id + request_id` 原生入口；如果当前 waiting boundary 没有 `request_id`，新的 request-id API 会显式拒绝，并要求兼容调用方继续走旧的 `session_id + call.id` 路径
 - 还没有做跨进程 live bridge protocol
 - 还没有新增 CLI live control 命令面
 
-也就是说，新的 live control 目前仍然只是库 API：可以在同一进程里检查当前 live attach admission，也可以检查并拿到带 `request_id` 的 persisted approval boundary handle，还可以检查这个 handle 当前是否仍可解析；但这不是 CLI attach/reconnect，也不是 bridge/remote reconnect 承诺。
+也就是说，新的 live control 目前仍然只是库 API：可以在同一进程里检查当前 live attach admission，也可以检查并拿到带 `request_id` 的 persisted approval boundary handle，还可以检查这个 handle 当前是否仍可解析，或者直接用 `session_id + request_id` 调用新的 raw approve / deny API；但这不是 CLI attach/reconnect，也不是 bridge/remote reconnect 承诺。
 
 ## 仓库结构
 
@@ -180,7 +181,7 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 默认 `run` 仍然会自动分配新的 `session_id`；只有当你需要在首轮执行期间预先持有这个 id，用它驱动外部 `cancel` 或后续控制流时，才需要显式传入。
 同一个显式 `session_id` 不能重复 `run`：如果这个 id 已经 live，或者已经有持久化历史，runtime 会直接拒绝，避免把两个首轮执行混进同一个 session。已有 session 的唯一复用入口仍然是 `continue <session-id> ...`。
 
-如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，也可以先通过 runtime 的 typed attach admission API 检查当前 live entry 是 attachable、cancelled、terminalizing 还是根本不 live，再决定是否调用便利的 `attach_live_session(...)` 拿回当前 handle。如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经是 pending approval handle admission 的首选键，只有 legacy snapshot / event-only pending approval 才回退到 `call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
+如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，也可以先通过 runtime 的 typed attach admission API 检查当前 live entry 是 attachable、cancelled、terminalizing 还是根本不 live，再决定是否调用便利的 `attach_live_session(...)` 拿回当前 handle。如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 或新的 `session_id + request_id` raw API 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经是 pending approval handle admission 的首选键，也是新的 raw runtime control surface 的首选键；只有 legacy snapshot / event-only pending approval 才回退到 `call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 
