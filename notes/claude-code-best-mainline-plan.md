@@ -415,17 +415,24 @@ cargo fmt --check
 - live cancel / interrupt 已具备 generation ownership fence，不会出现旧 handle 误杀新 generation 的并发问题。
 - 本阶段仍然不引入 attach/reconnect、跨进程 live bridge protocol 或新的 CLI live control 命令。
 
-### Phase 26: Live Attach / Reconnect And CLI Control Plane
+### Phase 26: Same-Process Live Attach Lookup
 
-- [ ] 设计 live session attach / reconnect 语义，明确跨调用方重新拿回 live ownership 时的 admission、冲突和可见性边界。
-- [ ] 只有在 attach / reconnect 语义固定后，才设计新的 CLI live control 命令或桥接协议；不要让 CLI 直接持有临时 runtime 句柄语义。
-- [ ] 如果需要跨进程或远端控制，再单独定义 live bridge protocol，而不是把本地 in-process handle 直接外泄成协议承诺。
-- [ ] 补对应 runtime / CLI / 文档测试与教程。
+- [x] 先落最小 safe slice：runtime 提供 same-process `attach_live_session(...)` lookup，只按 `session_id` 重新拿回当前 attachable 的 `LiveSessionHandle`。
+- [x] attach lookup 只对当前 generation 生效；terminalizing 或 cancelled live entry 不可附着。
+- [x] attached handle 继续复用已有 generation fence；旧 generation attach handle 不得中断新 generation。
+- [x] 同步 README 和中文教程，明确这一步仍然只是 same-process runtime API，不是 CLI attach/reconnect，也不是 bridge protocol。
 
 完成标准：
 
-- attach/reconnect、CLI live control、bridge protocol 必须作为独立控制面来设计，而不是隐式复用本地 in-process handle。
-- 在这一步真正开始前，README / 教程都应继续把它们标为 deferred，而不是暗示已经可用。
+- runtime 调用方在同一进程里，如果只剩 `session_id`，可以重新 lookup 当前可附着的 live handle。
+- 这一步不引入 CLI live control、跨进程 attach/reconnect、bridge/remote reconnect 协议。
+
+后续 deferred：
+
+- [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突和可见性边界。
+- [ ] 只有在 attach / reconnect 语义固定后，才设计新的 CLI live control 命令或桥接协议；不要让 CLI 直接持有临时 runtime 句柄语义。
+- [ ] 如果需要跨进程或远端控制，再单独定义 live bridge protocol，而不是把本地 in-process handle 直接外泄成协议承诺。
+- [ ] 补对应的控制面测试与教程。
 
 ## 冻结规则
 

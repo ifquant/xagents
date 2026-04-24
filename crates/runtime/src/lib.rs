@@ -947,6 +947,18 @@ impl AgentRuntime {
             .cloned()
     }
 
+    fn attachable_live_session_handle(&self, session_id: &SessionId) -> Option<LiveSessionHandle> {
+        let live = self.live_session_state(session_id)?;
+        if live.cancelled || live.terminalizing {
+            return None;
+        }
+        Some(LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: live.task_id,
+            generation: live.generation,
+        })
+    }
+
     fn live_session_cancelled_handle(
         &self,
         session_id: &SessionId,
@@ -6133,6 +6145,11 @@ impl AgentRuntime {
         Ok(record.resumed_context())
     }
 
+    #[must_use]
+    pub fn attach_live_session(&self, session_id: &SessionId) -> Option<LiveSessionHandle> {
+        self.attachable_live_session_handle(session_id)
+    }
+
     fn cancelled_handle(&self, session_id: SessionId, task_id: TaskId) -> SessionHandle {
         SessionHandle {
             session_id,
@@ -7816,6 +7833,119 @@ mod tests {
             .interrupt_live_session(&current_handle, "user interrupt".to_string())
             .await
             .expect("current live handle can interrupt");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(cancelled.task_id, second_task_id);
+    }
+
+    #[test]
+    fn attach_live_session_returns_current_generation_handle_for_live_run() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let handle = runtime
+            .attach_live_session(&session_id)
+            .expect("attachable live handle");
+
+        assert_eq!(handle.session_id, session_id);
+        assert_eq!(handle.task_id, task_id);
+        assert_eq!(handle.generation, lease.generation);
+    }
+
+    #[test]
+    fn attach_live_session_returns_none_for_terminalizing_or_cancelled_entries() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        assert!(
+            runtime
+                .attach_live_session(&terminalizing_session_id)
+                .is_none(),
+            "terminalizing live entry must not be attachable"
+        );
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        runtime
+            .cancel_live_session(&cancelled_session_id)
+            .expect("cancelled live session");
+        assert!(
+            runtime.attach_live_session(&cancelled_session_id).is_none(),
+            "cancelled live entry must not be attachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_live_handle_can_interrupt_current_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+
+        let started = runtime
+            .start_task_live(
+                "shell:sleep 1".to_string(),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        let attached = runtime
+            .attach_live_session(&started.live.session_id)
+            .expect("attach current generation");
+
+        assert_eq!(attached.generation, started.live.generation);
+        assert_eq!(attached.task_id, started.live.task_id);
+
+        let cancelled = runtime
+            .interrupt_live_session(&attached, "attached interrupt".to_string())
+            .await
+            .expect("interrupt attached live handle");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn previous_attached_live_handle_becomes_stale_after_newer_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+
+        runtime.register_live_session(&session_id, &first_task_id);
+        let first_attached = runtime
+            .attach_live_session(&session_id)
+            .expect("attach first generation");
+
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+        let second_attached = runtime
+            .attach_live_session(&session_id)
+            .expect("attach second generation");
+
+        let error = runtime
+            .interrupt_live_session(&first_attached, "stale interrupt".to_string())
+            .await
+            .expect_err("stale attached handle should not interrupt newer generation");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt stale live session handle")
+        );
+
+        assert_eq!(second_attached.task_id, second_task_id);
+        assert_eq!(second_attached.generation, second_lease.generation);
+        let cancelled = runtime
+            .interrupt_live_session(&second_attached, "current interrupt".to_string())
+            .await
+            .expect("current attached handle interrupts current generation");
         assert_eq!(cancelled.state, ExecutionState::Cancelled);
         assert_eq!(cancelled.task_id, second_task_id);
     }
