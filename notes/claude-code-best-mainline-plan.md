@@ -537,6 +537,98 @@ cargo fmt --check
 - 该 inspection 仍然复用既有 runtime boundary 优先级，不把 blocked states 压扁成 ownership conflict。
 - 这一步只补 visibility，不新增 claim transfer、takeover、CLI reconnect 或跨进程语义。
 
+## Gap-Driven 并行执行重排
+
+基于 `claude-code-best-gap-list.md` 和 `claude-code-best-reaudit-plan.md`，当前主线已经不再是继续深挖 same-process reconnect 小 patch，而是进入三条更大的缺口：
+
+1. 命令系统抽象仍停在 process-level CLI subcommands。
+2. control plane 仍停在 same-process runtime surface，没有独立 request lifecycle。
+3. richer orchestration 仍缺统一 stop/control hook 插入点。
+
+后续执行按三包拆分，而不是单线程继续补 runtime 边角：
+
+- `Package A`: Command Abstraction Foundation
+- `Package B`: Control Request Foundation
+- `Package C`: Stop / Orchestration Hook Foundation
+
+并发规则：
+
+- `Package A` 拥有 command contract、registry、CLI routing adapter；不碰 remote/control request 持久化。
+- `Package B` 拥有 control request typed contract、runtime/session persistence、request inspection；不碰 command registry。
+- `Package C` 拥有 runtime orchestration hook insertion 和 tool/query stop lifecycle；不新增 transport/CLI 命令。
+- `Package A` 与 `Package B` 可以并发。
+- `Package C` 只在 `Package A` 的 command runtime insertion point 和 `Package B` 的 control request skeleton 稳定后开始主实现。
+- `protocol/schema`、query aggregate、CLI 表层帮助文本只做被动配套，不单独起线。
+
+### Phase 33: Command Abstraction Foundation
+
+- [ ] 在 `core` 定义最小 command contract：命令种类、调用上下文、执行结果、availability / immediate / user-invocable 这类一等元数据。
+- [ ] 保持现有 clap subcommands 可用；本阶段不追 slash/UI 兼容，只增加 runtime-first command 中间层。
+- [ ] 在 `runtime` 引入最小 command registry / dispatch surface，让命令不再只能作为进程级子命令存在。
+- [ ] 先落一个 built-in runtime command 竖切片，证明 command contract 能进入运行时而不是停在 schema/doc。
+- [ ] 补 `core` / `runtime` targeted tests。
+- [ ] 同步 README、本文 checklist 和中文教程。
+
+完成标准：
+
+- `xagents` 具备“command as runtime node”的第一层抽象，而不是只有 clap subcommand。
+- 现有 CLI 仍然能跑；没有为了引入 command abstraction 强行重写入口。
+- 本阶段不做 remote command filtering、skills/plugin loader、UI 命令选择器。
+
+建议验证：
+
+```bash
+cargo test -p xagents-core --lib
+cargo test -p xagents-runtime --lib
+cargo fmt --check
+```
+
+### Phase 34: Control Request Foundation
+
+- [ ] 在 `core` 定义独立 control request contract：request id、request kind、request state、resolution summary。
+- [ ] 把 pending approval 从“特例 handle + request_id”推进成更通用的 control request skeleton；先覆盖 approval / deny / cancel 这一类现有边界。
+- [ ] 在 `runtime` / `session` 让 control request 进入 snapshot / replay / inspection，而不是只活在即时 helper 和 live handle 上。
+- [ ] 保持现有 same-process API 可用；本阶段不承诺 websocket/bridge/remote transport。
+- [ ] 补 `core` / `runtime` / `session` targeted tests。
+- [ ] 同步 README、本文 checklist 和中文教程。
+
+完成标准：
+
+- `xagents` 拥有独立于具体 transport 的 control request typed lifecycle。
+- pending approval `request_id` 不再只是局部 admission 键，而是进入统一 control request 基础设施。
+- 本阶段不做 remote session manager、不做 CLI protocol、不做 viewer/controller 分离。
+
+建议验证：
+
+```bash
+cargo test -p xagents-core --lib
+cargo test -p xagents-runtime --lib
+cargo test -p xagents-session --lib
+cargo fmt --check
+```
+
+### Phase 35: Stop / Orchestration Hook Foundation
+
+- [ ] 对照 `claude-code-best` 的 `query.ts` / `stopHooks.ts` / `toolOrchestration.ts`，在 `runtime` 内补统一 stop/control hook 插入点。
+- [ ] 让 command dispatch、control request、tool orchestration 都能挂在同一组 runtime turn boundary 上，而不是各自走 helper。
+- [ ] 至少补一个可测试的 post-turn / stop hook 竖切片，证明 richer orchestration 有统一落点。
+- [ ] 保持现有 planner/tool/session 主链语义稳定，不把 hook 基础设施直接做成一大套 automation 系统。
+- [ ] 补 runtime targeted tests。
+- [ ] 同步 README、本文 checklist 和中文教程。
+
+完成标准：
+
+- `xagents` 有了可以承接 richer orchestration 的统一 runtime hook 边界。
+- 后续 stop hooks、post-turn automation、command queue 都有稳定插入点。
+- 本阶段不做完整 TUI/REPL，不做自动后台工作全量复刻。
+
+建议验证：
+
+```bash
+cargo test -p xagents-runtime --lib
+cargo fmt --check
+```
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：
