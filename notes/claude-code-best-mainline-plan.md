@@ -616,12 +616,12 @@ cargo fmt --check
 
 ### Phase 35: Stop / Orchestration Hook Foundation
 
-- [ ] 对照 `claude-code-best` 的 `query.ts` / `stopHooks.ts` / `toolOrchestration.ts`，在 `runtime` 内补统一 stop/control hook 插入点。
+- [x] 第一刀先在 `runtime` 内补一个最小可用的 `post_turn` hook seam：no-op 实现、builder 注入、runtime-local context、`Continue` / `StopAfterTurn` 决策。
 - [ ] 让 command dispatch、control request、tool orchestration 都能挂在同一组 runtime turn boundary 上，而不是各自走 helper。
-- [ ] 至少补一个可测试的 post-turn / stop hook 竖切片，证明 richer orchestration 有统一落点。
-- [ ] 保持现有 planner/tool/session 主链语义稳定，不把 hook 基础设施直接做成一大套 automation 系统。
-- [ ] 补 runtime targeted tests。
-- [ ] 同步 README、本文 checklist 和中文教程。
+- [x] 至少补一个可测试的 post-turn / stop hook 竖切片，证明 richer orchestration 有统一落点。
+- [x] 第一刀保持 runtime-only 和窄边界：no-op hook 下 planner/tool/session 语义不变，不引入通用 automation framework。
+- [x] 补 runtime targeted tests：覆盖 no-op、worker tool turn stop、hook context。
+- [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
 

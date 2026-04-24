@@ -553,6 +553,32 @@ pub struct CompactionPlan {
     pub memory_packet: SessionMemoryPacket,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostTurnHookDecision {
+    Continue,
+    StopAfterTurn,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostTurnToolIdentity {
+    pub call_id: ToolCallId,
+    pub tool_name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostTurnHookContext {
+    pub actor: AgentRole,
+    pub turn_index: u32,
+    pub outcome: String,
+    pub continue_to_next: bool,
+    pub tool: Option<PostTurnToolIdentity>,
+}
+
+#[async_trait]
+pub trait PostTurnHook: Send + Sync {
+    async fn after_turn(&self, context: &PostTurnHookContext) -> Result<PostTurnHookDecision>;
+}
+
 #[async_trait]
 pub trait PlannerRouter: Send + Sync {
     async fn route_request(
@@ -577,6 +603,9 @@ pub struct DisabledPlannerRouter;
 
 #[derive(Default)]
 pub struct ModelBackedPlannerRouter;
+
+#[derive(Default)]
+pub struct NoopPostTurnHook;
 
 #[derive(Clone, Default)]
 pub struct PlannerRouterRegistry {
@@ -659,6 +688,13 @@ impl CompactionHook for NoopCompactionHook {
         _final_output: &str,
     ) -> Result<Option<CompactionPlan>> {
         Ok(None)
+    }
+}
+
+#[async_trait]
+impl PostTurnHook for NoopPostTurnHook {
+    async fn after_turn(&self, _context: &PostTurnHookContext) -> Result<PostTurnHookDecision> {
+        Ok(PostTurnHookDecision::Continue)
     }
 }
 
@@ -991,6 +1027,7 @@ pub struct AgentRuntime {
     tool_executor: Arc<dyn ToolExecutor>,
     permission_gate: Arc<dyn PermissionGate>,
     compaction_hook: Arc<dyn CompactionHook>,
+    post_turn_hook: Arc<dyn PostTurnHook>,
     planner_router: Arc<dyn PlannerRouter>,
     brain_registry: BrainRegistry,
     working_dir: PathBuf,
@@ -1113,6 +1150,7 @@ impl AgentRuntime {
             tool_executor,
             permission_gate,
             compaction_hook: Arc::new(NoopCompactionHook),
+            post_turn_hook: Arc::new(NoopPostTurnHook),
             planner_router: Arc::new(HeuristicPlannerRouter),
             brain_registry: BrainRegistry::with_builtins(),
             working_dir: working_dir.into(),
@@ -1129,6 +1167,12 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_compaction_hook(mut self, compaction_hook: Arc<dyn CompactionHook>) -> Self {
         self.compaction_hook = compaction_hook;
+        self
+    }
+
+    #[must_use]
+    pub fn with_post_turn_hook(mut self, post_turn_hook: Arc<dyn PostTurnHook>) -> Self {
+        self.post_turn_hook = post_turn_hook;
         self
     }
 
@@ -1608,6 +1652,33 @@ impl AgentRuntime {
         self.session_store.append(session_id, &event).await?;
         events.push(event);
         Ok(next_state)
+    }
+
+    async fn record_turn_completed(
+        &self,
+        session_id: &SessionId,
+        events: &mut Vec<ExecutionEvent>,
+        context: PostTurnHookContext,
+    ) -> Result<PostTurnHookDecision> {
+        self.persist_event(
+            session_id,
+            events,
+            ExecutionEvent::TurnCompleted {
+                turn_index: context.turn_index,
+                actor: context.actor.clone(),
+                outcome: context.outcome.clone(),
+                continue_to_next: context.continue_to_next,
+            },
+        )
+        .await?;
+        self.post_turn_hook.after_turn(&context).await
+    }
+
+    fn post_turn_tool_identity(tool_call: &ToolCall) -> PostTurnToolIdentity {
+        PostTurnToolIdentity {
+            call_id: tool_call.id.clone(),
+            tool_name: tool_call.tool_name.clone(),
+        }
     }
 
     fn planner_observation_from_coordinator(
@@ -5294,17 +5365,19 @@ impl AgentRuntime {
                                 "planner budget exhausted before recovery planning".to_string();
                         }
                     }
-                    self.persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::TurnCompleted {
-                            turn_index,
-                            actor: AgentRole::Coordinator,
-                            outcome: "planned".to_string(),
-                            continue_to_next,
-                        },
-                    )
-                    .await?;
+                    let post_turn_decision = self
+                        .record_turn_completed(
+                            &session_id,
+                            &mut events,
+                            PostTurnHookContext {
+                                actor: AgentRole::Coordinator,
+                                turn_index,
+                                outcome: "planned".to_string(),
+                                continue_to_next,
+                                tool: None,
+                            },
+                        )
+                        .await?;
                     turns_completed += 1;
                     let _ = self
                         .try_compaction_checkpoint(
@@ -5317,6 +5390,9 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
+                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                        break;
+                    }
                     continue;
                 }
                 PlannedTurn::PreparedCoordinator {
@@ -5360,17 +5436,19 @@ impl AgentRuntime {
                         true,
                     )
                     .await?;
-                    self.persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::TurnCompleted {
-                            turn_index,
-                            actor: AgentRole::Coordinator,
-                            outcome: "planned".to_string(),
-                            continue_to_next: true,
-                        },
-                    )
-                    .await?;
+                    let post_turn_decision = self
+                        .record_turn_completed(
+                            &session_id,
+                            &mut events,
+                            PostTurnHookContext {
+                                actor: AgentRole::Coordinator,
+                                turn_index,
+                                outcome: "planned".to_string(),
+                                continue_to_next: true,
+                                tool: None,
+                            },
+                        )
+                        .await?;
                     turns_completed += 1;
                     let _ = self
                         .try_compaction_checkpoint(
@@ -5383,6 +5461,9 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
+                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                        break;
+                    }
                     continue;
                 }
                 PlannedTurn::Critic { prompt, task_step } => {
@@ -5443,17 +5524,19 @@ impl AgentRuntime {
                         )
                         .await;
                     let should_continue = prepared_turn.is_some();
-                    self.persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::TurnCompleted {
-                            turn_index,
-                            actor: AgentRole::Critic,
-                            outcome: "critic_review".to_string(),
-                            continue_to_next: should_continue,
-                        },
-                    )
-                    .await?;
+                    let post_turn_decision = self
+                        .record_turn_completed(
+                            &session_id,
+                            &mut events,
+                            PostTurnHookContext {
+                                actor: AgentRole::Critic,
+                                turn_index,
+                                outcome: "critic_review".to_string(),
+                                continue_to_next: should_continue,
+                                tool: None,
+                            },
+                        )
+                        .await?;
                     final_output = if final_output.is_empty() {
                         critique
                     } else {
@@ -5474,6 +5557,9 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
+                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                        break;
+                    }
                     continue;
                 }
                 PlannedTurn::Worker { .. } => {}
@@ -5595,17 +5681,19 @@ impl AgentRuntime {
                     )
                     .await?;
                 final_output = status_reply;
-                self.persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::TurnCompleted {
-                        turn_index,
-                        actor: AgentRole::Worker,
-                        outcome: "memory_status".to_string(),
-                        continue_to_next: false,
-                    },
-                )
-                .await?;
+                let post_turn_decision = self
+                    .record_turn_completed(
+                        &session_id,
+                        &mut events,
+                        PostTurnHookContext {
+                            actor: AgentRole::Worker,
+                            turn_index,
+                            outcome: "memory_status".to_string(),
+                            continue_to_next: false,
+                            tool: None,
+                        },
+                    )
+                    .await?;
                 turns_completed += 1;
                 let _ = self
                     .try_compaction_checkpoint(
@@ -5618,6 +5706,9 @@ impl AgentRuntime {
                         &mut last_compaction_seq,
                     )
                     .await;
+                if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                    break;
+                }
                 continue;
             }
             let parsed_tool_call = self.parse_tool_call(&worker_prompt, worker_id.clone());
@@ -6044,21 +6135,23 @@ impl AgentRuntime {
                         should_continue = true;
                     }
                 }
-                self.persist_event(
-                    &session_id,
-                    &mut events,
-                    ExecutionEvent::TurnCompleted {
-                        turn_index,
-                        actor: AgentRole::Worker,
-                        outcome: if failed {
-                            "brain_failed".to_string()
-                        } else {
-                            "brain_completed".to_string()
+                let post_turn_decision = self
+                    .record_turn_completed(
+                        &session_id,
+                        &mut events,
+                        PostTurnHookContext {
+                            actor: AgentRole::Worker,
+                            turn_index,
+                            outcome: if failed {
+                                "brain_failed".to_string()
+                            } else {
+                                "brain_completed".to_string()
+                            },
+                            continue_to_next: should_continue,
+                            tool: None,
                         },
-                        continue_to_next: should_continue,
-                    },
-                )
-                .await?;
+                    )
+                    .await?;
                 turns_completed += 1;
                 let _ = self
                     .try_compaction_checkpoint(
@@ -6071,6 +6164,9 @@ impl AgentRuntime {
                         &mut last_compaction_seq,
                     )
                     .await;
+                if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                    break;
+                }
                 if failed && !should_continue {
                     last_state = ExecutionState::Failed;
                     break;
@@ -6151,17 +6247,19 @@ impl AgentRuntime {
                         )
                         .await;
                     let continue_to_next = prepared_turn.is_some();
-                    self.persist_event(
-                        &session_id,
-                        &mut events,
-                        ExecutionEvent::TurnCompleted {
-                            turn_index,
-                            actor: AgentRole::Worker,
-                            outcome: "denied".to_string(),
-                            continue_to_next,
-                        },
-                    )
-                    .await?;
+                    let post_turn_decision = self
+                        .record_turn_completed(
+                            &session_id,
+                            &mut events,
+                            PostTurnHookContext {
+                                actor: AgentRole::Worker,
+                                turn_index,
+                                outcome: "denied".to_string(),
+                                continue_to_next,
+                                tool: Some(Self::post_turn_tool_identity(&tool_call)),
+                            },
+                        )
+                        .await?;
                     turns_completed += 1;
                     let _ = self
                         .try_compaction_checkpoint(
@@ -6174,6 +6272,9 @@ impl AgentRuntime {
                             &mut last_compaction_seq,
                         )
                         .await;
+                    if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                        break;
+                    }
                     if let Some(prepared_turn) = prepared_turn {
                         turn_queue.push_back(prepared_turn);
                         continue;
@@ -6552,21 +6653,23 @@ impl AgentRuntime {
                 }
             }
 
-            self.persist_event(
-                &session_id,
-                &mut events,
-                ExecutionEvent::TurnCompleted {
-                    turn_index,
-                    actor: AgentRole::Worker,
-                    outcome: if failed {
-                        "failed".to_string()
-                    } else {
-                        "completed".to_string()
+            let post_turn_decision = self
+                .record_turn_completed(
+                    &session_id,
+                    &mut events,
+                    PostTurnHookContext {
+                        actor: AgentRole::Worker,
+                        turn_index,
+                        outcome: if failed {
+                            "failed".to_string()
+                        } else {
+                            "completed".to_string()
+                        },
+                        continue_to_next: should_continue,
+                        tool: Some(Self::post_turn_tool_identity(&tool_call)),
                     },
-                    continue_to_next: should_continue,
-                },
-            )
-            .await?;
+                )
+                .await?;
             turns_completed += 1;
             let _ = self
                 .try_compaction_checkpoint(
@@ -6580,6 +6683,9 @@ impl AgentRuntime {
                 )
                 .await;
 
+            if matches!(post_turn_decision, PostTurnHookDecision::StopAfterTurn) {
+                break;
+            }
             if failed && !should_continue {
                 break;
             }
@@ -7625,17 +7731,19 @@ impl AgentRuntime {
         outcome: &'static str,
     ) -> Result<SessionHandle> {
         let turn_index = prepared.turn_index();
-        self.persist_event(
-            &prepared.session_id,
-            &mut prepared.events,
-            ExecutionEvent::TurnCompleted {
-                turn_index,
-                actor: AgentRole::Worker,
-                outcome: outcome.to_string(),
-                continue_to_next: false,
-            },
-        )
-        .await?;
+        let _ = self
+            .record_turn_completed(
+                &prepared.session_id,
+                &mut prepared.events,
+                PostTurnHookContext {
+                    actor: AgentRole::Worker,
+                    turn_index,
+                    outcome: outcome.to_string(),
+                    continue_to_next: false,
+                    tool: Some(Self::post_turn_tool_identity(&prepared.pending.call)),
+                },
+            )
+            .await?;
         prepared.turns_completed += 1;
         self.finalize_session(
             &prepared.session_id,
@@ -8208,11 +8316,48 @@ mod tests {
     struct TypedCriticReviewModelProvider;
     struct SlowCriticModelProvider;
     struct SlowPlannerRouter;
+    struct PostTurnToolStopRouter;
     struct DirectiveActionProvider;
     struct DirectiveKnowledgeProvider;
     struct StreamingChunksToolExecutor;
     struct FailingStreamingChunksToolExecutor;
     struct BufferedToolExecutor;
+    struct RecordingPostTurnHook {
+        contexts: Mutex<Vec<PostTurnHookContext>>,
+        stop_after_worker_tool_turn: bool,
+    }
+
+    impl RecordingPostTurnHook {
+        fn new(stop_after_worker_tool_turn: bool) -> Self {
+            Self {
+                contexts: Mutex::new(Vec::new()),
+                stop_after_worker_tool_turn,
+            }
+        }
+
+        fn snapshot(&self) -> Vec<PostTurnHookContext> {
+            self.contexts.lock().expect("hook contexts").clone()
+        }
+    }
+
+    #[async_trait]
+    impl PostTurnHook for RecordingPostTurnHook {
+        async fn after_turn(&self, context: &PostTurnHookContext) -> Result<PostTurnHookDecision> {
+            self.contexts
+                .lock()
+                .expect("hook contexts")
+                .push(context.clone());
+            if self.stop_after_worker_tool_turn
+                && context.actor == AgentRole::Worker
+                && context.continue_to_next
+                && context.tool.is_some()
+            {
+                Ok(PostTurnHookDecision::StopAfterTurn)
+            } else {
+                Ok(PostTurnHookDecision::Continue)
+            }
+        }
+    }
 
     fn install_matrix_observation_hook(
         session_id: &SessionId,
@@ -8929,6 +9074,43 @@ mod tests {
                 Some("shell:printf 'slow planner route\\n'".to_string()),
                 "slow planner route",
             ))
+        }
+    }
+
+    #[async_trait]
+    impl PlannerRouter for PostTurnToolStopRouter {
+        async fn route_request(
+            &self,
+            request: &str,
+            _planner_prompt: Option<&str>,
+            _profile: &AgentProfile,
+            _brains: Option<&BrainProviders>,
+        ) -> Option<PlanningArtifact> {
+            let packet = serde_json::from_str::<PlannerContextPacket>(request).ok();
+            let observation = packet.as_ref().map(|packet| &packet.observation);
+
+            if AgentRuntime::replan_original_request(request).as_deref()
+                == Some("shell:printf 'initial tool\\n'")
+                && matches!(
+                    observation,
+                    Some(PlannerObservation::ExternalResult(ExternalObservationRequest {
+                        kind,
+                        tool_name: Some(tool_name),
+                        result_summary,
+                        ..
+                    })) if kind == "tool"
+                        && tool_name == "shell"
+                        && result_summary.contains("initial tool")
+                )
+            {
+                Some(test_artifact(
+                    PlannedExecutionPath::Tool,
+                    Some("shell:printf 'follow-up tool\\n'".to_string()),
+                    "post-turn tool stop route",
+                ))
+            } else {
+                None
+            }
         }
     }
 
@@ -18562,6 +18744,131 @@ mod tests {
         assert!(error.to_string().contains(
             "permission allowlist contains tool `shell` that is not enabled in tool_allowlist"
         ));
+    }
+
+    #[tokio::test]
+    async fn noop_post_turn_hook_preserves_worker_follow_up_behavior() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir)
+            .with_planner_router(Arc::new(PostTurnToolStopRouter))
+            .with_post_turn_hook(Arc::new(NoopPostTurnHook));
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'initial tool\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "follow-up tool");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf 'follow-up tool\\n'"
+        )));
+    }
+
+    #[tokio::test]
+    async fn post_turn_hook_can_stop_after_completed_worker_tool_turn() {
+        let dir = tempdir().expect("tempdir");
+        let hook = Arc::new(RecordingPostTurnHook::new(true));
+        let runtime = runtime_for(&dir)
+            .with_planner_router(Arc::new(PostTurnToolStopRouter))
+            .with_post_turn_hook(hook.clone());
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'initial tool\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.final_output.trim(), "initial tool");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: true,
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf 'follow-up tool\\n'"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallRequested { call, .. }
+                if call.tool_name == "shell"
+                    && call.arguments.to_string().contains("follow-up tool")
+        )));
+    }
+
+    #[tokio::test]
+    async fn post_turn_hook_context_includes_worker_tool_metadata() {
+        let dir = tempdir().expect("tempdir");
+        let hook = Arc::new(RecordingPostTurnHook::new(false));
+        let runtime = runtime_for(&dir)
+            .with_planner_router(Arc::new(PostTurnToolStopRouter))
+            .with_post_turn_hook(hook.clone());
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'initial tool\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallRequested { call, .. } if call.tool_name == "shell"
+        )));
+        let contexts = hook.snapshot();
+        let worker_tool_context = contexts
+            .iter()
+            .find(|context| {
+                context.actor == AgentRole::Worker
+                    && context.turn_index == 2
+                    && context.outcome == "completed"
+                    && context.continue_to_next
+                    && context
+                        .tool
+                        .as_ref()
+                        .is_some_and(|tool| tool.tool_name == "shell")
+            })
+            .unwrap_or_else(|| panic!("worker tool post-turn context: {contexts:?}"));
+
+        assert_eq!(worker_tool_context.actor, AgentRole::Worker);
+        assert_eq!(worker_tool_context.turn_index, 2);
+        assert_eq!(worker_tool_context.outcome, "completed");
+        assert!(worker_tool_context.continue_to_next);
+        assert_eq!(
+            worker_tool_context
+                .tool
+                .as_ref()
+                .expect("tool identity")
+                .tool_name,
+            "shell"
+        );
     }
 
     #[tokio::test]
