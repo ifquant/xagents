@@ -67,7 +67,7 @@ pub enum PendingToolApprovalInspection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingToolApprovalHandle {
     pub session_id: SessionId,
-    pub task_id: TaskId,
+    pub task_id: Option<TaskId>,
     pub pending_approval: PendingToolApproval,
 }
 
@@ -6191,16 +6191,13 @@ impl AgentRuntime {
             });
         }
         if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
-            let task_id = record
-                .latest_snapshot
-                .as_ref()
-                .ok_or_else(|| anyhow!("pending approval session is missing snapshot"))?
-                .task_id
-                .clone();
             return Ok(PendingToolApprovalInspection::Waiting(
                 PendingToolApprovalHandle {
                     session_id: session_id.clone(),
-                    task_id,
+                    task_id: record
+                        .latest_snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.task_id.clone()),
                     pending_approval,
                 },
             ));
@@ -8364,7 +8361,7 @@ mod tests {
                     .call
                     .id;
                 assert_eq!(pending_handle.session_id, handle.session_id);
-                assert_eq!(pending_handle.task_id, handle.task_id);
+                assert_eq!(pending_handle.task_id, Some(handle.task_id));
                 assert_eq!(pending_handle.pending_approval.call.id, expected_call_id);
                 assert_eq!(pending_handle.pending_approval.call.tool_name, "shell");
                 assert_eq!(
@@ -8410,6 +8407,45 @@ mod tests {
                 .expect("inspect completed session"),
             PendingToolApprovalInspection::NotWaiting
         ));
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_recovers_event_only_pending_boundary_without_task_id() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf event-only" }),
+            requested_by: AgentId::new(),
+        };
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+
+        let inspection = runtime
+            .inspect_pending_tool_approval(&session_id)
+            .await
+            .expect("inspect event-only pending approval");
+        match inspection {
+            PendingToolApprovalInspection::Waiting(pending_handle) => {
+                assert_eq!(pending_handle.session_id, session_id);
+                assert_eq!(pending_handle.task_id, None);
+                assert_eq!(pending_handle.pending_approval.call, call);
+            }
+            other => panic!("expected Waiting inspection, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -8506,7 +8542,7 @@ mod tests {
             .expect("approve pending tool from handle");
 
         assert_eq!(approved.state, ExecutionState::Completed);
-        assert_eq!(approved.task_id, approval_handle.task_id);
+        assert_eq!(Some(approved.task_id), approval_handle.task_id);
         assert_eq!(approved.final_output.trim(), "approved from handle");
     }
 
@@ -8903,7 +8939,7 @@ mod tests {
             .expect("deny pending tool from handle");
 
         assert_eq!(denied.state, ExecutionState::Failed);
-        assert_eq!(denied.task_id, approval_handle.task_id);
+        assert_eq!(Some(denied.task_id), approval_handle.task_id);
     }
 
     #[tokio::test]
