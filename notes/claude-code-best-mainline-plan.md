@@ -617,7 +617,7 @@ cargo fmt --check
 ### Phase 35: Stop / Orchestration Hook Foundation
 
 - [x] 第一刀先在 `runtime` 内补一个最小可用的 `post_turn` hook seam：no-op 实现、builder 注入、runtime-local context、`Continue` / `StopAfterTurn` 决策。
-- [ ] 让 command dispatch、control request、tool orchestration 都能挂在同一组 runtime turn boundary 上，而不是各自走 helper。
+- [x] 让 command dispatch、control request、tool orchestration 都能挂在同一组 runtime turn boundary 上，而不是各自走 helper。本轮先落一条窄竖切片：completed worker tool turn 可以经 `post_turn` hook 复用现有 runtime command machinery 派发当前 session 的 built-in `cancel-session`，随后 `inspect_control_request(...)` 可见 resolved session-cancel boundary，且不会继续消费已排队的 follow-up。
 - [x] 至少补一个可测试的 post-turn / stop hook 竖切片，证明 richer orchestration 有统一落点。
 - [x] 第一刀保持 runtime-only 和窄边界：no-op hook 下 planner/tool/session 语义不变，不引入通用 automation framework。
 - [x] 补 runtime targeted tests：覆盖 no-op、worker tool turn stop、hook context。
