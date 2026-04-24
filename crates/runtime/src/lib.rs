@@ -959,14 +959,14 @@ impl AgentRuntime {
         let Some(live) = self.live_session_state(session_id) else {
             return LiveSessionAttachResult::NotLive;
         };
-        if live.terminalizing {
-            return LiveSessionAttachResult::Terminalizing {
+        if live.cancelled {
+            return LiveSessionAttachResult::Cancelled {
                 task_id: live.task_id,
                 generation: live.generation,
             };
         }
-        if live.cancelled {
-            return LiveSessionAttachResult::Cancelled {
+        if live.terminalizing {
+            return LiveSessionAttachResult::Terminalizing {
                 task_id: live.task_id,
                 generation: live.generation,
             };
@@ -7964,6 +7964,28 @@ mod tests {
         assert_eq!(
             runtime.inspect_live_session(&session_id),
             LiveSessionAttachResult::Terminalizing {
+                task_id,
+                generation: lease.generation,
+            }
+        );
+    }
+
+    #[test]
+    fn inspect_live_session_prefers_cancelled_over_terminalizing_when_both_flags_are_set() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        runtime.mark_live_session_terminalizing(&session_id, lease);
+        runtime
+            .cancel_live_session(&session_id)
+            .expect("cancelled live session");
+
+        assert_eq!(
+            runtime.inspect_live_session(&session_id),
+            LiveSessionAttachResult::Cancelled {
                 task_id,
                 generation: lease.generation,
             }
