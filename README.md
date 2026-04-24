@@ -130,6 +130,7 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 ```
 
 默认 `run` 仍然会自动分配新的 `session_id`；只有当你需要在首轮执行期间预先持有这个 id，用它驱动外部 `cancel` 或后续控制流时，才需要显式传入。
+同一个显式 `session_id` 不能重复 `run`：如果这个 id 已经 live，或者已经有持久化历史，runtime 会直接拒绝，避免把两个首轮执行混进同一个 session。已有 session 的唯一复用入口仍然是 `continue <session-id> ...`。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 

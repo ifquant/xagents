@@ -4128,6 +4128,31 @@ impl AgentRuntime {
         SessionId::new()
     }
 
+    async fn ensure_session_id_available_for_start(&self, session_id: &SessionId) -> Result<()> {
+        if self
+            .live_sessions
+            .lock()
+            .expect("live session registry")
+            .contains_key(session_id)
+        {
+            bail!(
+                "cannot start session `{}` while it is already live",
+                session_id.0
+            );
+        }
+        let record = self.session_store.resume(session_id).await?;
+        if !record.events.is_empty()
+            || record.latest_snapshot.is_some()
+            || record.latest_compaction.is_some()
+        {
+            bail!(
+                "cannot start session `{}` because it already exists",
+                session_id.0
+            );
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self, profile))]
     pub async fn start_task_with_session_id(
         &self,
@@ -4136,6 +4161,8 @@ impl AgentRuntime {
         profile: AgentProfile,
     ) -> Result<SessionHandle> {
         self.validate_execution_profile(&profile)?;
+        self.ensure_session_id_available_for_start(&session_id)
+            .await?;
         let task_id = TaskId::new();
         self.run_session(
             session_id,
@@ -7476,6 +7503,96 @@ mod tests {
             ExecutionEvent::SessionStarted { session_id: started_session_id, .. }
                 if *started_session_id == session_id
         )));
+    }
+
+    #[tokio::test]
+    async fn start_task_with_session_id_rejects_existing_persisted_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("explicit-session".to_string());
+
+        runtime
+            .start_task_with_session_id(
+                session_id.clone(),
+                "shell:printf 'first run\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("first start");
+
+        let error = runtime
+            .start_task_with_session_id(
+                session_id.clone(),
+                "shell:printf 'second run\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect_err("reusing persisted explicit session id should fail");
+
+        assert!(
+            error
+                .to_string()
+                .contains("cannot start session `explicit-session` because it already exists")
+        );
+    }
+
+    #[tokio::test]
+    async fn start_task_with_session_id_rejects_live_session_collision() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId("explicit-live-session".to_string());
+        let runtime_for_run = Arc::clone(&runtime);
+        let running_session_id = session_id.clone();
+
+        let running = tokio::spawn(async move {
+            runtime_for_run
+                .start_task_with_session_id(
+                    running_session_id,
+                    "shell:printf 'started\\n'; sleep 1".to_string(),
+                    shell_auto_approved_profile(),
+                )
+                .await
+        });
+
+        let mut observed_started = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume while first run is live");
+            observed_started = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "started\n"
+                )
+            });
+            if observed_started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed_started,
+            "first explicit session should become live"
+        );
+
+        let error = runtime
+            .start_task_with_session_id(
+                session_id.clone(),
+                "shell:printf 'second run\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect_err("live explicit session collision should fail");
+
+        assert!(
+            error
+                .to_string()
+                .contains("cannot start session `explicit-live-session` while it is already live")
+        );
+
+        let finished = running.await.expect("join").expect("first run result");
+        assert_eq!(finished.session_id, session_id);
     }
 
     #[tokio::test]

@@ -389,6 +389,18 @@ cargo fmt --check
 - 外部调用者如果要在首轮执行期间预先掌握 session identity，不需要再改库调用代码或走内部测试 helper。
 - 本阶段仍不扩 attach/reconnect/live handle；只公开显式 identity。
 
+### Phase 24: Explicit Session Start Collision Guard
+
+- [x] 收紧 `start_task_with_session_id(...)`：如果 `session_id` 已经 live，或者已经有持久化 session 历史，则拒绝再次 start。
+- [x] 明确复用已有 session 的唯一入口仍然是 `continue_session(...)`，而不是重复 start 同一个 id。
+- [x] 补 runtime 回归测试，覆盖 persisted-session collision 和 live-session collision。
+- [x] 补中文教程并提交。
+
+完成标准：
+
+- 显式 session identity 不会因为重复 start 把两个 run 混进同一个 durable session。
+- 这一步只做 runtime admission fence，不引入跨进程锁或 attach/reconnect 协议。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：
