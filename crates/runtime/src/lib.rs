@@ -1097,6 +1097,62 @@ impl AgentRuntime {
         Some(live.clone())
     }
 
+    fn prepare_live_session_cancel(
+        &self,
+        session_id: &SessionId,
+        expected_generation: Option<u64>,
+        running_cancellation_present: bool,
+        snapshot_state: Option<ExecutionState>,
+    ) -> Result<Option<LiveSessionState>> {
+        let mut live_sessions = self.live_sessions.lock().expect("live session registry");
+        let live = live_sessions.get_mut(session_id);
+
+        if let Some(expected_generation) = expected_generation {
+            let Some(current_live) = live.as_ref() else {
+                bail!(
+                    "cannot interrupt stale live session handle for `{}`",
+                    session_id.0
+                );
+            };
+            if current_live.generation != expected_generation {
+                bail!(
+                    "cannot interrupt stale live session handle for `{}`",
+                    session_id.0
+                );
+            }
+        }
+
+        if live
+            .as_ref()
+            .is_some_and(|current_live| current_live.terminalizing)
+            && !running_cancellation_present
+        {
+            bail!("cannot cancel session while terminalizing");
+        }
+
+        if snapshot_state.as_ref().is_some_and(|state| {
+            matches!(
+                state,
+                ExecutionState::Completed | ExecutionState::Failed | ExecutionState::TimedOut
+            )
+        }) && live
+            .as_ref()
+            .is_none_or(|current_live| !current_live.terminalizing)
+            && !running_cancellation_present
+        {
+            bail!(
+                "cannot cancel terminal session in state {:?}",
+                snapshot_state.expect("terminal snapshot state")
+            );
+        }
+
+        let Some(current_live) = live else {
+            return Ok(None);
+        };
+        current_live.cancelled = true;
+        Ok(Some(current_live.clone()))
+    }
+
     fn live_session_state(&self, session_id: &SessionId) -> Option<LiveSessionState> {
         self.live_sessions
             .lock()
@@ -1177,7 +1233,7 @@ impl AgentRuntime {
         }
     }
 
-    fn cancel_live_session_with_reconnect_claim(
+    fn validate_reconnect_claim_interrupt(
         &self,
         attached_handle: &AttachedReconnectHandle,
     ) -> Result<()> {
@@ -1190,8 +1246,8 @@ impl AgentRuntime {
             );
         }
 
-        let mut live_sessions = self.live_sessions.lock().expect("live session registry");
-        let Some(current_live) = live_sessions.get_mut(&attached_handle.live.session_id) else {
+        let live_sessions = self.live_sessions.lock().expect("live session registry");
+        let Some(current_live) = live_sessions.get(&attached_handle.live.session_id) else {
             bail!(
                 "cannot interrupt with stale reconnect ownership claim for `{}`",
                 attached_handle.live.session_id.0
@@ -1230,8 +1286,6 @@ impl AgentRuntime {
                 attached_handle.live.session_id.0
             );
         }
-
-        current_live.cancelled = true;
         Ok(())
     }
 
@@ -6911,7 +6965,7 @@ impl AgentRuntime {
         attached_handle: &AttachedReconnectHandle,
         reason: String,
     ) -> Result<SessionHandle> {
-        self.cancel_live_session_with_reconnect_claim(attached_handle)?;
+        self.validate_reconnect_claim_interrupt(attached_handle)?;
         self.cancel_session_with_generation(
             attached_handle.live.session_id.clone(),
             reason,
@@ -6927,23 +6981,14 @@ impl AgentRuntime {
         expected_generation: Option<u64>,
     ) -> Result<SessionHandle> {
         let running_cancellation = self.running_tool_cancellation(&session_id);
-        if let Some(expected_generation) = expected_generation {
-            let Some(live_session_state) = self.live_session_state(&session_id) else {
-                bail!(
-                    "cannot interrupt stale live session handle for `{}`",
-                    session_id.0
-                );
-            };
-            if live_session_state.generation != expected_generation {
-                bail!(
-                    "cannot interrupt stale live session handle for `{}`",
-                    session_id.0
-                );
-            }
-        }
-        let live_session = self.cancel_live_session(&session_id);
         let record = self.session_store.resume(&session_id).await?;
         let snapshot = record.latest_snapshot.as_ref();
+        let live_session = self.prepare_live_session_cancel(
+            &session_id,
+            expected_generation,
+            running_cancellation.is_some(),
+            snapshot.map(|snapshot| snapshot.state.clone()),
+        )?;
         let task_id = snapshot
             .map(|snapshot| snapshot.task_id.clone())
             .or_else(|| live_session.as_ref().map(|live| live.task_id.clone()))
@@ -6960,23 +7005,8 @@ impl AgentRuntime {
                 state: ExecutionState::Cancelled,
             });
         }
-        if live_session.as_ref().is_some_and(|live| live.terminalizing)
-            && running_cancellation.is_none()
-        {
-            bail!("cannot cancel session while terminalizing");
-        }
-        if snapshot.is_some_and(|snapshot| {
-            matches!(
-                snapshot.state,
-                ExecutionState::Completed | ExecutionState::Failed | ExecutionState::TimedOut
-            )
-        }) && live_session.as_ref().is_none_or(|live| !live.terminalizing)
-            && running_cancellation.is_none()
-        {
-            bail!(
-                "cannot cancel terminal session in state {:?}",
-                snapshot.expect("terminal snapshot").state
-            );
+        if let Some(running_cancellation) = running_cancellation.as_ref() {
+            running_cancellation.cancel();
         }
         let mut events = record.events;
         self.persist_event(
@@ -7004,9 +7034,6 @@ impl AgentRuntime {
             .await?;
         let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
         self.session_store.append(&session_id, &snapshotted).await?;
-        if let Some(running_cancellation) = running_cancellation {
-            running_cancellation.cancel();
-        }
         Ok(SessionHandle {
             session_id,
             task_id,
@@ -11654,6 +11681,13 @@ mod tests {
             error
                 .to_string()
                 .contains("cannot cancel session while terminalizing")
+        );
+        assert_eq!(
+            runtime.inspect_live_session(&session_id),
+            LiveSessionAttachResult::Terminalizing {
+                task_id,
+                generation: lease.generation,
+            }
         );
     }
 

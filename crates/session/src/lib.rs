@@ -1368,27 +1368,41 @@ impl FileSessionStore {
     }
 
     #[cfg(unix)]
-    async fn open_append_regular_file(path: &Path) -> Result<File> {
+    async fn open_existing_append_regular_file(path: &Path) -> Result<File> {
         use std::os::unix::fs::MetadataExt;
 
+        let metadata = fs::symlink_metadata(path).await?;
+        if !metadata.is_file() {
+            bail!("state path is not a regular file: {}", path.display());
+        }
+        let expected_dev = metadata.dev();
+        let expected_ino = metadata.ino();
+        let file = fs::OpenOptions::new().append(true).open(path).await?;
+        let opened_metadata = file.metadata().await?;
+        if opened_metadata.dev() != expected_dev || opened_metadata.ino() != expected_ino {
+            bail!("state path changed while opening: {}", path.display());
+        }
+        Ok(file)
+    }
+
+    #[cfg(unix)]
+    async fn open_append_regular_file(path: &Path) -> Result<File> {
         match fs::symlink_metadata(path).await {
-            Ok(metadata) if metadata.is_file() => {
-                let expected_dev = metadata.dev();
-                let expected_ino = metadata.ino();
-                let file = fs::OpenOptions::new().append(true).open(path).await?;
-                let opened_metadata = file.metadata().await?;
-                if opened_metadata.dev() != expected_dev || opened_metadata.ino() != expected_ino {
-                    bail!("state path changed while opening: {}", path.display());
+            Ok(_) => Self::open_existing_append_regular_file(path).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::OpenOptions::new()
+                    .create_new(true)
+                    .append(true)
+                    .open(path)
+                    .await
+                {
+                    Ok(file) => Ok(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Self::open_existing_append_regular_file(path).await
+                    }
+                    Err(error) => Err(error.into()),
                 }
-                Ok(file)
             }
-            Ok(_) => bail!("state path is not a regular file: {}", path.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(path)
-                .await
-                .map_err(Into::into),
             Err(error) => Err(error.into()),
         }
     }
