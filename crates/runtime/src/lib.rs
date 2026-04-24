@@ -49,6 +49,14 @@ pub struct LiveSessionHandle {
     pub generation: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LiveSessionAttachResult {
+    Attached(LiveSessionHandle),
+    NotLive,
+    Cancelled { task_id: TaskId, generation: u64 },
+    Terminalizing { task_id: TaskId, generation: u64 },
+}
+
 #[derive(Debug)]
 pub struct StartedLiveSession {
     pub live: LiveSessionHandle,
@@ -947,12 +955,23 @@ impl AgentRuntime {
             .cloned()
     }
 
-    fn attachable_live_session_handle(&self, session_id: &SessionId) -> Option<LiveSessionHandle> {
-        let live = self.live_session_state(session_id)?;
-        if live.cancelled || live.terminalizing {
-            return None;
+    fn inspect_live_session_attach(&self, session_id: &SessionId) -> LiveSessionAttachResult {
+        let Some(live) = self.live_session_state(session_id) else {
+            return LiveSessionAttachResult::NotLive;
+        };
+        if live.terminalizing {
+            return LiveSessionAttachResult::Terminalizing {
+                task_id: live.task_id,
+                generation: live.generation,
+            };
         }
-        Some(LiveSessionHandle {
+        if live.cancelled {
+            return LiveSessionAttachResult::Cancelled {
+                task_id: live.task_id,
+                generation: live.generation,
+            };
+        }
+        LiveSessionAttachResult::Attached(LiveSessionHandle {
             session_id: session_id.clone(),
             task_id: live.task_id,
             generation: live.generation,
@@ -6146,8 +6165,18 @@ impl AgentRuntime {
     }
 
     #[must_use]
+    pub fn inspect_live_session(&self, session_id: &SessionId) -> LiveSessionAttachResult {
+        self.inspect_live_session_attach(session_id)
+    }
+
+    #[must_use]
     pub fn attach_live_session(&self, session_id: &SessionId) -> Option<LiveSessionHandle> {
-        self.attachable_live_session_handle(session_id)
+        match self.inspect_live_session(session_id) {
+            LiveSessionAttachResult::Attached(handle) => Some(handle),
+            LiveSessionAttachResult::NotLive
+            | LiveSessionAttachResult::Cancelled { .. }
+            | LiveSessionAttachResult::Terminalizing { .. } => None,
+        }
     }
 
     fn cancelled_handle(&self, session_id: SessionId, task_id: TaskId) -> SessionHandle {
@@ -7838,48 +7867,58 @@ mod tests {
     }
 
     #[test]
-    fn attach_live_session_returns_current_generation_handle_for_live_run() {
+    fn inspect_live_session_returns_attached_for_current_live_generation() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
         let session_id = SessionId::new();
         let task_id = TaskId::new();
         let lease = runtime.register_live_session(&session_id, &task_id);
 
-        let handle = runtime
-            .attach_live_session(&session_id)
-            .expect("attachable live handle");
+        let attach = runtime.inspect_live_session(&session_id);
 
-        assert_eq!(handle.session_id, session_id);
-        assert_eq!(handle.task_id, task_id);
-        assert_eq!(handle.generation, lease.generation);
+        assert_eq!(
+            attach,
+            LiveSessionAttachResult::Attached(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
     }
 
     #[test]
-    fn attach_live_session_returns_none_for_terminalizing_or_cancelled_entries() {
+    fn inspect_live_session_returns_not_live_for_missing_session() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
 
-        let terminalizing_session_id = SessionId::new();
-        let terminalizing_task_id = TaskId::new();
-        let terminalizing_lease =
-            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
-        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
         assert!(
-            runtime
-                .attach_live_session(&terminalizing_session_id)
-                .is_none(),
-            "terminalizing live entry must not be attachable"
+            matches!(
+                runtime.inspect_live_session(&session_id),
+                LiveSessionAttachResult::NotLive
+            ),
+            "missing live entry must report NotLive"
         );
+    }
 
-        let cancelled_session_id = SessionId::new();
-        let cancelled_task_id = TaskId::new();
-        runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+    #[test]
+    fn inspect_live_session_returns_cancelled_with_current_task_id_and_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
         runtime
-            .cancel_live_session(&cancelled_session_id)
+            .cancel_live_session(&session_id)
             .expect("cancelled live session");
-        assert!(
-            runtime.attach_live_session(&cancelled_session_id).is_none(),
-            "cancelled live entry must not be attachable"
+
+        assert_eq!(
+            runtime.inspect_live_session(&session_id),
+            LiveSessionAttachResult::Cancelled {
+                task_id,
+                generation: lease.generation,
+            }
         );
     }
 
@@ -7910,6 +7949,25 @@ mod tests {
 
         let finished = started.completion.await.expect("join").expect("run result");
         assert_eq!(finished.state, ExecutionState::Cancelled);
+    }
+
+    #[test]
+    fn inspect_live_session_returns_terminalizing_with_current_task_id_and_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        runtime.mark_live_session_terminalizing(&session_id, lease);
+
+        assert_eq!(
+            runtime.inspect_live_session(&session_id),
+            LiveSessionAttachResult::Terminalizing {
+                task_id,
+                generation: lease.generation,
+            }
+        );
     }
 
     #[tokio::test]
@@ -7948,6 +8006,57 @@ mod tests {
             .expect("current attached handle interrupts current generation");
         assert_eq!(cancelled.state, ExecutionState::Cancelled);
         assert_eq!(cancelled.task_id, second_task_id);
+    }
+
+    #[test]
+    fn attach_live_session_convenience_api_maps_attached_to_some_and_non_attachable_states_to_none()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let missing_session_id = SessionId::new();
+        assert!(
+            runtime.attach_live_session(&missing_session_id).is_none(),
+            "missing session should map to None"
+        );
+
+        let live_session_id = SessionId::new();
+        let live_task_id = TaskId::new();
+        let live_lease = runtime.register_live_session(&live_session_id, &live_task_id);
+        let live_handle = runtime
+            .attach_live_session(&live_session_id)
+            .expect("attached handle");
+        assert_eq!(
+            live_handle,
+            LiveSessionHandle {
+                session_id: live_session_id.clone(),
+                task_id: live_task_id,
+                generation: live_lease.generation,
+            }
+        );
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        runtime
+            .cancel_live_session(&cancelled_session_id)
+            .expect("cancelled live session");
+        assert!(
+            runtime.attach_live_session(&cancelled_session_id).is_none(),
+            "cancelled live entry must map to None"
+        );
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        assert!(
+            runtime
+                .attach_live_session(&terminalizing_session_id)
+                .is_none(),
+            "terminalizing live entry must map to None"
+        );
     }
 
     #[tokio::test]
