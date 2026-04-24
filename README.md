@@ -226,6 +226,8 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 
 如果 attach/reconnect success 返回了 `AttachedReconnectHandle`，调用方现在还可以直接调用 runtime-only 的 claim-aware interrupt API。这个 mutator 会先确认该 handle 里的 `ReconnectOwnershipClaim` 仍然是当前 live generation 的持有者；如果 claim 已释放、被同 generation 的更新 claim_id 取代，或者已经落到旧 generation，它会显式返回 stale / not-owner 错误，而不会绕过 ownership fence 直接中断。只有 ownership 仍然匹配时，它才会继续复用已有 generation-aware interrupt/cancel 路径。claim 不再需要时，调用方仍可用 runtime-only release API 主动释放。这个 claimant lease 只在当前进程内有意义，也只对对应 live generation 生效。
 
+在这之上，runtime 现在还额外提供了一个 claim-aware 的 attach/reconnect inspection。它和原来的 `inspect_attach_reconnect_admission(...)` 区别只有一处：如果当前 session boundary 仍然是 live attachable，但这一代 live generation 已经被同进程里的另一个 reconnect caller claim 住，新 inspection 会直接返回 typed `OwnershipConflict`，而不是继续报 `Attachable` 然后把冲突推迟到真正的 `attach_reconnect_session(...)`。这个 visibility 仍然只停留在 runtime-only 层，不会暴露内部 `claim_id`，也不会提前承诺 CLI reconnect、bridge protocol 或跨进程 ownership 语义。
+
 保留的 `attach_live_session(...)` 仍然只是一个把非 attachable 情况全部折叠成 `None` 的便利 API。
 
 如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 或新的 `session_id + request_id` raw API 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经是 pending approval handle admission 的首选键，也是新的 raw runtime control surface 的首选键；只有 legacy snapshot / event-only pending approval 才回退到 `call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。

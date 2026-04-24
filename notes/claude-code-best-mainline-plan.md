@@ -523,6 +523,20 @@ cargo fmt --check
 - [ ] 如果需要跨进程或远端控制，再单独定义 live bridge protocol，而不是把本地 in-process handle 直接外泄成协议承诺。
 - [ ] 补对应的控制面测试与教程。
 
+### Phase 32: Claim-Aware Reconnect Admission Inspection
+
+- [x] 在 runtime 内补一个新的 claim-aware attach/reconnect inspection，不改现有 `inspect_attach_reconnect_admission(...)` 的既有 boundary 语义。
+- [x] 该 inspection 在 live generation 无 claim 时继续返回 `Attachable`；若当前 generation 已有 reconnect owner，则返回 typed `OwnershipConflict`，但不暴露内部 `claim_id`。
+- [x] waiting-for-approval、terminalizing、cancelled、`Completed` / `Failed` / `TimedOut`、missing 等 boundary 仍然优先于 ownership visibility，旧 generation 的 stale claim 也不能阻塞新 generation。
+- [x] 补 targeted runtime tests，覆盖 attachable、ownership conflict、released claim、old-generation stale claim，以及 blocked states 和与 `attach_reconnect_session(...)` 的 parity。
+- [x] 同步 README 和中文教程，明确这一步仍然只是 same-process runtime-only visibility，不是 CLI / bridge / protocol 工作。
+
+完成标准：
+
+- runtime 调用方现在可以在不触发 attach mutation 的前提下，提前看见“当前可 attach”与“当前会撞 ownership conflict”的区别。
+- 该 inspection 仍然复用既有 runtime boundary 优先级，不把 blocked states 压扁成 ownership conflict。
+- 这一步只补 visibility，不新增 claim transfer、takeover、CLI reconnect 或跨进程语义。
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：

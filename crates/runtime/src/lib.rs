@@ -147,6 +147,19 @@ pub enum AttachReconnectAdmissionInspection {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum ClaimAwareReconnectAdmissionInspection {
+    Attachable(LiveSessionHandle),
+    OwnershipConflict(ReconnectOwnershipConflict),
+    BlockedByWaitingForApproval(PendingToolApprovalHandle),
+    BlockedByTerminalizing(LiveSessionHandle),
+    Cancelled(CancelledSessionBoundary),
+    Completed(PersistedTerminalSessionBoundary),
+    Failed(PersistedTerminalSessionBoundary),
+    TimedOut(PersistedTerminalSessionBoundary),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum AttachReconnectAttemptResult {
     Attached(AttachedReconnectHandle),
     OwnershipConflict(ReconnectOwnershipConflict),
@@ -1200,6 +1213,22 @@ impl AgentRuntime {
             generation: live.generation,
             claim_id,
         })
+    }
+
+    fn current_reconnect_ownership_conflict(
+        &self,
+        live: &LiveSessionHandle,
+    ) -> Option<ReconnectOwnershipConflict> {
+        self.reconnect_ownership
+            .lock()
+            .expect("reconnect ownership registry")
+            .get(&live.session_id)
+            .filter(|claim| claim.generation == live.generation && claim.task_id == live.task_id)
+            .map(|claim| ReconnectOwnershipConflict {
+                session_id: live.session_id.clone(),
+                task_id: claim.task_id.clone(),
+                generation: claim.generation,
+            })
     }
 
     fn clear_reconnect_ownership_for_generation(&self, session_id: &SessionId, generation: u64) {
@@ -6668,6 +6697,15 @@ impl AgentRuntime {
         ))
     }
 
+    pub async fn inspect_claim_aware_reconnect_admission(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<ClaimAwareReconnectAdmissionInspection> {
+        Ok(self.claim_aware_reconnect_admission_from_boundary(
+            self.inspect_session_control_boundary(session_id).await?,
+        ))
+    }
+
     pub async fn attach_reconnect_session(
         &self,
         session_id: &SessionId,
@@ -6878,6 +6916,41 @@ impl AgentRuntime {
             }
             SessionControlBoundaryInspection::Missing => {
                 AttachReconnectAdmissionInspection::Missing
+            }
+        }
+    }
+
+    fn claim_aware_reconnect_admission_from_boundary(
+        &self,
+        boundary: SessionControlBoundaryInspection,
+    ) -> ClaimAwareReconnectAdmissionInspection {
+        match boundary {
+            SessionControlBoundaryInspection::Attached(handle) => {
+                self.current_reconnect_ownership_conflict(&handle).map_or(
+                    ClaimAwareReconnectAdmissionInspection::Attachable(handle),
+                    ClaimAwareReconnectAdmissionInspection::OwnershipConflict,
+                )
+            }
+            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+                ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(handle)
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::Cancelled(boundary)
+            }
+            SessionControlBoundaryInspection::Terminalizing(handle) => {
+                ClaimAwareReconnectAdmissionInspection::BlockedByTerminalizing(handle)
+            }
+            SessionControlBoundaryInspection::Completed(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::Completed(boundary)
+            }
+            SessionControlBoundaryInspection::Failed(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::Failed(boundary)
+            }
+            SessionControlBoundaryInspection::TimedOut(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::TimedOut(boundary)
+            }
+            SessionControlBoundaryInspection::Missing => {
+                ClaimAwareReconnectAdmissionInspection::Missing
             }
         }
     }
@@ -10795,6 +10868,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inspect_claim_aware_reconnect_admission_reports_missing_for_unknown_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&session_id)
+                .await
+                .expect("claim-aware reconnect admission"),
+            ClaimAwareReconnectAdmissionInspection::Missing
+        );
+    }
+
     fn blocked_attempt_from_admission(
         inspection: AttachReconnectAdmissionInspection,
     ) -> AttachReconnectAttemptResult {
@@ -10838,6 +10926,27 @@ mod tests {
                 .await
                 .expect("attach/reconnect admission"),
             AttachReconnectAdmissionInspection::Attachable(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_claim_aware_reconnect_admission_reports_attachable_without_claim() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&session_id)
+                .await
+                .expect("claim-aware reconnect admission"),
+            ClaimAwareReconnectAdmissionInspection::Attachable(LiveSessionHandle {
                 session_id,
                 task_id,
                 generation: lease.generation,
@@ -10934,6 +11043,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_claim_aware_reconnect_admission_reports_ownership_conflict_for_current_claim()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect claim");
+        };
+        assert_eq!(attached.live.generation, lease.generation);
+
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&session_id)
+                .await
+                .expect("claim-aware reconnect admission"),
+            ClaimAwareReconnectAdmissionInspection::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn released_reconnect_claim_cannot_interrupt() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -11002,6 +11142,36 @@ mod tests {
         };
         assert_eq!(second_handle.live.generation, lease.generation);
         assert_ne!(second_handle.claim.claim_id, first_handle.claim.claim_id);
+    }
+
+    #[tokio::test]
+    async fn released_reconnect_claim_returns_claim_aware_inspection_to_attachable() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect claim");
+        };
+
+        assert!(runtime.release_attach_reconnect_claim(&attached.claim));
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&session_id)
+                .await
+                .expect("claim-aware reconnect admission"),
+            ClaimAwareReconnectAdmissionInspection::Attachable(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
     }
 
     #[tokio::test]
@@ -11138,6 +11308,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_claim_aware_reconnect_admission_ignores_old_generation_stale_claim() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first reconnect claim");
+        };
+        assert_eq!(first_handle.live.generation, first_lease.generation);
+
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&session_id)
+                .await
+                .expect("claim-aware reconnect admission"),
+            ClaimAwareReconnectAdmissionInspection::Attachable(LiveSessionHandle {
+                session_id,
+                task_id: second_task_id,
+                generation: second_lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn old_generation_claim_cannot_interrupt_newer_live_generation() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -11225,6 +11428,122 @@ mod tests {
                 generation: lease.generation,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn inspect_claim_aware_reconnect_admission_keeps_blocked_and_terminal_states_distinct() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let mut pending_profile = shell_auto_approved_profile();
+        pending_profile.permission_policy.auto_allow = false;
+        let pending = runtime
+            .start_task(
+                "shell:printf 'claim-aware pending reconnect boundary\\n'".to_string(),
+                pending_profile,
+            )
+            .await
+            .expect("start pending task");
+        let pending_inspection = runtime
+            .inspect_claim_aware_reconnect_admission(&pending.session_id)
+            .await
+            .expect("pending inspection");
+        let ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(pending_handle) =
+            pending_inspection
+        else {
+            panic!("expected waiting-for-approval boundary");
+        };
+        assert_eq!(pending_handle.session_id, pending.session_id);
+        assert_eq!(pending_handle.task_id, Some(pending.task_id));
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&terminalizing_session_id)
+                .await
+                .expect("terminalizing inspection"),
+            ClaimAwareReconnectAdmissionInspection::BlockedByTerminalizing(LiveSessionHandle {
+                session_id: terminalizing_session_id,
+                task_id: terminalizing_task_id,
+                generation: terminalizing_lease.generation,
+            })
+        );
+
+        let mut cancelled_profile = shell_auto_approved_profile();
+        cancelled_profile.permission_policy.auto_allow = false;
+        let cancelled = runtime
+            .start_task(
+                "shell:printf 'claim-aware cancelled reconnect boundary\\n'".to_string(),
+                cancelled_profile,
+            )
+            .await
+            .expect("start cancelled task");
+        runtime
+            .cancel_session(cancelled.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+        assert!(matches!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&cancelled.session_id)
+                .await
+                .expect("cancelled inspection"),
+            ClaimAwareReconnectAdmissionInspection::Cancelled(_)
+        ));
+
+        let completed = runtime
+            .start_task(
+                "shell:printf 'claim-aware completed reconnect boundary\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("completed task");
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&completed.session_id)
+                .await
+                .expect("completed inspection"),
+            ClaimAwareReconnectAdmissionInspection::Completed(PersistedTerminalSessionBoundary {
+                session_id: completed.session_id,
+                task_id: completed.task_id,
+                final_output: Some("claim-aware completed reconnect boundary".to_string()),
+            })
+        );
+
+        let mut failed_profile = shell_auto_approved_profile();
+        failed_profile.tool_allowlist = vec!["filesystem".to_string()];
+        failed_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        let failed = runtime
+            .start_task(
+                "shell:printf 'claim-aware failed reconnect boundary\\n'".to_string(),
+                failed_profile,
+            )
+            .await
+            .expect("failed task");
+        assert!(matches!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&failed.session_id)
+                .await
+                .expect("failed inspection"),
+            ClaimAwareReconnectAdmissionInspection::Failed(_)
+        ));
+
+        let mut timed_out_profile = shell_auto_approved_profile();
+        timed_out_profile.timeout_secs = 0;
+        let timed_out = runtime
+            .start_task("shell:sleep 1".to_string(), timed_out_profile)
+            .await
+            .expect("timed out task");
+        assert!(matches!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&timed_out.session_id)
+                .await
+                .expect("timed-out inspection"),
+            ClaimAwareReconnectAdmissionInspection::TimedOut(_)
+        ));
     }
 
     #[tokio::test]
@@ -12018,6 +12337,72 @@ mod tests {
         assert_eq!(
             timed_out_attempt,
             blocked_attempt_from_admission(timed_out_admission)
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_aware_reconnect_admission_matches_attach_reconnect_session_for_attachable_and_conflict()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let attachable_session_id = SessionId::new();
+        let attachable_task_id = TaskId::new();
+        let attachable_lease =
+            runtime.register_live_session(&attachable_session_id, &attachable_task_id);
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&attachable_session_id)
+                .await
+                .expect("attachable claim-aware inspection"),
+            ClaimAwareReconnectAdmissionInspection::Attachable(LiveSessionHandle {
+                session_id: attachable_session_id.clone(),
+                task_id: attachable_task_id.clone(),
+                generation: attachable_lease.generation,
+            })
+        );
+        let attachable_attempt = runtime
+            .attach_reconnect_session(&attachable_session_id)
+            .await
+            .expect("attachable attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attachable_attempt else {
+            panic!("expected attachable attempt to attach");
+        };
+        assert_eq!(attached.live.session_id, attachable_session_id);
+        assert_eq!(attached.live.task_id, attachable_task_id);
+        assert_eq!(attached.live.generation, attachable_lease.generation);
+
+        let conflict_session_id = SessionId::new();
+        let conflict_task_id = TaskId::new();
+        let conflict_lease = runtime.register_live_session(&conflict_session_id, &conflict_task_id);
+        let claimed = runtime
+            .attach_reconnect_session(&conflict_session_id)
+            .await
+            .expect("first conflict attach");
+        let AttachReconnectAttemptResult::Attached(_) = claimed else {
+            panic!("expected first attach to claim reconnect ownership");
+        };
+        assert_eq!(
+            runtime
+                .inspect_claim_aware_reconnect_admission(&conflict_session_id)
+                .await
+                .expect("conflict claim-aware inspection"),
+            ClaimAwareReconnectAdmissionInspection::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id: conflict_session_id.clone(),
+                task_id: conflict_task_id.clone(),
+                generation: conflict_lease.generation,
+            })
+        );
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&conflict_session_id)
+                .await
+                .expect("second conflict attach"),
+            AttachReconnectAttemptResult::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id: conflict_session_id,
+                task_id: conflict_task_id,
+                generation: conflict_lease.generation,
+            })
         );
     }
 
