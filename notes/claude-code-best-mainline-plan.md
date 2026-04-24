@@ -585,12 +585,13 @@ cargo fmt --check
 
 ### Phase 34: Control Request Foundation
 
-- [ ] 在 `core` 定义独立 control request contract：request id、request kind、request state、resolution summary。
-- [ ] 把 pending approval 从“特例 handle + request_id”推进成更通用的 control request skeleton；先覆盖 approval / deny / cancel 这一类现有边界。
-- [ ] 在 `runtime` / `session` 让 control request 进入 snapshot / replay / inspection，而不是只活在即时 helper 和 live handle 上。
+- [x] 第一执行切片：在 `core` 定义最小 control request contract，只先落 `ControlRequestId`、`ControlRequestKind`、`ControlRequestState`、`ControlRequestResolutionSummary`、`ControlRequestTarget`、`ControlRequestRecord`，保持 transport-neutral。
+- [x] 第一执行切片：把当前 pending approval 映射成第一版 `ControlRequestRecord`；优先复用 `PendingToolApproval.request_id`，legacy / event-only pending approval 在缺失 `request_id` 时回退到稳定的兼容 request id。
+- [x] 第一执行切片：在 `runtime` / `session` 增加最小统一 inspection，至少能看见 active pending approval，以及 cancelled session 的 resolved control-request-shaped summary。
+- [x] 第一执行切片：补 `core` / `runtime` / `session` targeted tests，并同步 README / 本文 checklist / 中文教程。
+- [ ] 后续切片：把 approve / deny / cancel / interrupt 的 resolution path 继续收口到统一 control request lifecycle，而不是仍然散在 helper / handle / boundary enum 里。
+- [ ] 后续切片：扩展 control request inspection，覆盖 stale / ownership / boundary rejection 等更完整的 Phase 34 matrix。
 - [ ] 保持现有 same-process API 可用；本阶段不承诺 websocket/bridge/remote transport。
-- [ ] 补 `core` / `runtime` / `session` targeted tests。
-- [ ] 同步 README、本文 checklist 和中文教程。
 
 完成标准：
 

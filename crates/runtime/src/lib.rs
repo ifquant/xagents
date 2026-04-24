@@ -15,21 +15,21 @@ use xagents_brains::{
 };
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CancelSessionCommandOutput,
-    CompactionArtifactV2, ControlPlaneBudgetSnapshot, CriticReviewMode, CriticReviewObservation,
-    DelegationMemoryEntry, DelegationMergeDirective, DelegationObservation, DelegationRequest,
-    DelegationResult, DelegationResultContract, DelegationResultKind, DelegationResultPayload,
-    DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest, Message,
-    MessageRole, ModelFollowUpDirective, PendingToolApproval, PendingToolApprovalId,
-    PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
-    PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-    PlanningTraceId, QueueUpdateAction, RecoveryClass, ResumeConfirmationPattern,
-    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
-    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
-    RuntimeCommand, RuntimeCommandId, RuntimeCommandMetadata, RuntimeCommandOutput,
-    RuntimeCommandResult, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
-    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, WorkerSpawnStrategy,
+    CompactionArtifactV2, ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestRecord,
+    CriticReviewMode, CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
+    DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
+    DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
+    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
+    PendingToolApproval, PendingToolApprovalId, PermissionDeniedObservation, PlanControlKind,
+    PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
+    PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
+    RecoveryClass, ResumeConfirmationPattern, ResumeConfirmationSource,
+    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
+    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
+    RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult, SessionCompaction,
+    SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue,
+    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
+    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -6750,6 +6750,63 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn inspect_control_request(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<ControlRequestRecord>> {
+        match self.inspect_session_control_boundary(session_id).await? {
+            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+                Ok(Some(ControlRequestRecord::pending_tool_approval(
+                    handle.session_id,
+                    handle.task_id,
+                    &handle.pending_approval,
+                )))
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                let record = self.session_store.resume(session_id).await.ok();
+                let request_id = record
+                    .as_ref()
+                    .and_then(|record| record.latest_snapshot.as_ref())
+                    .map(|snapshot| {
+                        ControlRequestId::fallback_session_cancel(
+                            &snapshot.session_id,
+                            snapshot.seq,
+                        )
+                    })
+                    .unwrap_or_else(|| ControlRequestId::fallback_session_cancel(session_id, 0));
+                let reason = record
+                    .as_ref()
+                    .and_then(|record| record.inspect_control_request())
+                    .and_then(|request| match request.summary {
+                        Some(xagents_core::ControlRequestResolutionSummary::Cancelled {
+                            reason,
+                        }) => reason,
+                        None => None,
+                    })
+                    .or_else(|| {
+                        boundary.final_output.as_deref().and_then(|output| {
+                            output
+                                .strip_prefix("session cancelled: ")
+                                .map(str::to_string)
+                        })
+                    });
+                Ok(Some(ControlRequestRecord::cancelled_session(
+                    request_id,
+                    boundary.session_id,
+                    boundary.task_id,
+                    boundary.live_generation,
+                    reason,
+                )))
+            }
+            SessionControlBoundaryInspection::Attached(_)
+            | SessionControlBoundaryInspection::Terminalizing(_)
+            | SessionControlBoundaryInspection::Completed(_)
+            | SessionControlBoundaryInspection::Failed(_)
+            | SessionControlBoundaryInspection::TimedOut(_)
+            | SessionControlBoundaryInspection::Missing => Ok(None),
+        }
+    }
+
     pub async fn inspect_attach_reconnect_admission(
         &self,
         session_id: &SessionId,
@@ -7772,8 +7829,9 @@ mod tests {
         ActionProvider, BrainRegistry, KnowledgeProvider, ModelProvider, NullBrainProvider,
     };
     use xagents_core::{
-        ExecutionState, PlanControlKindHistoryEntry, PlanControlMetadata, ResumedAppendState,
-        ToolPermissionLevel, ToolSpec,
+        ControlRequestKind, ControlRequestResolutionSummary, ControlRequestState, ExecutionState,
+        PlanControlKindHistoryEntry, PlanControlMetadata, ResumedAppendState, ToolPermissionLevel,
+        ToolSpec,
     };
     use xagents_session::FileSessionStore;
     use xagents_tools::{BasicToolExecutor, ToolOutputStream};
@@ -10783,6 +10841,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_control_request_reports_pending_tool_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'pending request\\n'".to_string(), profile)
+            .await
+            .expect("start pending task");
+
+        let control_request = runtime
+            .inspect_control_request(&pending.session_id)
+            .await
+            .expect("inspect control request")
+            .expect("pending control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(control_request.state, ControlRequestState::Open);
+        assert_eq!(control_request.target.session_id, pending.session_id);
+        assert_eq!(control_request.target.task_id, Some(pending.task_id));
+        assert!(control_request.target.tool_call_id.is_some());
+        assert!(control_request.summary.is_none());
+    }
+
+    #[tokio::test]
     async fn inspect_session_control_boundary_reports_persisted_cancelled_boundary() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -10808,6 +10892,41 @@ mod tests {
                 task_id: cancelled.task_id,
                 live_generation: None,
                 final_output: Some("session cancelled: user interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_projects_cancelled_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'cancel request\\n'".to_string(), profile)
+            .await
+            .expect("start pending task");
+        let cancelled = runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        let control_request = runtime
+            .inspect_control_request(&pending.session_id)
+            .await
+            .expect("inspect control request")
+            .expect("cancel control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::SessionCancel);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(control_request.target.session_id, pending.session_id);
+        assert_eq!(control_request.target.task_id, Some(cancelled.task_id));
+        assert_eq!(control_request.target.live_generation, None);
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Cancelled {
+                reason: Some("user interrupt".to_string()),
             })
         );
     }

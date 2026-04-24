@@ -102,6 +102,13 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 这一步仍然只是 runtime library 内部的 same-process visibility 收口，不是新的 attach/reconnect control plane，也不是 CLI attach 或 bridge/remote protocol。
 
+在这层 boundary inspection 之上，Phase 34 现在已经落下第一条更小的 control-request foundation 切片：`xagents-core` 新增了 transport-neutral 的 `ControlRequestRecord` / `ControlRequestId` / `ControlRequestKind` / `ControlRequestState` / `ControlRequestResolutionSummary` / `ControlRequestTarget` 最小 contract，`xagents-session` 和 `xagents-runtime` 则先把两类当前最稳定的边界投影进去：
+
+- active pending approval 会被映射成 `ToolApproval` 类型的 open control request
+- cancelled session 会被映射成 `SessionCancel` 类型的 resolved control request summary
+
+这里故意只先覆盖这两类已经有真实 runtime/session persistence 支撑的边界。approve / deny / interrupt 的统一 resolver contract、reconnect ownership rejection、以及任何 websocket / bridge / remote transport 仍然留在 Phase 34 后续切片。
+
 在统一 inspection 之上，runtime 现在还额外提供了一个更聚焦的 typed attach/reconnect admission inspection：它直接把当前 `SessionControlBoundaryInspection` 投影成“同一进程里的新调用方现在能不能按这个 `session_id` attach/reconnect”。这个只读结果会显式区分：
 
 - 当前 live generation 可 attach，返回 `LiveSessionHandle`

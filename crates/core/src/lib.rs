@@ -32,8 +32,21 @@ id_type!(SessionId);
 id_type!(EventId);
 id_type!(ToolCallId);
 id_type!(PendingToolApprovalId);
+id_type!(ControlRequestId);
 id_type!(PlanningTraceId);
 id_type!(TaskStepId);
+
+impl From<&PendingToolApprovalId> for ControlRequestId {
+    fn from(value: &PendingToolApprovalId) -> Self {
+        Self(value.0.clone())
+    }
+}
+
+impl From<PendingToolApprovalId> for ControlRequestId {
+    fn from(value: PendingToolApprovalId) -> Self {
+        Self(value.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommandId {
@@ -175,6 +188,115 @@ pub struct PendingToolApproval {
     #[serde(default)]
     pub worker_source_request: Option<String>,
     pub call: ToolCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ControlRequestKind {
+    ToolApproval,
+    SessionCancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ControlRequestState {
+    Open,
+    Resolved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ControlRequestResolutionSummary {
+    Cancelled {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlRequestTarget {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub task_id: Option<TaskId>,
+    #[serde(default)]
+    pub tool_call_id: Option<ToolCallId>,
+    #[serde(default)]
+    pub live_generation: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ControlRequestRecord {
+    pub request_id: ControlRequestId,
+    pub kind: ControlRequestKind,
+    pub target: ControlRequestTarget,
+    pub state: ControlRequestState,
+    #[serde(default)]
+    pub summary: Option<ControlRequestResolutionSummary>,
+}
+
+impl ControlRequestId {
+    #[must_use]
+    pub fn fallback_pending_tool_approval(session_id: &SessionId, call_id: &ToolCallId) -> Self {
+        Self(format!(
+            "legacy-pending-approval:{}:{}",
+            session_id.0, call_id.0
+        ))
+    }
+
+    #[must_use]
+    pub fn fallback_session_cancel(session_id: &SessionId, seq: u64) -> Self {
+        Self(format!("legacy-session-cancel:{}:{seq}", session_id.0))
+    }
+}
+
+impl ControlRequestRecord {
+    #[must_use]
+    pub fn pending_tool_approval(
+        session_id: SessionId,
+        task_id: Option<TaskId>,
+        pending_approval: &PendingToolApproval,
+    ) -> Self {
+        Self {
+            request_id: pending_approval
+                .request_id
+                .as_ref()
+                .map(ControlRequestId::from)
+                .unwrap_or_else(|| {
+                    ControlRequestId::fallback_pending_tool_approval(
+                        &session_id,
+                        &pending_approval.call.id,
+                    )
+                }),
+            kind: ControlRequestKind::ToolApproval,
+            target: ControlRequestTarget {
+                session_id,
+                task_id,
+                tool_call_id: Some(pending_approval.call.id.clone()),
+                live_generation: None,
+            },
+            state: ControlRequestState::Open,
+            summary: None,
+        }
+    }
+
+    #[must_use]
+    pub fn cancelled_session(
+        request_id: ControlRequestId,
+        session_id: SessionId,
+        task_id: TaskId,
+        live_generation: Option<u64>,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            request_id,
+            kind: ControlRequestKind::SessionCancel,
+            target: ControlRequestTarget {
+                session_id,
+                task_id: Some(task_id),
+                tool_call_id: None,
+                live_generation,
+            },
+            state: ControlRequestState::Resolved,
+            summary: Some(ControlRequestResolutionSummary::Cancelled { reason }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1219,6 +1341,71 @@ mod tests {
             pending.worker_prompt.as_deref(),
             Some("shell:printf legacy")
         );
+    }
+
+    #[test]
+    fn control_request_record_reuses_pending_request_id_when_present() {
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let request_id = PendingToolApprovalId::new();
+        let pending = PendingToolApproval {
+            request_id: Some(request_id.clone()),
+            trace_id: None,
+            task_step_id: None,
+            turn_index: None,
+            worker_prompt: None,
+            worker_source_request: None,
+            call: ToolCall {
+                id: ToolCallId::new(),
+                tool_name: "shell".to_string(),
+                arguments: Value::Null,
+                requested_by: AgentId::new(),
+            },
+        };
+
+        let record = ControlRequestRecord::pending_tool_approval(
+            session_id.clone(),
+            Some(task_id.clone()),
+            &pending,
+        );
+
+        assert_eq!(record.request_id, ControlRequestId::from(request_id));
+        assert_eq!(record.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(record.state, ControlRequestState::Open);
+        assert_eq!(record.target.session_id, session_id);
+        assert_eq!(record.target.task_id, Some(task_id));
+        assert_eq!(record.target.tool_call_id, Some(pending.call.id));
+        assert_eq!(record.summary, None);
+    }
+
+    #[test]
+    fn control_request_record_falls_back_for_legacy_pending_request_without_request_id() {
+        let session_id = SessionId("session-legacy".to_string());
+        let call_id = ToolCallId("call-legacy".to_string());
+        let pending = PendingToolApproval {
+            request_id: None,
+            trace_id: None,
+            task_step_id: None,
+            turn_index: None,
+            worker_prompt: None,
+            worker_source_request: None,
+            call: ToolCall {
+                id: call_id,
+                tool_name: "shell".to_string(),
+                arguments: Value::Null,
+                requested_by: AgentId::new(),
+            },
+        };
+
+        let record =
+            ControlRequestRecord::pending_tool_approval(session_id.clone(), None, &pending);
+
+        assert_eq!(
+            record.request_id,
+            ControlRequestId("legacy-pending-approval:session-legacy:call-legacy".to_string())
+        );
+        assert_eq!(record.target.session_id, session_id);
+        assert_eq!(record.state, ControlRequestState::Open);
     }
 
     #[test]

@@ -8,10 +8,10 @@ use tokio::fs;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
-    ControlPlaneBudgetSnapshot, ExecutionEvent, PendingToolApproval, PlanControlKind,
-    PlannedExecutionPath, PlannerObservation, PlanningTraceId, QueueUpdateAction,
-    ResumeConfirmationPattern, ResumeProvenance, ResumeStopReason, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot,
+    ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestRecord, ExecutionEvent,
+    PendingToolApproval, PlanControlKind, PlannedExecutionPath, PlannerObservation,
+    PlanningTraceId, QueueUpdateAction, ResumeConfirmationPattern, ResumeProvenance,
+    ResumeStopReason, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
 };
 
 pub use xagents_core::ResumeConfirmationSource;
@@ -316,6 +316,21 @@ impl ResumedContext {
 }
 
 impl SessionRecord {
+    fn cancelled_reason_from_events(events: &[ExecutionEvent]) -> Option<String> {
+        events.iter().rev().find_map(|event| match event {
+            ExecutionEvent::SessionCancelled { reason } => Some(reason.clone()),
+            _ => None,
+        })
+    }
+
+    fn cancelled_reason_from_snapshot(snapshot: &SessionSnapshot) -> Option<String> {
+        snapshot
+            .final_output
+            .as_deref()
+            .and_then(|output| output.strip_prefix("session cancelled: "))
+            .map(ToOwned::to_owned)
+    }
+
     #[must_use]
     pub fn pending_tool_approval_from_events(
         events: &[ExecutionEvent],
@@ -436,6 +451,35 @@ impl SessionRecord {
             turns_completed,
             final_output,
         }
+    }
+
+    #[must_use]
+    pub fn inspect_control_request(&self) -> Option<ControlRequestRecord> {
+        if let Some(pending_approval) = self.pending_tool_approval_for_resume() {
+            return Some(ControlRequestRecord::pending_tool_approval(
+                self.session_id.clone(),
+                self.latest_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.task_id.clone()),
+                &pending_approval,
+            ));
+        }
+
+        let snapshot = self.latest_snapshot.as_ref()?;
+        if snapshot.state != xagents_core::ExecutionState::Cancelled {
+            return None;
+        }
+
+        let reason = Self::cancelled_reason_from_events(&self.events)
+            .or_else(|| Self::cancelled_reason_from_snapshot(snapshot));
+
+        Some(ControlRequestRecord::cancelled_session(
+            ControlRequestId::fallback_session_cancel(&snapshot.session_id, snapshot.seq),
+            snapshot.session_id.clone(),
+            snapshot.task_id.clone(),
+            None,
+            reason,
+        ))
     }
 
     #[must_use]
@@ -2595,10 +2639,11 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use xagents_core::{
-        AgentId, AgentRole, ExecutionState, PendingToolApprovalId, PlanControlMetadata,
-        PlanDecision, PlannerObservation, QueueUpdateAction, ResumeProvenance, ResumedAppendState,
-        TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, ToolCall,
-        ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult,
+        AgentId, AgentRole, ControlRequestKind, ControlRequestState, ExecutionState,
+        PendingToolApprovalId, PlanControlMetadata, PlanDecision, PlannerObservation,
+        QueueUpdateAction, ResumeProvenance, ResumedAppendState, TaskId, TaskQueue, TaskStep,
+        TaskStepId, TaskStepKind, TaskStepStatus, ToolCall, ToolCallId, ToolError, ToolErrorKind,
+        ToolFailureObservation, ToolResult,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -3081,6 +3126,130 @@ mod tests {
         assert_eq!(recovered.trace_id, pending.trace_id);
         assert_eq!(recovered.task_step_id, pending.task_step_id);
         assert_eq!(recovered.call, call);
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_falls_back_for_legacy_pending_snapshot_without_request_id() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId("session-legacy".to_string());
+        let task_id = TaskId("task-legacy".to_string());
+        let call = ToolCall {
+            id: ToolCallId("call-legacy".to_string()),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf legacy" }),
+            requested_by: AgentId::new(),
+        };
+        let pending = PendingToolApproval {
+            request_id: None,
+            trace_id: None,
+            task_step_id: None,
+            turn_index: Some(1),
+            worker_prompt: Some("shell:printf legacy".to_string()),
+            worker_source_request: Some("run legacy".to_string()),
+            call: call.clone(),
+        };
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run legacy".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::WaitingForApproval,
+                final_output: Some("waiting for approval".to_string()),
+                pending_approval: Some(pending),
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
+
+        let record = store.resume(&session_id).await.expect("resume");
+        let control_request = record.inspect_control_request().expect("control request");
+
+        assert_eq!(
+            control_request.request_id.0,
+            "legacy-pending-approval:session-legacy:call-legacy"
+        );
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(control_request.state, ControlRequestState::Open);
+        assert_eq!(control_request.target.task_id, Some(task_id));
+        assert_eq!(control_request.target.tool_call_id, Some(call.id));
+        assert_eq!(control_request.summary, None);
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_projects_cancelled_snapshot_into_resolved_summary() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId("session-cancelled".to_string());
+        let task_id = TaskId("task-cancelled".to_string());
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run cancel".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionCancelled {
+                    reason: "user interrupt".to_string(),
+                },
+            )
+            .await
+            .expect("append cancelled");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 2,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Cancelled,
+                final_output: Some("session cancelled: user interrupt".to_string()),
+                pending_approval: None,
+                events_written: 2,
+            })
+            .await
+            .expect("snapshot");
+
+        let record = store.resume(&session_id).await.expect("resume");
+        let control_request = record.inspect_control_request().expect("control request");
+
+        assert_eq!(
+            control_request.request_id.0,
+            "legacy-session-cancel:session-cancelled:2"
+        );
+        assert_eq!(control_request.kind, ControlRequestKind::SessionCancel);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(control_request.target.session_id, session_id);
+        assert_eq!(control_request.target.task_id, Some(task_id));
+        assert_eq!(control_request.target.live_generation, None);
+        assert_eq!(
+            control_request.summary,
+            Some(xagents_core::ControlRequestResolutionSummary::Cancelled {
+                reason: Some("user interrupt".to_string()),
+            })
+        );
     }
 
     #[tokio::test]
