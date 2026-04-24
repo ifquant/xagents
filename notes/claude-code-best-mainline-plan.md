@@ -593,6 +593,7 @@ cargo fmt --check
 - [x] 第三执行切片：保持现有 `approve_pending_tool_call*` / `deny_pending_tool_call*` public API 不变，但在 `runtime` 内把 approve / deny 的 pending approval resolution path 收口到共享 workflow，统一 boundary extraction、`request_id`/`call_id` 匹配和 resolution bookkeeping。
 - [x] 第五执行切片：保持现有 `cancel_session(...)` / `interrupt_live_session(...)` / `interrupt_attached_reconnect_session(...)` public API 不变，但在 `runtime` 内把 session cancel resolution path 收口到共享 workflow，统一 prepare / run / finalize bookkeeping，并保持 stale live handle / stale reconnect claim 先失败、且不会污染当前 control-request observation。
 - [x] Review fix：补并发 cancel resolution 回归覆盖，锁住同一 session 上双 `cancel_session(...)` 与 `cancel_session(...)` / `interrupt_live_session(...)` 竞态只会收敛为一条 cancel resolution，不会重复写 `SessionCancelled` / `SessionSnapshotted`，也不会投影出自相矛盾的 control request。
+- [x] Review fix follow-up：让 per-session cancel lock registry 在成功和报错路径结束后都能自清理，避免伪造 `session_id` 无限堆积；同时把并发 cancel 测试 hook 改成按 `session_id` 隔离，避免并行测试互相覆盖。
 - [ ] 后续切片：继续把更高层 stop / interrupt orchestration 从 helper / handle / boundary enum 收口到统一 control request lifecycle / runtime hook，而不是把 same-process control surface 永远散落在各处。
 - [x] 第四执行切片：扩展 control request inspection，新增 runtime-only matrix projection，把当前 `ControlRequestRecord` 与 stale-handle / ownership conflict / boundary rejection 放进同一 typed family；保持既有 inspect / attach / resolve public API 语义不变。
 - [x] Review fix：matrix inspection 改为基于单次共享 observation 投影 request 与 boundary / handle state，避免跨多次 await 拼出自相矛盾的组合；并补回归测试覆盖“先观察、后 cancel / claim”的旧竞态窗口。

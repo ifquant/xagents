@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, timeout};
 use tracing::instrument;
@@ -1031,6 +1031,13 @@ struct ReservedLiveSession {
     lease: LiveSessionLease,
 }
 
+struct SessionCancelResolutionGuard {
+    session_id: SessionId,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    registry: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
 #[derive(Clone, Debug)]
 struct ReconnectOwnershipState {
     generation: u64,
@@ -1229,7 +1236,7 @@ impl AgentRuntime {
     async fn lock_session_cancel_resolution(
         &self,
         session_id: &SessionId,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
+    ) -> SessionCancelResolutionGuard {
         let lock = {
             let mut locks = self
                 .session_cancel_resolution_locks
@@ -1240,7 +1247,21 @@ impl AgentRuntime {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        lock.lock_owned().await
+        let guard = lock.clone().lock_owned().await;
+        SessionCancelResolutionGuard {
+            session_id: session_id.clone(),
+            lock,
+            guard: Some(guard),
+            registry: Arc::clone(&self.session_cancel_resolution_locks),
+        }
+    }
+
+    #[cfg(test)]
+    fn session_cancel_resolution_lock_count(&self) -> usize {
+        self.session_cancel_resolution_locks
+            .lock()
+            .expect("session cancel resolution lock registry")
+            .len()
     }
 
     fn running_tool_cancellation(&self, session_id: &SessionId) -> Option<ToolCancellationHandle> {
@@ -8040,6 +8061,25 @@ impl AgentRuntime {
     }
 }
 
+impl Drop for SessionCancelResolutionGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        if Arc::strong_count(&self.lock) != 2 {
+            return;
+        }
+        let mut registry = self
+            .registry
+            .lock()
+            .expect("session cancel resolution lock registry");
+        if registry
+            .get(&self.session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.lock))
+        {
+            registry.remove(&self.session_id);
+        }
+    }
+}
+
 #[cfg(not(test))]
 async fn wait_for_matrix_observation_test_hook(_session_id: &SessionId) {}
 
@@ -8081,24 +8121,23 @@ async fn wait_for_matrix_observation_test_hook(session_id: &SessionId) {
 #[cfg(test)]
 #[derive(Clone)]
 struct SessionCancelResolutionTestHook {
-    session_id: SessionId,
     observed: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
-static SESSION_CANCEL_RESOLUTION_TEST_HOOK: Mutex<Option<SessionCancelResolutionTestHook>> =
-    Mutex::new(None);
+static SESSION_CANCEL_RESOLUTION_TEST_HOOKS: LazyLock<
+    Mutex<HashMap<SessionId, SessionCancelResolutionTestHook>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
 async fn wait_for_session_cancel_resolution_test_hook(session_id: &SessionId) {
     let hook = {
-        SESSION_CANCEL_RESOLUTION_TEST_HOOK
+        SESSION_CANCEL_RESOLUTION_TEST_HOOKS
             .lock()
             .expect("session cancel resolution test hook")
-            .as_ref()
-            .filter(|hook| hook.session_id == *session_id)
+            .get(session_id)
             .cloned()
     };
     if let Some(hook) = hook
@@ -9030,23 +9069,25 @@ mod tests {
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
         let observed = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        *SESSION_CANCEL_RESOLUTION_TEST_HOOK
+        SESSION_CANCEL_RESOLUTION_TEST_HOOKS
             .lock()
-            .expect("session cancel resolution test hook") =
-            Some(SessionCancelResolutionTestHook {
-                session_id,
-                observed: observed.clone(),
-                release: release.clone(),
-                armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            });
+            .expect("session cancel resolution test hook")
+            .insert(
+                session_id.clone(),
+                SessionCancelResolutionTestHook {
+                    observed: observed.clone(),
+                    release: release.clone(),
+                    armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                },
+            );
         (observed, release)
     }
 
-    fn clear_session_cancel_resolution_test_hook() {
-        SESSION_CANCEL_RESOLUTION_TEST_HOOK
+    fn clear_session_cancel_resolution_test_hook(session_id: &SessionId) {
+        SESSION_CANCEL_RESOLUTION_TEST_HOOKS
             .lock()
             .expect("session cancel resolution test hook")
-            .take();
+            .remove(session_id);
     }
 
     fn cancelled_reason(final_output: &str) -> &str {
@@ -14170,7 +14211,7 @@ mod tests {
 
         let first = first.await.expect("first join").expect("first cancel");
         let second = second.await.expect("second join").expect("second cancel");
-        clear_session_cancel_resolution_test_hook();
+        clear_session_cancel_resolution_test_hook(&session_id);
 
         assert_eq!(first.state, ExecutionState::Cancelled);
         assert_eq!(second.state, ExecutionState::Cancelled);
@@ -14235,7 +14276,7 @@ mod tests {
             .await
             .expect("interrupt join")
             .expect("live-handle interrupt");
-        clear_session_cancel_resolution_test_hook();
+        clear_session_cancel_resolution_test_hook(&session_id);
 
         assert_eq!(cancel.state, ExecutionState::Cancelled);
         assert_eq!(interrupt.state, ExecutionState::Cancelled);
@@ -14246,6 +14287,76 @@ mod tests {
         let winner_reason = cancelled_reason(&cancel.final_output).to_string();
         assert!(winner_reason == "session-id cancel" || winner_reason == "live-handle interrupt");
         assert_single_cancel_resolution(&runtime, &session_id, &task_id, &winner_reason).await;
+    }
+
+    #[tokio::test]
+    async fn session_cancel_resolution_lock_registry_cleans_up_after_success_and_error_paths() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let success_session_id = SessionId("cancel-lock-cleanup-success".to_string());
+        let success_task_id = TaskId::new();
+        runtime.register_live_session(&success_session_id, &success_task_id);
+        runtime
+            .cancel_session(success_session_id.clone(), "success cleanup".to_string())
+            .await
+            .expect("successful cancel");
+        assert_eq!(runtime.session_cancel_resolution_lock_count(), 0);
+
+        for suffix in ["missing-a", "missing-b", "missing-c"] {
+            let missing_session_id = SessionId(format!("cancel-lock-cleanup-{suffix}"));
+            let error = runtime
+                .cancel_session(missing_session_id, "missing cleanup".to_string())
+                .await
+                .expect_err("missing session should fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot cancel session without snapshot")
+            );
+        }
+
+        assert_eq!(runtime.session_cancel_resolution_lock_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn session_cancel_resolution_test_hooks_are_isolated_per_session() {
+        let first_session_id = SessionId("cancel-hook-session-a".to_string());
+        let second_session_id = SessionId("cancel-hook-session-b".to_string());
+        let (first_observed, first_release) =
+            install_session_cancel_resolution_test_hook(first_session_id.clone());
+        let (second_observed, second_release) =
+            install_session_cancel_resolution_test_hook(second_session_id.clone());
+
+        let first_wait = tokio::spawn({
+            let session_id = first_session_id.clone();
+            async move { wait_for_session_cancel_resolution_test_hook(&session_id).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), first_observed.notified())
+            .await
+            .expect("first hook should fire");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), second_observed.notified())
+                .await
+                .is_err(),
+            "session-specific hook should not be overwritten by another session"
+        );
+
+        first_release.notify_waiters();
+        first_wait.await.expect("first wait join");
+
+        let second_wait = tokio::spawn({
+            let session_id = second_session_id.clone();
+            async move { wait_for_session_cancel_resolution_test_hook(&session_id).await }
+        });
+
+        second_observed.notified().await;
+        second_release.notify_waiters();
+
+        second_wait.await.expect("second wait join");
+        clear_session_cancel_resolution_test_hook(&first_session_id);
+        clear_session_cancel_resolution_test_hook(&second_session_id);
     }
 
     #[tokio::test]
