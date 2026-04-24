@@ -134,6 +134,8 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 这两层 matrix 只是把现有 inspection 结果按 control-request 视角重新投影出来，不会替换旧的 `inspect_control_request(...)`、`inspect_pending_tool_approval_handle(...)`、`inspect_claim_aware_reconnect_admission(...)`，也不会改 CLI、bridge 或 raw mutator 语义。
 
+这层 matrix 现在还额外保证“单次返回值内部自洽”：每次 matrix 都会先抓取一次共享底层 observation，再从这同一份 observation 投影出 request 和 boundary / handle state，而不是分多次 `await` 去拼装可能彼此跨时态的结果。也就是说，调用方看到的不会再是 `Some(Open)` request 配上已经变成 `Cancelled` / `Completed` 的 boundary，或者 `NotWaiting` 却还带着旧的 open request 这类自相矛盾组合。
+
 在统一 inspection 之上，runtime 现在还额外提供了一个更聚焦的 typed attach/reconnect admission inspection：它直接把当前 `SessionControlBoundaryInspection` 投影成“同一进程里的新调用方现在能不能按这个 `session_id` attach/reconnect”。这个只读结果会显式区分：
 
 - 当前 live generation 可 attach，返回 `LiveSessionHandle`
@@ -269,7 +271,7 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 
 如果调用方不想自己 fan out 到 `inspect_live_session(...)`、`inspect_pending_tool_approval(...)` 和 snapshot state，也可以直接使用 unified runtime inspection：它会把 live attach、waiting approval、cancelled、terminalizing 和 persisted terminal states 收口成一个 typed answer。若调用方关心的不是“谁在拥有 control boundary”，而是“我这个新同进程调用方现在能不能 attach/reconnect”，则可以直接调用 attach/reconnect admission inspection，或者一步走 atomic attempt API；前者保留 inspection 语义，后者直接返回 attached handle 或同样 typed 的 blocked reason。三者都依旧只是同进程 runtime 可见性/控制辅助，不会改变 live attach admission、pending approval resolve 规则，也不会让 CLI 自动获得 attach/reconnect 语义。
 
-如果调用方关心的是“当前 control request 本身”和“为什么这个 request 现在不能继续被当前调用方解析/接管”，则应该改用新的 matrix API：`inspect_control_request_matrix(...)` 负责把 request projection 和 ownership / boundary rejection 放进同一个 typed answer，`inspect_pending_tool_approval_handle_matrix(...)` 则负责把已有 handle 投影成 `Current` / `MissingSnapshot` / `StaleHandle` / `NotWaiting` / `Cancelled`。这仍然只停留在 runtime-only 层，不会新增 CLI protocol。
+如果调用方关心的是“当前 control request 本身”和“为什么这个 request 现在不能继续被当前调用方解析/接管”，则应该改用新的 matrix API：`inspect_control_request_matrix(...)` 负责把 request projection 和 ownership / boundary rejection 放进同一个 typed answer，`inspect_pending_tool_approval_handle_matrix(...)` 则负责把已有 handle 投影成 `Current` / `MissingSnapshot` / `StaleHandle` / `NotWaiting` / `Cancelled`。这两条 API 现在都会从单次共享 observation 投影结果，因此更适合作为上层 same-process control UI / adapter 的读取入口；它们仍然只停留在 runtime-only 层，不会新增 CLI protocol。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 

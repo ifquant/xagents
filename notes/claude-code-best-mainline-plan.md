@@ -593,6 +593,7 @@ cargo fmt --check
 - [x] 第三执行切片：保持现有 `approve_pending_tool_call*` / `deny_pending_tool_call*` public API 不变，但在 `runtime` 内把 approve / deny 的 pending approval resolution path 收口到共享 workflow，统一 boundary extraction、`request_id`/`call_id` 匹配和 resolution bookkeeping。
 - [ ] 后续切片：把 approve / deny / cancel / interrupt 的 resolution path 继续收口到统一 control request lifecycle，而不是仍然散在 helper / handle / boundary enum 里。
 - [x] 第四执行切片：扩展 control request inspection，新增 runtime-only matrix projection，把当前 `ControlRequestRecord` 与 stale-handle / ownership conflict / boundary rejection 放进同一 typed family；保持既有 inspect / attach / resolve public API 语义不变。
+- [x] Review fix：matrix inspection 改为基于单次共享 observation 投影 request 与 boundary / handle state，避免跨多次 await 拼出自相矛盾的组合；并补回归测试覆盖“先观察、后 cancel / claim”的旧竞态窗口。
 - [ ] 保持现有 same-process API 可用；本阶段不承诺 websocket/bridge/remote transport。
 
 完成标准：

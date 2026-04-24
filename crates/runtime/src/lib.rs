@@ -253,6 +253,17 @@ struct PreparedPendingToolApprovalResolution {
     last_compaction_seq: Option<u64>,
 }
 
+struct SessionControlObservation {
+    record: SessionRecord,
+    boundary: SessionControlBoundaryInspection,
+    claim_aware_boundary: ClaimAwareReconnectAdmissionInspection,
+}
+
+struct PendingToolApprovalObservation {
+    request: Option<ControlRequestRecord>,
+    inspection: PendingToolApprovalInspection,
+}
+
 impl PreparedPendingToolApprovalResolution {
     fn turn_index(&self) -> u32 {
         self.pending.turn_index.unwrap_or(self.turns_completed)
@@ -6664,27 +6675,10 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
     ) -> Result<PendingToolApprovalInspection> {
-        let record = self.session_store.resume(session_id).await?;
-        if let Some(snapshot) = record.latest_snapshot.as_ref()
-            && snapshot.state == ExecutionState::Cancelled
-        {
-            return Ok(PendingToolApprovalInspection::Cancelled {
-                task_id: snapshot.task_id.clone(),
-            });
-        }
-        if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
-            return Ok(PendingToolApprovalInspection::Waiting(
-                PendingToolApprovalHandle {
-                    session_id: session_id.clone(),
-                    task_id: record
-                        .latest_snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.task_id.clone()),
-                    pending_approval,
-                },
-            ));
-        }
-        Ok(PendingToolApprovalInspection::NotWaiting)
+        Ok(self
+            .observe_pending_tool_approval(session_id)
+            .await?
+            .inspection)
     }
 
     pub async fn inspect_pending_tool_approval_handle(
@@ -6726,180 +6720,35 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
     ) -> Result<SessionControlBoundaryInspection> {
-        let mut live_cancelled_task_id = None;
-        let mut live_cancelled_generation = None;
-        match self.inspect_live_session_attach(session_id) {
-            LiveSessionAttachResult::Attached(handle) => {
-                return Ok(SessionControlBoundaryInspection::Attached(handle));
-            }
-            LiveSessionAttachResult::Cancelled {
-                task_id,
-                generation,
-            } => {
-                live_cancelled_task_id = Some(task_id);
-                live_cancelled_generation = Some(generation);
-            }
-            LiveSessionAttachResult::Terminalizing {
-                task_id,
-                generation,
-            } => {
-                return Ok(SessionControlBoundaryInspection::Terminalizing(
-                    LiveSessionHandle {
-                        session_id: session_id.clone(),
-                        task_id,
-                        generation,
-                    },
-                ));
-            }
-            LiveSessionAttachResult::NotLive => {}
-        }
-
-        let record = self.session_store.resume(session_id).await?;
-        if let Some(snapshot) = record.latest_snapshot.as_ref() {
-            if snapshot.state == ExecutionState::Cancelled {
-                return Ok(SessionControlBoundaryInspection::Cancelled(
-                    CancelledSessionBoundary {
-                        session_id: session_id.clone(),
-                        task_id: snapshot.task_id.clone(),
-                        live_generation: live_cancelled_generation,
-                        final_output: snapshot.final_output.clone(),
-                    },
-                ));
-            }
-        }
-
-        if let Some(generation) = live_cancelled_generation {
-            let task_id = live_cancelled_task_id
-                .or_else(|| {
-                    record
-                        .latest_snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.task_id.clone())
-                })
-                .ok_or_else(|| anyhow!("cancelled live session is missing task id"))?;
-            return Ok(SessionControlBoundaryInspection::Cancelled(
-                CancelledSessionBoundary {
-                    session_id: session_id.clone(),
-                    task_id,
-                    live_generation: Some(generation),
-                    final_output: Some("session cancelled".to_string()),
-                },
-            ));
-        }
-
-        if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
-            return Ok(SessionControlBoundaryInspection::WaitingForApproval(
-                PendingToolApprovalHandle {
-                    session_id: session_id.clone(),
-                    task_id: record
-                        .latest_snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.task_id.clone()),
-                    pending_approval,
-                },
-            ));
-        }
-
-        let Some(snapshot) = record.latest_snapshot.as_ref() else {
-            return Ok(SessionControlBoundaryInspection::Missing);
-        };
-        let boundary = PersistedTerminalSessionBoundary {
-            session_id: session_id.clone(),
-            task_id: snapshot.task_id.clone(),
-            final_output: snapshot.final_output.clone(),
-        };
-        Ok(match snapshot.state {
-            ExecutionState::Completed => SessionControlBoundaryInspection::Completed(boundary),
-            ExecutionState::Failed => SessionControlBoundaryInspection::Failed(boundary),
-            ExecutionState::TimedOut => SessionControlBoundaryInspection::TimedOut(boundary),
-            ExecutionState::Idle
-            | ExecutionState::Running
-            | ExecutionState::WaitingForApproval
-            | ExecutionState::RunningTool
-            | ExecutionState::Cancelled => SessionControlBoundaryInspection::Missing,
-        })
+        Ok(self.observe_session_control(session_id).await?.boundary)
     }
 
     pub async fn inspect_control_request(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<ControlRequestRecord>> {
-        let record = self.session_store.resume(session_id).await.ok();
-        match self.inspect_session_control_boundary(session_id).await? {
-            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
-                Ok(Some(ControlRequestRecord::pending_tool_approval(
-                    handle.session_id,
-                    handle.task_id,
-                    &handle.pending_approval,
-                )))
-            }
-            SessionControlBoundaryInspection::Cancelled(boundary) => {
-                if let Some(control_request) = record
-                    .as_ref()
-                    .and_then(|record| record.inspect_control_request())
-                    .filter(|request| request.kind == ControlRequestKind::ToolApproval)
-                {
-                    return Ok(Some(control_request));
-                }
-
-                let request_id = record
-                    .as_ref()
-                    .and_then(|record| record.latest_snapshot.as_ref())
-                    .map(|snapshot| {
-                        ControlRequestId::fallback_session_cancel(
-                            &snapshot.session_id,
-                            snapshot.seq,
-                        )
-                    })
-                    .unwrap_or_else(|| ControlRequestId::fallback_session_cancel(session_id, 0));
-                let reason = record
-                    .as_ref()
-                    .and_then(|record| record.inspect_control_request())
-                    .and_then(|request| match request.summary {
-                        Some(xagents_core::ControlRequestResolutionSummary::Cancelled {
-                            reason,
-                        }) => reason,
-                        Some(xagents_core::ControlRequestResolutionSummary::Approved)
-                        | Some(xagents_core::ControlRequestResolutionSummary::Denied { .. }) => {
-                            None
-                        }
-                        None => None,
-                    })
-                    .or_else(|| {
-                        boundary.final_output.as_deref().and_then(|output| {
-                            output
-                                .strip_prefix("session cancelled: ")
-                                .map(str::to_string)
-                        })
-                    });
-                Ok(Some(ControlRequestRecord::cancelled_session(
-                    request_id,
-                    boundary.session_id,
-                    boundary.task_id,
-                    boundary.live_generation,
-                    reason,
-                )))
-            }
-            SessionControlBoundaryInspection::Attached(_)
-            | SessionControlBoundaryInspection::Terminalizing(_)
-            | SessionControlBoundaryInspection::Completed(_)
-            | SessionControlBoundaryInspection::Failed(_)
-            | SessionControlBoundaryInspection::TimedOut(_)
-            | SessionControlBoundaryInspection::Missing => {
-                Ok(record.and_then(|record| record.inspect_control_request()))
-            }
-        }
+        let observation = self.observe_session_control(session_id).await?;
+        Ok(Self::control_request_from_session_observation(
+            session_id,
+            &observation.record,
+            &observation.boundary,
+        ))
     }
 
     pub async fn inspect_control_request_matrix(
         &self,
         session_id: &SessionId,
     ) -> Result<ControlRequestInspectionMatrix> {
+        let observation = self.observe_session_control(session_id).await?;
+        wait_for_matrix_observation_test_hook(session_id).await;
         Ok(ControlRequestInspectionMatrix {
-            request: self.inspect_control_request(session_id).await?,
+            request: Self::control_request_from_session_observation(
+                session_id,
+                &observation.record,
+                &observation.boundary,
+            ),
             boundary: Self::control_request_boundary_matrix_from_claim_aware_reconnect_admission(
-                self.inspect_claim_aware_reconnect_admission(session_id)
-                    .await?,
+                observation.claim_aware_boundary,
             ),
         })
     }
@@ -6908,13 +6757,13 @@ impl AgentRuntime {
         &self,
         handle: &PendingToolApprovalHandle,
     ) -> Result<PendingControlRequestHandleInspectionMatrix> {
-        let request = self.inspect_control_request(&handle.session_id).await?;
-        match self
-            .inspect_pending_tool_approval(&handle.session_id)
-            .await?
-        {
+        let observation = self
+            .observe_pending_tool_approval(&handle.session_id)
+            .await?;
+        wait_for_matrix_observation_test_hook(&handle.session_id).await;
+        match observation.inspection {
             PendingToolApprovalInspection::Waiting(current_handle) => {
-                let current_request = request.unwrap_or_else(|| {
+                let current_request = observation.request.unwrap_or_else(|| {
                     Self::control_request_record_from_pending_handle(&current_handle)
                 });
                 match Self::match_pending_tool_approval_handle(&current_handle, handle) {
@@ -6939,10 +6788,15 @@ impl AgentRuntime {
                 }
             }
             PendingToolApprovalInspection::NotWaiting => {
-                Ok(PendingControlRequestHandleInspectionMatrix::NotWaiting { request })
+                Ok(PendingControlRequestHandleInspectionMatrix::NotWaiting {
+                    request: observation.request,
+                })
             }
             PendingToolApprovalInspection::Cancelled { task_id } => {
-                Ok(PendingControlRequestHandleInspectionMatrix::Cancelled { request, task_id })
+                Ok(PendingControlRequestHandleInspectionMatrix::Cancelled {
+                    request: observation.request,
+                    task_id,
+                })
             }
         }
     }
@@ -7172,6 +7026,222 @@ impl AgentRuntime {
             SessionControlBoundaryInspection::Missing => {
                 ClaimAwareReconnectAdmissionInspection::Missing
             }
+        }
+    }
+
+    async fn observe_session_control(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionControlObservation> {
+        let mut live_cancelled_task_id = None;
+        let mut live_cancelled_generation = None;
+        let live_boundary = match self.inspect_live_session_attach(session_id) {
+            LiveSessionAttachResult::Attached(handle) => {
+                Some(SessionControlBoundaryInspection::Attached(handle))
+            }
+            LiveSessionAttachResult::Cancelled {
+                task_id,
+                generation,
+            } => {
+                live_cancelled_task_id = Some(task_id);
+                live_cancelled_generation = Some(generation);
+                None
+            }
+            LiveSessionAttachResult::Terminalizing {
+                task_id,
+                generation,
+            } => Some(SessionControlBoundaryInspection::Terminalizing(
+                LiveSessionHandle {
+                    session_id: session_id.clone(),
+                    task_id,
+                    generation,
+                },
+            )),
+            LiveSessionAttachResult::NotLive => None,
+        };
+
+        let record = self.session_store.resume(session_id).await?;
+        let boundary = if let Some(boundary) = live_boundary {
+            boundary
+        } else if let Some(snapshot) = record.latest_snapshot.as_ref() {
+            if snapshot.state == ExecutionState::Cancelled {
+                SessionControlBoundaryInspection::Cancelled(CancelledSessionBoundary {
+                    session_id: session_id.clone(),
+                    task_id: snapshot.task_id.clone(),
+                    live_generation: live_cancelled_generation,
+                    final_output: snapshot.final_output.clone(),
+                })
+            } else if let Some(generation) = live_cancelled_generation {
+                let task_id = live_cancelled_task_id
+                    .or_else(|| {
+                        record
+                            .latest_snapshot
+                            .as_ref()
+                            .map(|snapshot| snapshot.task_id.clone())
+                    })
+                    .ok_or_else(|| anyhow!("cancelled live session is missing task id"))?;
+                SessionControlBoundaryInspection::Cancelled(CancelledSessionBoundary {
+                    session_id: session_id.clone(),
+                    task_id,
+                    live_generation: Some(generation),
+                    final_output: Some("session cancelled".to_string()),
+                })
+            } else if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
+                SessionControlBoundaryInspection::WaitingForApproval(PendingToolApprovalHandle {
+                    session_id: session_id.clone(),
+                    task_id: record
+                        .latest_snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.task_id.clone()),
+                    pending_approval,
+                })
+            } else {
+                let boundary = PersistedTerminalSessionBoundary {
+                    session_id: session_id.clone(),
+                    task_id: snapshot.task_id.clone(),
+                    final_output: snapshot.final_output.clone(),
+                };
+                match snapshot.state {
+                    ExecutionState::Completed => {
+                        SessionControlBoundaryInspection::Completed(boundary)
+                    }
+                    ExecutionState::Failed => SessionControlBoundaryInspection::Failed(boundary),
+                    ExecutionState::TimedOut => {
+                        SessionControlBoundaryInspection::TimedOut(boundary)
+                    }
+                    ExecutionState::Idle
+                    | ExecutionState::Running
+                    | ExecutionState::WaitingForApproval
+                    | ExecutionState::RunningTool
+                    | ExecutionState::Cancelled => SessionControlBoundaryInspection::Missing,
+                }
+            }
+        } else if let Some(generation) = live_cancelled_generation {
+            let task_id = live_cancelled_task_id
+                .ok_or_else(|| anyhow!("cancelled live session is missing task id"))?;
+            SessionControlBoundaryInspection::Cancelled(CancelledSessionBoundary {
+                session_id: session_id.clone(),
+                task_id,
+                live_generation: Some(generation),
+                final_output: Some("session cancelled".to_string()),
+            })
+        } else if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
+            SessionControlBoundaryInspection::WaitingForApproval(PendingToolApprovalHandle {
+                session_id: session_id.clone(),
+                task_id: record
+                    .latest_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.task_id.clone()),
+                pending_approval,
+            })
+        } else {
+            SessionControlBoundaryInspection::Missing
+        };
+        let claim_aware_boundary =
+            self.claim_aware_reconnect_admission_from_boundary(boundary.clone());
+        Ok(SessionControlObservation {
+            record,
+            boundary,
+            claim_aware_boundary,
+        })
+    }
+
+    async fn observe_pending_tool_approval(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<PendingToolApprovalObservation> {
+        let record = self.session_store.resume(session_id).await?;
+        let inspection = if let Some(snapshot) = record.latest_snapshot.as_ref()
+            && snapshot.state == ExecutionState::Cancelled
+        {
+            PendingToolApprovalInspection::Cancelled {
+                task_id: snapshot.task_id.clone(),
+            }
+        } else if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
+            PendingToolApprovalInspection::Waiting(PendingToolApprovalHandle {
+                session_id: session_id.clone(),
+                task_id: record
+                    .latest_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.task_id.clone()),
+                pending_approval,
+            })
+        } else {
+            PendingToolApprovalInspection::NotWaiting
+        };
+        let request = match &inspection {
+            PendingToolApprovalInspection::Waiting(handle) => {
+                Some(Self::control_request_record_from_pending_handle(handle))
+            }
+            PendingToolApprovalInspection::NotWaiting
+            | PendingToolApprovalInspection::Cancelled { .. } => record.inspect_control_request(),
+        };
+        Ok(PendingToolApprovalObservation {
+            request,
+            inspection,
+        })
+    }
+
+    fn control_request_from_session_observation(
+        session_id: &SessionId,
+        record: &SessionRecord,
+        boundary: &SessionControlBoundaryInspection,
+    ) -> Option<ControlRequestRecord> {
+        match boundary {
+            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+                Some(Self::control_request_record_from_pending_handle(handle))
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                if let Some(control_request) = record
+                    .inspect_control_request()
+                    .filter(|request| request.kind == ControlRequestKind::ToolApproval)
+                {
+                    return Some(control_request);
+                }
+
+                let request_id = record
+                    .latest_snapshot
+                    .as_ref()
+                    .map(|snapshot| {
+                        ControlRequestId::fallback_session_cancel(
+                            &snapshot.session_id,
+                            snapshot.seq,
+                        )
+                    })
+                    .unwrap_or_else(|| ControlRequestId::fallback_session_cancel(session_id, 0));
+                let reason = record
+                    .inspect_control_request()
+                    .and_then(|request| match request.summary {
+                        Some(xagents_core::ControlRequestResolutionSummary::Cancelled {
+                            reason,
+                        }) => reason,
+                        Some(xagents_core::ControlRequestResolutionSummary::Approved)
+                        | Some(xagents_core::ControlRequestResolutionSummary::Denied { .. }) => {
+                            None
+                        }
+                        None => None,
+                    })
+                    .or_else(|| {
+                        boundary.final_output.as_deref().and_then(|output| {
+                            output
+                                .strip_prefix("session cancelled: ")
+                                .map(str::to_string)
+                        })
+                    });
+                Some(ControlRequestRecord::cancelled_session(
+                    request_id,
+                    boundary.session_id.clone(),
+                    boundary.task_id.clone(),
+                    boundary.live_generation,
+                    reason,
+                ))
+            }
+            SessionControlBoundaryInspection::Attached(_)
+            | SessionControlBoundaryInspection::Terminalizing(_)
+            | SessionControlBoundaryInspection::Completed(_)
+            | SessionControlBoundaryInspection::Failed(_)
+            | SessionControlBoundaryInspection::TimedOut(_)
+            | SessionControlBoundaryInspection::Missing => record.inspect_control_request(),
         }
     }
 
@@ -7895,6 +7965,41 @@ impl AgentRuntime {
     }
 }
 
+#[cfg(not(test))]
+async fn wait_for_matrix_observation_test_hook(_session_id: &SessionId) {}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct MatrixObservationTestHook {
+    session_id: SessionId,
+    observed: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+static MATRIX_OBSERVATION_TEST_HOOK: Mutex<Option<MatrixObservationTestHook>> = Mutex::new(None);
+
+#[cfg(test)]
+async fn wait_for_matrix_observation_test_hook(session_id: &SessionId) {
+    let hook = {
+        let mut guard = MATRIX_OBSERVATION_TEST_HOOK
+            .lock()
+            .expect("matrix observation test hook");
+        if guard
+            .as_ref()
+            .is_some_and(|hook| hook.session_id == *session_id)
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(hook) = hook {
+        hook.observed.notify_waiters();
+        hook.release.notified().await;
+    }
+}
+
 fn merge_result(input: &str, tool_result: &xagents_core::ToolResult) -> String {
     let stdout = tool_result
         .output
@@ -7960,6 +8065,21 @@ mod tests {
     struct StreamingChunksToolExecutor;
     struct FailingStreamingChunksToolExecutor;
     struct BufferedToolExecutor;
+
+    fn install_matrix_observation_hook(
+        session_id: &SessionId,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *MATRIX_OBSERVATION_TEST_HOOK
+            .lock()
+            .expect("matrix observation test hook") = Some(MatrixObservationTestHook {
+            session_id: session_id.clone(),
+            observed: Arc::clone(&observed),
+            release: Arc::clone(&release),
+        });
+        (observed, release)
+    }
 
     fn shell_auto_approved_profile() -> AgentProfile {
         let mut profile = AgentProfile::coding_default();
@@ -11081,6 +11201,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_pending_tool_approval_handle_matrix_keeps_current_snapshot_after_later_cancel()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'matrix handle hook\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        let (observed, release) = install_matrix_observation_hook(&pending.session_id);
+
+        let runtime_for_matrix = Arc::clone(&runtime);
+        let handle_for_matrix = pending_handle.clone();
+        let matrix_task = tokio::spawn(async move {
+            runtime_for_matrix
+                .inspect_pending_tool_approval_handle_matrix(&handle_for_matrix)
+                .await
+        });
+
+        observed.notified().await;
+        runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session after observation");
+        release.notify_waiters();
+
+        let matrix = matrix_task
+            .await
+            .expect("join matrix task")
+            .expect("inspect pending handle matrix");
+        let PendingControlRequestHandleInspectionMatrix::Current {
+            request,
+            current_handle,
+        } = matrix
+        else {
+            panic!("expected current pending handle snapshot");
+        };
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Open);
+        assert_eq!(current_handle, pending_handle);
+    }
+
+    #[tokio::test]
     async fn inspect_session_control_boundary_reports_missing_for_unknown_session() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -11516,6 +11688,90 @@ mod tests {
         assert_eq!(
             matrix.boundary,
             ControlRequestBoundaryMatrix::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_matrix_keeps_waiting_snapshot_consistent_after_later_cancel() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'matrix wait hook\\n'".to_string(), profile)
+            .await
+            .expect("start pending task");
+        let (observed, release) = install_matrix_observation_hook(&pending.session_id);
+
+        let runtime_for_matrix = Arc::clone(&runtime);
+        let session_id = pending.session_id.clone();
+        let matrix_task = tokio::spawn(async move {
+            runtime_for_matrix
+                .inspect_control_request_matrix(&session_id)
+                .await
+        });
+
+        observed.notified().await;
+        runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session after observation");
+        release.notify_waiters();
+
+        let matrix = matrix_task
+            .await
+            .expect("join matrix task")
+            .expect("inspect control request matrix");
+        let request = matrix.request.expect("waiting control request");
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Open);
+        assert!(matches!(
+            matrix.boundary,
+            ControlRequestBoundaryMatrix::WaitingForApproval(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_matrix_keeps_attachable_snapshot_before_later_claim() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        let (observed, release) = install_matrix_observation_hook(&session_id);
+
+        let runtime_for_matrix = Arc::clone(&runtime);
+        let matrix_session_id = session_id.clone();
+        let matrix_task = tokio::spawn(async move {
+            runtime_for_matrix
+                .inspect_control_request_matrix(&matrix_session_id)
+                .await
+        });
+
+        observed.notified().await;
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach after observation");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect claim");
+        };
+        assert_eq!(attached.live.generation, lease.generation);
+        release.notify_waiters();
+
+        let matrix = matrix_task
+            .await
+            .expect("join matrix task")
+            .expect("inspect control request matrix");
+        assert_eq!(matrix.request, None);
+        assert_eq!(
+            matrix.boundary,
+            ControlRequestBoundaryMatrix::Attachable(LiveSessionHandle {
                 session_id,
                 task_id,
                 generation: lease.generation,
