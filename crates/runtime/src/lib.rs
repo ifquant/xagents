@@ -163,6 +163,48 @@ pub enum ClaimAwareReconnectAdmissionInspection {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ControlRequestInspectionMatrix {
+    pub request: Option<ControlRequestRecord>,
+    pub boundary: ControlRequestBoundaryMatrix,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ControlRequestBoundaryMatrix {
+    Attachable(LiveSessionHandle),
+    OwnershipConflict(ReconnectOwnershipConflict),
+    WaitingForApproval(PendingToolApprovalHandle),
+    Terminalizing(LiveSessionHandle),
+    Cancelled(CancelledSessionBoundary),
+    Completed(PersistedTerminalSessionBoundary),
+    Failed(PersistedTerminalSessionBoundary),
+    TimedOut(PersistedTerminalSessionBoundary),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingControlRequestHandleInspectionMatrix {
+    Current {
+        request: ControlRequestRecord,
+        current_handle: PendingToolApprovalHandle,
+    },
+    MissingSnapshot {
+        request: ControlRequestRecord,
+        current_handle: PendingToolApprovalHandle,
+    },
+    StaleHandle {
+        current_request: ControlRequestRecord,
+        current_handle: PendingToolApprovalHandle,
+    },
+    NotWaiting {
+        request: Option<ControlRequestRecord>,
+    },
+    Cancelled {
+        request: Option<ControlRequestRecord>,
+        task_id: TaskId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum AttachReconnectAttemptResult {
     Attached(AttachedReconnectHandle),
     OwnershipConflict(ReconnectOwnershipConflict),
@@ -6849,6 +6891,62 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn inspect_control_request_matrix(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<ControlRequestInspectionMatrix> {
+        Ok(ControlRequestInspectionMatrix {
+            request: self.inspect_control_request(session_id).await?,
+            boundary: Self::control_request_boundary_matrix_from_claim_aware_reconnect_admission(
+                self.inspect_claim_aware_reconnect_admission(session_id)
+                    .await?,
+            ),
+        })
+    }
+
+    pub async fn inspect_pending_tool_approval_handle_matrix(
+        &self,
+        handle: &PendingToolApprovalHandle,
+    ) -> Result<PendingControlRequestHandleInspectionMatrix> {
+        let request = self.inspect_control_request(&handle.session_id).await?;
+        match self
+            .inspect_pending_tool_approval(&handle.session_id)
+            .await?
+        {
+            PendingToolApprovalInspection::Waiting(current_handle) => {
+                let current_request = request.unwrap_or_else(|| {
+                    Self::control_request_record_from_pending_handle(&current_handle)
+                });
+                match Self::match_pending_tool_approval_handle(&current_handle, handle) {
+                    PendingToolApprovalHandleAdmission::Matched {
+                        task_id: Some(_), ..
+                    } => Ok(PendingControlRequestHandleInspectionMatrix::Current {
+                        request: current_request,
+                        current_handle,
+                    }),
+                    PendingToolApprovalHandleAdmission::Matched { task_id: None, .. } => Ok(
+                        PendingControlRequestHandleInspectionMatrix::MissingSnapshot {
+                            request: current_request,
+                            current_handle,
+                        },
+                    ),
+                    PendingToolApprovalHandleAdmission::Stale { .. } => {
+                        Ok(PendingControlRequestHandleInspectionMatrix::StaleHandle {
+                            current_request,
+                            current_handle,
+                        })
+                    }
+                }
+            }
+            PendingToolApprovalInspection::NotWaiting => {
+                Ok(PendingControlRequestHandleInspectionMatrix::NotWaiting { request })
+            }
+            PendingToolApprovalInspection::Cancelled { task_id } => {
+                Ok(PendingControlRequestHandleInspectionMatrix::Cancelled { request, task_id })
+            }
+        }
+    }
+
     pub async fn inspect_attach_reconnect_admission(
         &self,
         session_id: &SessionId,
@@ -7073,6 +7171,50 @@ impl AgentRuntime {
             }
             SessionControlBoundaryInspection::Missing => {
                 ClaimAwareReconnectAdmissionInspection::Missing
+            }
+        }
+    }
+
+    fn control_request_record_from_pending_handle(
+        handle: &PendingToolApprovalHandle,
+    ) -> ControlRequestRecord {
+        ControlRequestRecord::pending_tool_approval(
+            handle.session_id.clone(),
+            handle.task_id.clone(),
+            &handle.pending_approval,
+        )
+    }
+
+    fn control_request_boundary_matrix_from_claim_aware_reconnect_admission(
+        inspection: ClaimAwareReconnectAdmissionInspection,
+    ) -> ControlRequestBoundaryMatrix {
+        match inspection {
+            ClaimAwareReconnectAdmissionInspection::Attachable(handle) => {
+                ControlRequestBoundaryMatrix::Attachable(handle)
+            }
+            ClaimAwareReconnectAdmissionInspection::OwnershipConflict(conflict) => {
+                ControlRequestBoundaryMatrix::OwnershipConflict(conflict)
+            }
+            ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(handle) => {
+                ControlRequestBoundaryMatrix::WaitingForApproval(handle)
+            }
+            ClaimAwareReconnectAdmissionInspection::BlockedByTerminalizing(handle) => {
+                ControlRequestBoundaryMatrix::Terminalizing(handle)
+            }
+            ClaimAwareReconnectAdmissionInspection::Cancelled(boundary) => {
+                ControlRequestBoundaryMatrix::Cancelled(boundary)
+            }
+            ClaimAwareReconnectAdmissionInspection::Completed(boundary) => {
+                ControlRequestBoundaryMatrix::Completed(boundary)
+            }
+            ClaimAwareReconnectAdmissionInspection::Failed(boundary) => {
+                ControlRequestBoundaryMatrix::Failed(boundary)
+            }
+            ClaimAwareReconnectAdmissionInspection::TimedOut(boundary) => {
+                ControlRequestBoundaryMatrix::TimedOut(boundary)
+            }
+            ClaimAwareReconnectAdmissionInspection::Missing => {
+                ControlRequestBoundaryMatrix::Missing
             }
         }
     }
@@ -10756,6 +10898,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_pending_tool_approval_handle_matrix_reports_missing_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf event-only matrix" }),
+            requested_by: AgentId::new(),
+        };
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+
+        let inspection = runtime
+            .inspect_pending_tool_approval(&session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        let matrix = runtime
+            .inspect_pending_tool_approval_handle_matrix(&pending_handle)
+            .await
+            .expect("inspect pending handle matrix");
+        let PendingControlRequestHandleInspectionMatrix::MissingSnapshot {
+            request,
+            current_handle,
+        } = matrix
+        else {
+            panic!("expected missing snapshot");
+        };
+        assert_eq!(current_handle, pending_handle);
+        assert_eq!(
+            request,
+            ControlRequestRecord::pending_tool_approval(
+                session_id,
+                None,
+                &pending_handle.pending_approval,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_handle_matrix_reports_stale_handle_with_current_request()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'matrix stale\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(mut stale_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        stale_handle.pending_approval.request_id = Some(PendingToolApprovalId::new());
+
+        let matrix = runtime
+            .inspect_pending_tool_approval_handle_matrix(&stale_handle)
+            .await
+            .expect("inspect stale handle matrix");
+        let PendingControlRequestHandleInspectionMatrix::StaleHandle {
+            current_request,
+            current_handle,
+        } = matrix
+        else {
+            panic!("expected stale handle");
+        };
+        assert_eq!(current_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(current_request.state, ControlRequestState::Open);
+        assert_eq!(current_request.target.session_id, pending.session_id);
+        assert_ne!(
+            current_handle.pending_approval.request_id,
+            stale_handle.pending_approval.request_id
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_handle_matrix_reports_resolved_not_waiting_request() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'matrix resolved\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        runtime
+            .approve_pending_tool_approval_handle(&pending_handle, profile)
+            .await
+            .expect("approve pending tool");
+
+        let matrix = runtime
+            .inspect_pending_tool_approval_handle_matrix(&pending_handle)
+            .await
+            .expect("inspect resolved handle matrix");
+        let PendingControlRequestHandleInspectionMatrix::NotWaiting { request } = matrix else {
+            panic!("expected not waiting");
+        };
+        let request = request.expect("resolved control request");
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Resolved);
+        assert_eq!(
+            request.summary,
+            Some(ControlRequestResolutionSummary::Approved)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_handle_matrix_reports_cancelled_request() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'matrix cancelled\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        let cancelled = runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        let matrix = runtime
+            .inspect_pending_tool_approval_handle_matrix(&pending_handle)
+            .await
+            .expect("inspect cancelled handle matrix");
+        let PendingControlRequestHandleInspectionMatrix::Cancelled { request, task_id } = matrix
+        else {
+            panic!("expected cancelled handle state");
+        };
+        assert_eq!(task_id, cancelled.task_id);
+        let request = request.expect("cancelled control request");
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Resolved);
+        assert_eq!(
+            request.summary,
+            Some(ControlRequestResolutionSummary::Cancelled {
+                reason: Some("user interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_session_control_boundary_reports_missing_for_unknown_session() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -11132,6 +11457,106 @@ mod tests {
             control_request.summary,
             Some(ControlRequestResolutionSummary::Cancelled {
                 reason: Some("user interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_matrix_projects_waiting_request_and_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'matrix waiting\\n'".to_string(), profile)
+            .await
+            .expect("start pending task");
+
+        let matrix = runtime
+            .inspect_control_request_matrix(&pending.session_id)
+            .await
+            .expect("inspect control request matrix");
+        let request = matrix.request.expect("waiting control request");
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Open);
+        assert_eq!(request.target.session_id, pending.session_id);
+        assert_eq!(request.target.task_id, Some(pending.task_id.clone()));
+
+        let ControlRequestBoundaryMatrix::WaitingForApproval(handle) = matrix.boundary else {
+            panic!("expected waiting boundary");
+        };
+        assert_eq!(handle.session_id, pending.session_id);
+        assert_eq!(handle.task_id, Some(pending.task_id));
+        assert!(handle.pending_approval.request_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_matrix_surfaces_same_process_ownership_conflict() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect claim");
+        };
+        assert_eq!(attached.live.generation, lease.generation);
+
+        let matrix = runtime
+            .inspect_control_request_matrix(&session_id)
+            .await
+            .expect("inspect control request matrix");
+        assert_eq!(matrix.request, None);
+        assert_eq!(
+            matrix.boundary,
+            ControlRequestBoundaryMatrix::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_matrix_keeps_completed_no_request_boundary_visible() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Completed,
+                final_output: Some("matrix completed".to_string()),
+                pending_approval: None,
+                events_written: 1,
+            })
+            .await
+            .expect("write completed snapshot");
+
+        let matrix = runtime
+            .inspect_control_request_matrix(&session_id)
+            .await
+            .expect("inspect control request matrix");
+        assert_eq!(matrix.request, None);
+        assert_eq!(
+            matrix.boundary,
+            ControlRequestBoundaryMatrix::Completed(PersistedTerminalSessionBoundary {
+                session_id,
+                task_id,
+                final_output: Some("matrix completed".to_string()),
             })
         );
     }

@@ -119,6 +119,21 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 这一步仍然只是在 runtime 内部收口 approve / deny，不等于已经把 raw `approve/deny/cancel/interrupt` API 全部改造成统一 resolver。
 
+在这条共享 workflow 之上，runtime 现在又补了一层更高的 control-request inspection matrix，专门给 same-process 调用方减少 fan-out 胶水。`inspect_control_request_matrix(session_id)` 会一次性返回两部分 typed 信息：
+
+- 当前 `ControlRequestRecord` 投影；可能是 active pending approval，也可能是 resolved approval / cancel summary
+- 当前 boundary / rejection matrix：`WaitingForApproval`、`OwnershipConflict`、`Terminalizing`、`Cancelled`、persisted `Completed` / `Failed` / `TimedOut`、`Missing`，以及仍然 attachable 的 live generation
+
+如果调用方手里已经拿着旧的 `PendingToolApprovalHandle`，还可以再用 `inspect_pending_tool_approval_handle_matrix(...)` 直接看见它当前属于：
+
+- `Current`
+- `MissingSnapshot`
+- `StaleHandle`
+- `NotWaiting`
+- `Cancelled`
+
+这两层 matrix 只是把现有 inspection 结果按 control-request 视角重新投影出来，不会替换旧的 `inspect_control_request(...)`、`inspect_pending_tool_approval_handle(...)`、`inspect_claim_aware_reconnect_admission(...)`，也不会改 CLI、bridge 或 raw mutator 语义。
+
 在统一 inspection 之上，runtime 现在还额外提供了一个更聚焦的 typed attach/reconnect admission inspection：它直接把当前 `SessionControlBoundaryInspection` 投影成“同一进程里的新调用方现在能不能按这个 `session_id` attach/reconnect”。这个只读结果会显式区分：
 
 - 当前 live generation 可 attach，返回 `LiveSessionHandle`
@@ -253,6 +268,8 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 或新的 `session_id + request_id` raw API 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经是 pending approval handle admission 的首选键，也是新的 raw runtime control surface 的首选键；只有 legacy snapshot / event-only pending approval 才回退到 `call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
 
 如果调用方不想自己 fan out 到 `inspect_live_session(...)`、`inspect_pending_tool_approval(...)` 和 snapshot state，也可以直接使用 unified runtime inspection：它会把 live attach、waiting approval、cancelled、terminalizing 和 persisted terminal states 收口成一个 typed answer。若调用方关心的不是“谁在拥有 control boundary”，而是“我这个新同进程调用方现在能不能 attach/reconnect”，则可以直接调用 attach/reconnect admission inspection，或者一步走 atomic attempt API；前者保留 inspection 语义，后者直接返回 attached handle 或同样 typed 的 blocked reason。三者都依旧只是同进程 runtime 可见性/控制辅助，不会改变 live attach admission、pending approval resolve 规则，也不会让 CLI 自动获得 attach/reconnect 语义。
+
+如果调用方关心的是“当前 control request 本身”和“为什么这个 request 现在不能继续被当前调用方解析/接管”，则应该改用新的 matrix API：`inspect_control_request_matrix(...)` 负责把 request projection 和 ownership / boundary rejection 放进同一个 typed answer，`inspect_pending_tool_approval_handle_matrix(...)` 则负责把已有 handle 投影成 `Current` / `MissingSnapshot` / `StaleHandle` / `NotWaiting` / `Cancelled`。这仍然只停留在 runtime-only 层，不会新增 CLI protocol。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 
