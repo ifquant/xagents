@@ -6448,8 +6448,11 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
     ) -> Result<AttachReconnectAttemptResult> {
-        Ok(Self::attach_reconnect_attempt_from_boundary(
-            self.inspect_session_control_boundary(session_id).await?,
+        if let Some(handle) = self.attach_live_session(session_id) {
+            return Ok(AttachReconnectAttemptResult::Attached(handle));
+        }
+        Ok(Self::attach_reconnect_attempt_from_admission(
+            self.inspect_attach_reconnect_admission(session_id).await?,
         ))
     }
 
@@ -6622,32 +6625,32 @@ impl AgentRuntime {
         }
     }
 
-    fn attach_reconnect_attempt_from_boundary(
-        boundary: SessionControlBoundaryInspection,
+    fn attach_reconnect_attempt_from_admission(
+        admission: AttachReconnectAdmissionInspection,
     ) -> AttachReconnectAttemptResult {
-        match boundary {
-            SessionControlBoundaryInspection::Attached(handle) => {
+        match admission {
+            AttachReconnectAdmissionInspection::Attachable(handle) => {
                 AttachReconnectAttemptResult::Attached(handle)
             }
-            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+            AttachReconnectAdmissionInspection::BlockedByWaitingForApproval(handle) => {
                 AttachReconnectAttemptResult::BlockedByWaitingForApproval(handle)
             }
-            SessionControlBoundaryInspection::Cancelled(boundary) => {
+            AttachReconnectAdmissionInspection::Cancelled(boundary) => {
                 AttachReconnectAttemptResult::Cancelled(boundary)
             }
-            SessionControlBoundaryInspection::Terminalizing(handle) => {
+            AttachReconnectAdmissionInspection::BlockedByTerminalizing(handle) => {
                 AttachReconnectAttemptResult::BlockedByTerminalizing(handle)
             }
-            SessionControlBoundaryInspection::Completed(boundary) => {
+            AttachReconnectAdmissionInspection::Completed(boundary) => {
                 AttachReconnectAttemptResult::Completed(boundary)
             }
-            SessionControlBoundaryInspection::Failed(boundary) => {
+            AttachReconnectAdmissionInspection::Failed(boundary) => {
                 AttachReconnectAttemptResult::Failed(boundary)
             }
-            SessionControlBoundaryInspection::TimedOut(boundary) => {
+            AttachReconnectAdmissionInspection::TimedOut(boundary) => {
                 AttachReconnectAttemptResult::TimedOut(boundary)
             }
-            SessionControlBoundaryInspection::Missing => AttachReconnectAttemptResult::Missing,
+            AttachReconnectAdmissionInspection::Missing => AttachReconnectAttemptResult::Missing,
         }
     }
 
@@ -10857,6 +10860,31 @@ mod tests {
                 task_id,
                 live_generation: Some(lease.generation),
                 final_output: Some("session cancelled: precise attempt reason".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_reconnect_session_reports_live_cancelled_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime
+            .cancel_live_session(&session_id)
+            .expect("cancelled live session");
+
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&session_id)
+                .await
+                .expect("attach/reconnect attempt"),
+            AttachReconnectAttemptResult::Cancelled(CancelledSessionBoundary {
+                session_id,
+                task_id,
+                live_generation: Some(lease.generation),
+                final_output: Some("session cancelled".to_string()),
             })
         );
     }
