@@ -42,6 +42,7 @@ Phase 1-6 已经完成第一轮 `claude-code-best` runtime 主线收口：
 - tool orchestration 已经通过现有 typed event / planner observation / trace replay surface 完成主链验证，本轮没有新增下游契约。
 - streaming tool execution 已经行为化：`ToolSpec.streaming` 会驱动 runtime 写入增量 `ToolCallStdoutChunk`，不再只是 schema 声明。
 - query recovery 已经有 typed failure class：tool execution、timeout、model failure、planner exhaustion、budget exhaustion 不再只能靠 outcome 字符串区分。
+- same-process runtime control visibility 已经进一步收口：除了 live attach admission 和 pending approval inspection 之外，现在还可以按 `session_id` 一次性拿到当前 control boundary 的统一 typed inspection；但这仍然不是 CLI attach/reconnect 或 bridge protocol。
 
 下一阶段不再沿 `protocol/schema` 惯性推进；只有当新的 runtime/session/tool 主线行为需要 first-class contract 或用户可见入口时，才进入被动配套层。
 
@@ -440,6 +441,20 @@ cargo fmt --check
 - runtime 调用方还能依赖 `request_id` 作为 pending approval handle 的主 admission 键，同时保持 legacy snapshot / event-only 的 `call.id` fallback。
 - runtime 调用方还能直接使用 `session_id + request_id` 的 raw approve / deny 入口，不必先拿 handle 再回退到 `call.id`；但 legacy snapshot / event-only pending approval 仍明确要求走旧 `call.id` 兼容路径。
 - 这一步不引入 CLI live control、跨进程 attach/reconnect、bridge/remote reconnect 协议。
+
+### Phase 27: Unified Runtime Session Control Boundary Inspection
+
+- [x] 在 runtime 内补一个统一的 typed inspection，直接回答“当前哪个 control boundary 正在拥有这个 `session_id`”，不再要求调用方手动 fan out 到 live attach、pending approval 和 snapshot state。
+- [x] 复用已有 runtime 语义和 handle：live 当前 generation 继续复用 `LiveSessionHandle`，waiting boundary 继续复用 `PendingToolApprovalHandle`，并保留 `request_id` 可见性。
+- [x] 显式区分 attached/live、terminalizing、cancelled、waiting-for-approval、persisted `Completed` / `Failed` / `TimedOut`，以及 missing / no control boundary。
+- [x] 保持这一步 strictly runtime-only and read-only：不改 live attach admission、pending approval resolve 语义，不新增 CLI、bridge protocol 或 mutator。
+- [x] 补 runtime 回归测试覆盖以上状态，并补中文教程。
+
+完成标准：
+
+- same-process runtime 调用方只用一个只读 API，就能 typed 地知道当前 control boundary。
+- persisted terminal non-live states 不再被折叠成 generic not-live。
+- 这一步仍然只是 runtime library visibility 收口，不把 attach/reconnect 或跨进程 control plane 提前承诺出去。
 
 后续 deferred：
 

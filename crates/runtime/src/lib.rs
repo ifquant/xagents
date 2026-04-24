@@ -88,6 +88,33 @@ pub enum PendingToolApprovalResolutionInspection {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CancelledSessionBoundary {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub live_generation: Option<u64>,
+    pub final_output: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistedTerminalSessionBoundary {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub final_output: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionControlBoundaryInspection {
+    Attached(LiveSessionHandle),
+    WaitingForApproval(PendingToolApprovalHandle),
+    Cancelled(CancelledSessionBoundary),
+    Terminalizing(LiveSessionHandle),
+    Completed(PersistedTerminalSessionBoundary),
+    Failed(PersistedTerminalSessionBoundary),
+    TimedOut(PersistedTerminalSessionBoundary),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum PendingToolApprovalHandleAdmission {
     Matched {
         current_request_id: Option<PendingToolApprovalId>,
@@ -6286,6 +6313,89 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn inspect_session_control_boundary(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionControlBoundaryInspection> {
+        match self.inspect_live_session_attach(session_id) {
+            LiveSessionAttachResult::Attached(handle) => {
+                return Ok(SessionControlBoundaryInspection::Attached(handle));
+            }
+            LiveSessionAttachResult::Cancelled {
+                task_id,
+                generation,
+            } => {
+                return Ok(SessionControlBoundaryInspection::Cancelled(
+                    CancelledSessionBoundary {
+                        session_id: session_id.clone(),
+                        task_id,
+                        live_generation: Some(generation),
+                        final_output: Some("session cancelled".to_string()),
+                    },
+                ));
+            }
+            LiveSessionAttachResult::Terminalizing {
+                task_id,
+                generation,
+            } => {
+                return Ok(SessionControlBoundaryInspection::Terminalizing(
+                    LiveSessionHandle {
+                        session_id: session_id.clone(),
+                        task_id,
+                        generation,
+                    },
+                ));
+            }
+            LiveSessionAttachResult::NotLive => {}
+        }
+
+        let record = self.session_store.resume(session_id).await?;
+        if let Some(snapshot) = record.latest_snapshot.as_ref() {
+            if snapshot.state == ExecutionState::Cancelled {
+                return Ok(SessionControlBoundaryInspection::Cancelled(
+                    CancelledSessionBoundary {
+                        session_id: session_id.clone(),
+                        task_id: snapshot.task_id.clone(),
+                        live_generation: None,
+                        final_output: snapshot.final_output.clone(),
+                    },
+                ));
+            }
+        }
+
+        if let Some(pending_approval) = record.resumed_context().pending_tool_approval {
+            return Ok(SessionControlBoundaryInspection::WaitingForApproval(
+                PendingToolApprovalHandle {
+                    session_id: session_id.clone(),
+                    task_id: record
+                        .latest_snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.task_id.clone()),
+                    pending_approval,
+                },
+            ));
+        }
+
+        let Some(snapshot) = record.latest_snapshot.as_ref() else {
+            return Ok(SessionControlBoundaryInspection::Missing);
+        };
+        let boundary = PersistedTerminalSessionBoundary {
+            session_id: session_id.clone(),
+            task_id: snapshot.task_id.clone(),
+            final_output: snapshot.final_output.clone(),
+        };
+        Ok(match snapshot.state {
+            ExecutionState::Completed => SessionControlBoundaryInspection::Completed(boundary),
+            ExecutionState::Failed => SessionControlBoundaryInspection::Failed(boundary),
+            ExecutionState::TimedOut => SessionControlBoundaryInspection::TimedOut(boundary),
+            ExecutionState::Idle
+            | ExecutionState::Running
+            | ExecutionState::WaitingForApproval
+            | ExecutionState::RunningTool
+            | ExecutionState::Cancelled => SessionControlBoundaryInspection::Missing,
+        })
+    }
+
     #[instrument(skip(self, profile))]
     pub async fn approve_pending_tool_approval_handle(
         &self,
@@ -10041,6 +10151,226 @@ mod tests {
             PendingToolApprovalResolutionInspection::Cancelled {
                 task_id: cancelled.task_id,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_missing_for_unknown_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+
+        assert_eq!(
+            runtime
+                .inspect_session_control_boundary(&session_id)
+                .await
+                .expect("boundary inspection"),
+            SessionControlBoundaryInspection::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_attached_live_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        assert_eq!(
+            runtime
+                .inspect_session_control_boundary(&session_id)
+                .await
+                .expect("boundary inspection"),
+            SessionControlBoundaryInspection::Attached(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_live_cancelled_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime
+            .cancel_live_session(&session_id)
+            .expect("cancelled live session");
+
+        assert_eq!(
+            runtime
+                .inspect_session_control_boundary(&session_id)
+                .await
+                .expect("boundary inspection"),
+            SessionControlBoundaryInspection::Cancelled(CancelledSessionBoundary {
+                session_id,
+                task_id,
+                live_generation: Some(lease.generation),
+                final_output: Some("session cancelled".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_terminalizing_live_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime.mark_live_session_terminalizing(&session_id, lease);
+
+        assert_eq!(
+            runtime
+                .inspect_session_control_boundary(&session_id)
+                .await
+                .expect("boundary inspection"),
+            SessionControlBoundaryInspection::Terminalizing(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_waiting_pending_handle_with_request_id() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'pending boundary\\n'".to_string(), profile)
+            .await
+            .expect("start pending task");
+
+        let inspection = runtime
+            .inspect_session_control_boundary(&pending.session_id)
+            .await
+            .expect("inspect waiting boundary");
+        let SessionControlBoundaryInspection::WaitingForApproval(handle) = inspection else {
+            panic!("expected waiting boundary");
+        };
+        assert_eq!(handle.session_id, pending.session_id);
+        assert_eq!(handle.task_id, Some(pending.task_id));
+        assert!(handle.pending_approval.request_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_persisted_cancelled_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'cancel boundary\\n'".to_string(), profile)
+            .await
+            .expect("start pending task");
+        let cancelled = runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        assert_eq!(
+            runtime
+                .inspect_session_control_boundary(&pending.session_id)
+                .await
+                .expect("inspect cancelled boundary"),
+            SessionControlBoundaryInspection::Cancelled(CancelledSessionBoundary {
+                session_id: pending.session_id,
+                task_id: cancelled.task_id,
+                live_generation: None,
+                final_output: Some("session cancelled: user interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_persisted_completed_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let completed = runtime
+            .start_task(
+                "shell:printf 'completed boundary\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("completed task");
+
+        assert_eq!(
+            runtime
+                .inspect_session_control_boundary(&completed.session_id)
+                .await
+                .expect("inspect completed boundary"),
+            SessionControlBoundaryInspection::Completed(PersistedTerminalSessionBoundary {
+                session_id: completed.session_id,
+                task_id: completed.task_id,
+                final_output: Some("completed boundary".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_persisted_failed_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut denied_profile = shell_auto_approved_profile();
+        denied_profile.tool_allowlist = vec!["filesystem".to_string()];
+        denied_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+
+        let failed = runtime
+            .start_task(
+                "shell:printf 'failed boundary\\n'".to_string(),
+                denied_profile,
+            )
+            .await
+            .expect("failed task");
+
+        let inspection = runtime
+            .inspect_session_control_boundary(&failed.session_id)
+            .await
+            .expect("inspect failed boundary");
+        let SessionControlBoundaryInspection::Failed(boundary) = inspection else {
+            panic!("expected failed boundary");
+        };
+        assert_eq!(boundary.session_id, failed.session_id);
+        assert_eq!(boundary.task_id, failed.task_id);
+        assert!(boundary.final_output.is_some());
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_boundary_reports_persisted_timed_out_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.timeout_secs = 0;
+
+        let timed_out = runtime
+            .start_task("shell:sleep 1".to_string(), profile)
+            .await
+            .expect("timed out task");
+
+        let inspection = runtime
+            .inspect_session_control_boundary(&timed_out.session_id)
+            .await
+            .expect("inspect timed-out boundary");
+        let SessionControlBoundaryInspection::TimedOut(boundary) = inspection else {
+            panic!("expected timed-out boundary");
+        };
+        assert_eq!(boundary.session_id, timed_out.session_id);
+        assert_eq!(boundary.task_id, timed_out.task_id);
+        assert!(
+            boundary
+                .final_output
+                .as_deref()
+                .is_some_and(|output| output.starts_with("task timed out"))
         );
     }
 

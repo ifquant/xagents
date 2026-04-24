@@ -89,6 +89,17 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 这里要注意语义差别：waiting-for-approval 仍然不是 retained live ownership。runtime 进入 `WaitingForApproval` 时，live ownership 还是会像之前一样被注销；新的 typed inspection、handle 和 resolution inspection 只是把持久化下来的审批边界显式暴露出来，方便同进程调用方看见并解析当前 control boundary。
 
+在这些分散 inspection 之上，runtime 现在还额外提供一个统一的 typed control-boundary inspection：同一进程里的调用方只给出 `session_id`，就可以一次性看到“当前到底是哪条 control boundary 在拥有这个 session”，并显式区分：
+
+- attached/live 当前 generation
+- terminalizing live session
+- waiting-for-approval persisted boundary（继续复用 `PendingToolApprovalHandle`，因此 `request_id` 仍然直接可见）
+- cancelled
+- persisted terminal non-live states：`Completed` / `Failed` / `TimedOut`
+- missing / 当前没有 control boundary
+
+这一步仍然只是 runtime library 内部的 same-process visibility 收口，不是新的 attach/reconnect control plane，也不是 CLI attach 或 bridge/remote protocol。
+
 这里要刻意区分边界：
 
 - 这次公开的是 runtime library 内部进程内可用的 live handle
@@ -182,6 +193,8 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 同一个显式 `session_id` 不能重复 `run`：如果这个 id 已经 live，或者已经有持久化历史，runtime 会直接拒绝，避免把两个首轮执行混进同一个 session。已有 session 的唯一复用入口仍然是 `continue <session-id> ...`。
 
 如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，也可以先通过 runtime 的 typed attach admission API 检查当前 live entry 是 attachable、cancelled、terminalizing 还是根本不 live，再决定是否调用便利的 `attach_live_session(...)` 拿回当前 handle。如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 或新的 `session_id + request_id` raw API 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经是 pending approval handle admission 的首选键，也是新的 raw runtime control surface 的首选键；只有 legacy snapshot / event-only pending approval 才回退到 `call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
+
+如果调用方不想自己 fan out 到 `inspect_live_session(...)`、`inspect_pending_tool_approval(...)` 和 snapshot state，也可以直接使用新的 unified runtime inspection：它会把 live attach、waiting approval、cancelled、terminalizing 和 persisted terminal states 收口成一个 typed answer。这个 API 依旧只是同进程 runtime 可见性辅助，不会改变 live attach admission、pending approval resolve 规则，也不会让 CLI 自动获得 attach/reconnect 语义。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 
