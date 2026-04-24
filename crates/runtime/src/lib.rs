@@ -9088,6 +9088,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_id_raw_denial_replans_from_pending_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending_handle = runtime
+            .start_task(
+                "shell:printf 'deny recovery\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let pending = runtime
+            .resume_context(&pending_handle.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval");
+        let pending_request_id = pending.request_id.expect("request id");
+        let pending_call_id = pending.call.id;
+
+        let denied = runtime
+            .deny_pending_tool_call_request_id(
+                pending_handle.session_id.clone(),
+                pending_request_id,
+                "tool shell is not auto-approved".to_string(),
+                profile,
+            )
+            .await
+            .expect("deny pending tool by request id");
+
+        assert_eq!(denied.state, ExecutionState::Failed);
+        let resumed = runtime
+            .resume_session(&denied.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.resumed_context().pending_tool_approval.is_none());
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorObservationRecorded {
+                observation: PlannerObservation::PermissionDenied(PermissionDeniedObservation {
+                    tool_name,
+                    denial_reason,
+                    ..
+                }),
+                ..
+            } if tool_name == "shell" && denial_reason.contains("not auto-approved")
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, reason, .. }
+                if instruction == "fs:list:."
+                    && reason.contains("replan after permission denial")
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallStarted { call_id, .. } if *call_id == pending_call_id
+        )));
+    }
+
+    #[tokio::test]
     async fn approved_pending_approval_handle_reports_not_waiting_after_resolution() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -9682,6 +9745,85 @@ mod tests {
             .expect_err("stale request id should fail");
 
         assert!(error.to_string().contains("request id mismatch"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_pending_tool_request_id_approval_is_rejected_explicitly() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'approve after cancel by request id\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        let pending_request_id = runtime
+            .resume_context(&pending.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .request_id
+            .expect("request id");
+        runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        let error = runtime
+            .approve_pending_tool_call_request_id(pending.session_id, pending_request_id, profile)
+            .await
+            .expect_err("cancelled session should reject request-id approval");
+
+        assert!(error.to_string().contains("session is cancelled"));
+    }
+
+    #[tokio::test]
+    async fn resolved_pending_tool_request_id_denial_is_rejected_as_not_waiting() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'deny after resolve by request id\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        let pending_request_id = runtime
+            .resume_context(&pending.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .request_id
+            .expect("request id");
+        runtime
+            .approve_pending_tool_call_request_id(
+                pending.session_id.clone(),
+                pending_request_id.clone(),
+                profile.clone(),
+            )
+            .await
+            .expect("approve pending tool");
+
+        let error = runtime
+            .deny_pending_tool_call_request_id(
+                pending.session_id,
+                pending_request_id,
+                "too late".to_string(),
+                profile,
+            )
+            .await
+            .expect_err("resolved session should reject request-id denial");
+
+        assert!(error.to_string().contains("no pending tool approval"));
     }
 
     #[tokio::test]
