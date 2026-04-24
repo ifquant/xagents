@@ -8,10 +8,11 @@ use tokio::fs;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use xagents_core::{
-    ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestRecord, ExecutionEvent,
-    PendingToolApproval, PlanControlKind, PlannedExecutionPath, PlannerObservation,
-    PlanningTraceId, QueueUpdateAction, ResumeConfirmationPattern, ResumeProvenance,
-    ResumeStopReason, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestRecord,
+    ControlRequestResolutionSummary, ExecutionEvent, PendingToolApproval, PlanControlKind,
+    PlannedExecutionPath, PlannerObservation, PlanningTraceId, QueueUpdateAction,
+    ResumeConfirmationPattern, ResumeProvenance, ResumeStopReason, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot, ToolCallId,
 };
 
 pub use xagents_core::ResumeConfirmationSource;
@@ -41,6 +42,13 @@ pub struct ResumedContext {
 pub struct PlanningTraceRecord {
     pub trace_id: PlanningTraceId,
     pub events: Vec<ExecutionEvent>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedPendingToolApprovalProjection {
+    pending_approval: PendingToolApproval,
+    summary: ControlRequestResolutionSummary,
+    resolved_event_index: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,6 +324,26 @@ impl ResumedContext {
 }
 
 impl SessionRecord {
+    fn take_pending_tool_approval(
+        pending: &mut Vec<PendingToolApproval>,
+        call_id: &ToolCallId,
+    ) -> Option<PendingToolApproval> {
+        pending
+            .iter()
+            .position(|approval| approval.call.id == *call_id)
+            .map(|index| pending.remove(index))
+    }
+
+    fn snapshot_pending_with_request_id(
+        snapshot: Option<&SessionSnapshot>,
+        call_id: &ToolCallId,
+    ) -> Option<PendingToolApproval> {
+        snapshot
+            .and_then(|value| value.pending_approval.as_ref())
+            .filter(|pending| pending.call.id == *call_id && pending.request_id.is_some())
+            .cloned()
+    }
+
     fn cancelled_reason_from_events(events: &[ExecutionEvent]) -> Option<String> {
         events.iter().rev().find_map(|event| match event {
             ExecutionEvent::SessionCancelled { reason } => Some(reason.clone()),
@@ -329,6 +357,175 @@ impl SessionRecord {
             .as_deref()
             .and_then(|output| output.strip_prefix("session cancelled: "))
             .map(ToOwned::to_owned)
+    }
+
+    fn resolved_pending_tool_approval_from_events(
+        events: &[ExecutionEvent],
+        snapshot: Option<&SessionSnapshot>,
+    ) -> Option<ResolvedPendingToolApprovalProjection> {
+        let mut pending = Vec::<PendingToolApproval>::new();
+        let mut current_worker_turn: Option<(u32, String)> = None;
+        let mut latest_resolved = None;
+
+        for (index, event) in events.iter().enumerate() {
+            match event {
+                ExecutionEvent::TurnStarted {
+                    turn_index,
+                    actor: xagents_core::AgentRole::Worker,
+                    prompt,
+                } => {
+                    current_worker_turn = Some((*turn_index, prompt.clone()));
+                }
+                ExecutionEvent::ToolCallRequested {
+                    trace_id,
+                    task_step_id,
+                    call,
+                } => {
+                    pending.retain(|approval| approval.call.id != call.id);
+                    let (turn_index, worker_prompt) = current_worker_turn.clone().unzip();
+                    pending.push(PendingToolApproval {
+                        request_id: None,
+                        trace_id: trace_id.clone(),
+                        task_step_id: task_step_id.clone(),
+                        turn_index,
+                        worker_source_request: worker_prompt.clone(),
+                        worker_prompt,
+                        call: call.clone(),
+                    });
+                }
+                ExecutionEvent::ToolCallApproved { call_id, .. } => {
+                    if let Some(mut approval) =
+                        Self::take_pending_tool_approval(&mut pending, call_id)
+                    {
+                        if approval.request_id.is_none() {
+                            approval = Self::snapshot_pending_with_request_id(snapshot, call_id)
+                                .unwrap_or(approval);
+                        }
+                        latest_resolved = Some(ResolvedPendingToolApprovalProjection {
+                            pending_approval: approval,
+                            summary: ControlRequestResolutionSummary::Approved,
+                            resolved_event_index: index,
+                        });
+                    }
+                }
+                ExecutionEvent::ToolCallDenied {
+                    call_id, reason, ..
+                } => {
+                    if let Some(mut approval) =
+                        Self::take_pending_tool_approval(&mut pending, call_id)
+                    {
+                        if approval.request_id.is_none() {
+                            approval = Self::snapshot_pending_with_request_id(snapshot, call_id)
+                                .unwrap_or(approval);
+                        }
+                        latest_resolved = Some(ResolvedPendingToolApprovalProjection {
+                            pending_approval: approval,
+                            summary: ControlRequestResolutionSummary::Denied {
+                                reason: reason.clone(),
+                            },
+                            resolved_event_index: index,
+                        });
+                    }
+                }
+                ExecutionEvent::ToolCallStarted { call_id, .. }
+                | ExecutionEvent::ToolCallStdoutChunk { call_id, .. }
+                | ExecutionEvent::ToolCallCompleted { call_id, .. }
+                | ExecutionEvent::ToolCallFailed { call_id, .. } => {
+                    let _ = Self::take_pending_tool_approval(&mut pending, call_id);
+                }
+                ExecutionEvent::SessionCancelled { reason } => {
+                    if let Some(mut approval) = pending.pop() {
+                        if approval.request_id.is_none() {
+                            approval =
+                                Self::snapshot_pending_with_request_id(snapshot, &approval.call.id)
+                                    .unwrap_or(approval);
+                        }
+                        latest_resolved = Some(ResolvedPendingToolApprovalProjection {
+                            pending_approval: approval,
+                            summary: ControlRequestResolutionSummary::Cancelled {
+                                reason: Some(reason.clone()),
+                            },
+                            resolved_event_index: index,
+                        });
+                    }
+                    pending.clear();
+                }
+                _ => {}
+            }
+        }
+
+        latest_resolved
+    }
+
+    fn resolved_pending_tool_approval_from_snapshot(
+        snapshot: &SessionSnapshot,
+        events: &[ExecutionEvent],
+    ) -> Option<ResolvedPendingToolApprovalProjection> {
+        let pending = snapshot.pending_approval.clone()?;
+        let snapshot_event_count = snapshot.events_written as usize;
+
+        for (index, event) in events.iter().enumerate().skip(snapshot_event_count) {
+            match event {
+                ExecutionEvent::ToolCallApproved { call_id, .. } if *call_id == pending.call.id => {
+                    return Some(ResolvedPendingToolApprovalProjection {
+                        pending_approval: pending,
+                        summary: ControlRequestResolutionSummary::Approved,
+                        resolved_event_index: index,
+                    });
+                }
+                ExecutionEvent::ToolCallDenied {
+                    call_id, reason, ..
+                } if *call_id == pending.call.id => {
+                    return Some(ResolvedPendingToolApprovalProjection {
+                        pending_approval: pending,
+                        summary: ControlRequestResolutionSummary::Denied {
+                            reason: reason.clone(),
+                        },
+                        resolved_event_index: index,
+                    });
+                }
+                ExecutionEvent::SessionCancelled { reason } => {
+                    return Some(ResolvedPendingToolApprovalProjection {
+                        pending_approval: pending,
+                        summary: ControlRequestResolutionSummary::Cancelled {
+                            reason: Some(reason.clone()),
+                        },
+                        resolved_event_index: index,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        None
+    }
+
+    fn resolved_pending_tool_approval_record(&self) -> Option<ControlRequestRecord> {
+        let snapshot = self.latest_snapshot.as_ref();
+        let from_events = Self::resolved_pending_tool_approval_from_events(&self.events, snapshot);
+        let from_snapshot = snapshot.and_then(|value| {
+            Self::resolved_pending_tool_approval_from_snapshot(value, &self.events)
+        });
+
+        let resolved = match (from_events, from_snapshot) {
+            (Some(from_events), Some(from_snapshot)) => {
+                if from_snapshot.resolved_event_index >= from_events.resolved_event_index {
+                    from_snapshot
+                } else {
+                    from_events
+                }
+            }
+            (Some(from_events), None) => from_events,
+            (None, Some(from_snapshot)) => from_snapshot,
+            (None, None) => return None,
+        };
+
+        Some(ControlRequestRecord::resolved_tool_approval(
+            self.session_id.clone(),
+            snapshot.map(|value| value.task_id.clone()),
+            &resolved.pending_approval,
+            resolved.summary,
+        ))
     }
 
     #[must_use]
@@ -463,6 +660,10 @@ impl SessionRecord {
                     .map(|snapshot| snapshot.task_id.clone()),
                 &pending_approval,
             ));
+        }
+
+        if let Some(resolved_pending_approval) = self.resolved_pending_tool_approval_record() {
+            return Some(resolved_pending_approval);
         }
 
         let snapshot = self.latest_snapshot.as_ref()?;
@@ -2639,11 +2840,11 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use xagents_core::{
-        AgentId, AgentRole, ControlRequestKind, ControlRequestState, ExecutionState,
-        PendingToolApprovalId, PlanControlMetadata, PlanDecision, PlannerObservation,
-        QueueUpdateAction, ResumeProvenance, ResumedAppendState, TaskId, TaskQueue, TaskStep,
-        TaskStepId, TaskStepKind, TaskStepStatus, ToolCall, ToolCallId, ToolError, ToolErrorKind,
-        ToolFailureObservation, ToolResult,
+        AgentId, AgentRole, ControlRequestKind, ControlRequestResolutionSummary,
+        ControlRequestState, ExecutionState, PendingToolApprovalId, PlanControlMetadata,
+        PlanDecision, PlannerObservation, QueueUpdateAction, ResumeProvenance, ResumedAppendState,
+        TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, ToolCall,
+        ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult,
     };
 
     fn test_planning_artifact(decision: &PlanDecision) -> xagents_core::PlanningArtifact {
@@ -3246,7 +3447,247 @@ mod tests {
         assert_eq!(control_request.target.live_generation, None);
         assert_eq!(
             control_request.summary,
-            Some(xagents_core::ControlRequestResolutionSummary::Cancelled {
+            Some(ControlRequestResolutionSummary::Cancelled {
+                reason: Some("user interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_projects_snapshot_backed_approved_pending_resolution() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let pending = PendingToolApproval {
+            request_id: Some(PendingToolApprovalId::new()),
+            trace_id: Some(PlanningTraceId::new()),
+            task_step_id: Some(TaskStepId::new()),
+            turn_index: Some(2),
+            worker_prompt: Some("shell:printf approved".to_string()),
+            worker_source_request: Some("run approved command".to_string()),
+            call: pending_approval_call(),
+        };
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run approved command".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 1,
+                turns_completed: 1,
+                last_compaction_seq: None,
+                state: ExecutionState::WaitingForApproval,
+                final_output: Some("waiting for approval".to_string()),
+                pending_approval: Some(pending.clone()),
+                events_written: 1,
+            })
+            .await
+            .expect("snapshot");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallApproved {
+                    trace_id: pending.trace_id.clone(),
+                    task_step_id: pending.task_step_id.clone(),
+                    call_id: pending.call.id.clone(),
+                },
+            )
+            .await
+            .expect("append approval");
+
+        let record = store.resume(&session_id).await.expect("resume");
+        let control_request = record.inspect_control_request().expect("control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(
+            control_request.request_id,
+            pending.request_id.clone().unwrap().into()
+        );
+        assert_eq!(control_request.target.session_id, session_id);
+        assert_eq!(control_request.target.task_id, Some(task_id));
+        assert_eq!(control_request.target.tool_call_id, Some(pending.call.id));
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Approved)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_projects_denied_pending_resolution() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let call = pending_approval_call();
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run denied command".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallDenied {
+                    trace_id: None,
+                    task_step_id: None,
+                    call_id: call.id.clone(),
+                    reason: "user denied".to_string(),
+                },
+            )
+            .await
+            .expect("append denial");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 3,
+                turns_completed: 1,
+                last_compaction_seq: None,
+                state: ExecutionState::Completed,
+                final_output: Some("denied".to_string()),
+                pending_approval: None,
+                events_written: 3,
+            })
+            .await
+            .expect("snapshot");
+
+        let record = store.resume(&session_id).await.expect("resume");
+        let control_request = record.inspect_control_request().expect("control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(control_request.target.session_id, session_id);
+        assert_eq!(control_request.target.task_id, Some(task_id));
+        assert_eq!(control_request.target.tool_call_id, Some(call.id));
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Denied {
+                reason: "user denied".to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_naturally_projects_cancelled_pending_overlap() {
+        let dir = tempdir().expect("tempdir");
+        let store = FileSessionStore::new(dir.path());
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let pending = PendingToolApproval {
+            request_id: Some(PendingToolApprovalId::new()),
+            trace_id: Some(PlanningTraceId::new()),
+            task_step_id: Some(TaskStepId::new()),
+            turn_index: Some(3),
+            worker_prompt: Some("shell:printf cancelled".to_string()),
+            worker_source_request: Some("run cancelled command".to_string()),
+            call: pending_approval_call(),
+        };
+
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "run cancelled command".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: pending.trace_id.clone(),
+                    task_step_id: pending.task_step_id.clone(),
+                    call: pending.call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 2,
+                turns_completed: 2,
+                last_compaction_seq: None,
+                state: ExecutionState::WaitingForApproval,
+                final_output: Some("waiting for approval".to_string()),
+                pending_approval: Some(pending.clone()),
+                events_written: 2,
+            })
+            .await
+            .expect("snapshot");
+        store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionCancelled {
+                    reason: "user interrupt".to_string(),
+                },
+            )
+            .await
+            .expect("append cancelled");
+        store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 3,
+                turns_completed: 2,
+                last_compaction_seq: None,
+                state: ExecutionState::Cancelled,
+                final_output: Some("session cancelled: user interrupt".to_string()),
+                pending_approval: None,
+                events_written: 3,
+            })
+            .await
+            .expect("cancelled snapshot");
+
+        let record = store.resume(&session_id).await.expect("resume");
+        let control_request = record.inspect_control_request().expect("control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(
+            control_request.request_id,
+            ControlRequestId::fallback_pending_tool_approval(&session_id, &pending.call.id)
+        );
+        assert_eq!(control_request.target.session_id, session_id);
+        assert_eq!(control_request.target.task_id, Some(task_id));
+        assert_eq!(control_request.target.tool_call_id, Some(pending.call.id));
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Cancelled {
                 reason: Some("user interrupt".to_string()),
             })
         );

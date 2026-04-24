@@ -109,6 +109,14 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 这里故意只先覆盖这两类已经有真实 runtime/session persistence 支撑的边界。approve / deny / interrupt 的统一 resolver contract、reconnect ownership rejection、以及任何 websocket / bridge / remote transport 仍然留在 Phase 34 后续切片。
 
+在第二条更小的 Phase 34 切片里，这层 projection 又继续向前推进了一步：resolved pending approval 现在也会被映射回统一 `ControlRequestRecord`，而不是在 approve / deny 之后又退回到零散事件语义。当前已覆盖的 resolved `ToolApproval` summary 包括：
+
+- `Approved`
+- `Denied { reason }`
+- pending approval 与 `SessionCancelled` 重叠时的 `Cancelled { reason }`
+
+这一步仍然只是在 runtime/session 内补 typed projection，不等于已经把 raw `approve/deny/cancel/interrupt` API 改造成统一 resolver。
+
 在统一 inspection 之上，runtime 现在还额外提供了一个更聚焦的 typed attach/reconnect admission inspection：它直接把当前 `SessionControlBoundaryInspection` 投影成“同一进程里的新调用方现在能不能按这个 `session_id` attach/reconnect”。这个只读结果会显式区分：
 
 - 当前 live generation 可 attach，返回 `LiveSessionHandle`

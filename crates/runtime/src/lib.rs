@@ -15,21 +15,22 @@ use xagents_brains::{
 };
 use xagents_core::{
     AgentId, AgentProfile, AgentRole, ApprovalDecision, CancelSessionCommandOutput,
-    CompactionArtifactV2, ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestRecord,
-    CriticReviewMode, CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
-    DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
-    DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
-    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PendingToolApproval, PendingToolApprovalId, PermissionDeniedObservation, PlanControlKind,
-    PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
-    PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    RecoveryClass, ResumeConfirmationPattern, ResumeConfirmationSource,
-    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
-    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
-    RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult, SessionCompaction,
-    SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue,
-    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    CompactionArtifactV2, ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestKind,
+    ControlRequestRecord, CriticReviewMode, CriticReviewObservation, DelegationMemoryEntry,
+    DelegationMergeDirective, DelegationObservation, DelegationRequest, DelegationResult,
+    DelegationResultContract, DelegationResultKind, DelegationResultPayload, DelegationStatus,
+    ExecutionEvent, ExecutionState, ExternalObservationRequest, Message, MessageRole,
+    ModelFollowUpDirective, PendingToolApproval, PendingToolApprovalId,
+    PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
+    PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    PlanningTraceId, QueueUpdateAction, RecoveryClass, ResumeConfirmationPattern,
+    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
+    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
+    RuntimeCommand, RuntimeCommandId, RuntimeCommandMetadata, RuntimeCommandOutput,
+    RuntimeCommandResult, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -6754,6 +6755,7 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<ControlRequestRecord>> {
+        let record = self.session_store.resume(session_id).await.ok();
         match self.inspect_session_control_boundary(session_id).await? {
             SessionControlBoundaryInspection::WaitingForApproval(handle) => {
                 Ok(Some(ControlRequestRecord::pending_tool_approval(
@@ -6763,7 +6765,14 @@ impl AgentRuntime {
                 )))
             }
             SessionControlBoundaryInspection::Cancelled(boundary) => {
-                let record = self.session_store.resume(session_id).await.ok();
+                if let Some(control_request) = record
+                    .as_ref()
+                    .and_then(|record| record.inspect_control_request())
+                    .filter(|request| request.kind == ControlRequestKind::ToolApproval)
+                {
+                    return Ok(Some(control_request));
+                }
+
                 let request_id = record
                     .as_ref()
                     .and_then(|record| record.latest_snapshot.as_ref())
@@ -6781,6 +6790,10 @@ impl AgentRuntime {
                         Some(xagents_core::ControlRequestResolutionSummary::Cancelled {
                             reason,
                         }) => reason,
+                        Some(xagents_core::ControlRequestResolutionSummary::Approved)
+                        | Some(xagents_core::ControlRequestResolutionSummary::Denied { .. }) => {
+                            None
+                        }
                         None => None,
                     })
                     .or_else(|| {
@@ -6803,7 +6816,9 @@ impl AgentRuntime {
             | SessionControlBoundaryInspection::Completed(_)
             | SessionControlBoundaryInspection::Failed(_)
             | SessionControlBoundaryInspection::TimedOut(_)
-            | SessionControlBoundaryInspection::Missing => Ok(None),
+            | SessionControlBoundaryInspection::Missing => {
+                Ok(record.and_then(|record| record.inspect_control_request()))
+            }
         }
     }
 
@@ -10900,14 +10915,184 @@ mod tests {
     async fn inspect_control_request_projects_cancelled_session() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    input: "cancel request".to_string(),
+                },
+            )
+            .await
+            .expect("append start");
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::SessionCancelled {
+                    reason: "user interrupt".to_string(),
+                },
+            )
+            .await
+            .expect("append cancelled");
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 2,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Cancelled,
+                final_output: Some("session cancelled: user interrupt".to_string()),
+                pending_approval: None,
+                events_written: 2,
+            })
+            .await
+            .expect("snapshot cancelled session");
+
+        let control_request = runtime
+            .inspect_control_request(&session_id)
+            .await
+            .expect("inspect control request")
+            .expect("cancel control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::SessionCancel);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(control_request.target.session_id, session_id);
+        assert_eq!(control_request.target.task_id, Some(task_id));
+        assert_eq!(control_request.target.live_generation, None);
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Cancelled {
+                reason: Some("user interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_projects_resolved_approved_tool_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
         let mut profile = shell_auto_approved_profile();
         profile.permission_policy.auto_allow = false;
 
         let pending = runtime
-            .start_task("shell:printf 'cancel request\\n'".to_string(), profile)
+            .start_task(
+                "shell:printf 'approved request\\n'".to_string(),
+                profile.clone(),
+            )
             .await
             .expect("start pending task");
-        let cancelled = runtime
+        let pending_call_id = runtime
+            .resume_context(&pending.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .call
+            .id;
+
+        runtime
+            .approve_pending_tool_call(pending.session_id.clone(), pending_call_id.clone(), profile)
+            .await
+            .expect("approve pending tool");
+
+        let control_request = runtime
+            .inspect_control_request(&pending.session_id)
+            .await
+            .expect("inspect control request")
+            .expect("approved control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(control_request.target.session_id, pending.session_id);
+        assert_eq!(control_request.target.task_id, Some(pending.task_id));
+        assert_eq!(control_request.target.tool_call_id, Some(pending_call_id));
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Approved)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_projects_resolved_denied_tool_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            runtime_for(&dir).with_planner_router(Arc::new(ReplanningTestRouter::default()));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'denied request\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        let pending_call_id = runtime
+            .resume_context(&pending.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .call
+            .id;
+
+        runtime
+            .deny_pending_tool_call(
+                pending.session_id.clone(),
+                pending_call_id.clone(),
+                "tool shell is not auto-approved".to_string(),
+                profile,
+            )
+            .await
+            .expect("deny pending tool");
+
+        let control_request = runtime
+            .inspect_control_request(&pending.session_id)
+            .await
+            .expect("inspect control request")
+            .expect("denied control request");
+
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(control_request.state, ControlRequestState::Resolved);
+        assert_eq!(control_request.target.session_id, pending.session_id);
+        assert_eq!(control_request.target.task_id, Some(pending.task_id));
+        assert_eq!(control_request.target.tool_call_id, Some(pending_call_id));
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Denied {
+                reason: "tool shell is not auto-approved".to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_control_request_naturally_projects_cancelled_pending_overlap() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'cancel overlap\\n'".to_string(), profile)
+            .await
+            .expect("start pending task");
+        let pending_request_id = runtime
+            .resume_context(&pending.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval")
+            .request_id;
+
+        runtime
             .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
             .await
             .expect("cancel session");
@@ -10916,13 +11101,26 @@ mod tests {
             .inspect_control_request(&pending.session_id)
             .await
             .expect("inspect control request")
-            .expect("cancel control request");
+            .expect("cancel overlap control request");
 
-        assert_eq!(control_request.kind, ControlRequestKind::SessionCancel);
+        assert_eq!(control_request.kind, ControlRequestKind::ToolApproval);
         assert_eq!(control_request.state, ControlRequestState::Resolved);
+        let pending_request_id = pending_request_id.expect("request id");
+        let pending_call_id = control_request
+            .target
+            .tool_call_id
+            .clone()
+            .expect("tool call id");
+        assert!(
+            control_request.request_id == pending_request_id.clone().into()
+                || control_request.request_id
+                    == ControlRequestId::fallback_pending_tool_approval(
+                        &pending.session_id,
+                        &pending_call_id
+                    )
+        );
         assert_eq!(control_request.target.session_id, pending.session_id);
-        assert_eq!(control_request.target.task_id, Some(cancelled.task_id));
-        assert_eq!(control_request.target.live_generation, None);
+        assert_eq!(control_request.target.task_id, Some(pending.task_id));
         assert_eq!(
             control_request.summary,
             Some(ControlRequestResolutionSummary::Cancelled {

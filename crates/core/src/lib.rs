@@ -204,6 +204,10 @@ pub enum ControlRequestState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ControlRequestResolutionSummary {
+    Approved,
+    Denied {
+        reason: String,
+    },
     Cancelled {
         #[serde(default)]
         reason: Option<String>,
@@ -295,6 +299,36 @@ impl ControlRequestRecord {
             },
             state: ControlRequestState::Resolved,
             summary: Some(ControlRequestResolutionSummary::Cancelled { reason }),
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_tool_approval(
+        session_id: SessionId,
+        task_id: Option<TaskId>,
+        pending_approval: &PendingToolApproval,
+        summary: ControlRequestResolutionSummary,
+    ) -> Self {
+        Self {
+            request_id: pending_approval
+                .request_id
+                .as_ref()
+                .map(ControlRequestId::from)
+                .unwrap_or_else(|| {
+                    ControlRequestId::fallback_pending_tool_approval(
+                        &session_id,
+                        &pending_approval.call.id,
+                    )
+                }),
+            kind: ControlRequestKind::ToolApproval,
+            target: ControlRequestTarget {
+                session_id,
+                task_id,
+                tool_call_id: Some(pending_approval.call.id.clone()),
+                live_generation: None,
+            },
+            state: ControlRequestState::Resolved,
+            summary: Some(summary),
         }
     }
 }
@@ -1406,6 +1440,45 @@ mod tests {
         );
         assert_eq!(record.target.session_id, session_id);
         assert_eq!(record.state, ControlRequestState::Open);
+    }
+
+    #[test]
+    fn control_request_record_projects_resolved_tool_approval_summary() {
+        let session_id = SessionId("session-approved".to_string());
+        let task_id = TaskId("task-approved".to_string());
+        let request_id = PendingToolApprovalId("request-approved".to_string());
+        let pending = PendingToolApproval {
+            request_id: Some(request_id.clone()),
+            trace_id: None,
+            task_step_id: None,
+            turn_index: None,
+            worker_prompt: None,
+            worker_source_request: None,
+            call: ToolCall {
+                id: ToolCallId("call-approved".to_string()),
+                tool_name: "shell".to_string(),
+                arguments: Value::Null,
+                requested_by: AgentId::new(),
+            },
+        };
+
+        let record = ControlRequestRecord::resolved_tool_approval(
+            session_id.clone(),
+            Some(task_id.clone()),
+            &pending,
+            ControlRequestResolutionSummary::Approved,
+        );
+
+        assert_eq!(record.request_id, ControlRequestId::from(request_id));
+        assert_eq!(record.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(record.state, ControlRequestState::Resolved);
+        assert_eq!(record.target.session_id, session_id);
+        assert_eq!(record.target.task_id, Some(task_id));
+        assert_eq!(record.target.tool_call_id, Some(pending.call.id));
+        assert_eq!(
+            record.summary,
+            Some(ControlRequestResolutionSummary::Approved)
+        );
     }
 
     #[test]
