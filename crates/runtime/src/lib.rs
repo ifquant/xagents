@@ -74,6 +74,7 @@ pub struct PendingToolApprovalHandle {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PendingToolApprovalResolutionInspection {
     Resolvable { task_id: Option<TaskId> },
+    MissingSnapshot,
     NotWaiting,
     Cancelled { task_id: TaskId },
     StaleCallId { current_call_id: ToolCallId },
@@ -6223,9 +6224,13 @@ impl AgentRuntime {
         {
             PendingToolApprovalInspection::Waiting(current_handle) => {
                 if current_handle.pending_approval.call.id == handle.pending_approval.call.id {
-                    Ok(PendingToolApprovalResolutionInspection::Resolvable {
-                        task_id: current_handle.task_id,
-                    })
+                    if current_handle.task_id.is_some() {
+                        Ok(PendingToolApprovalResolutionInspection::Resolvable {
+                            task_id: current_handle.task_id,
+                        })
+                    } else {
+                        Ok(PendingToolApprovalResolutionInspection::MissingSnapshot)
+                    }
                 } else {
                     Ok(PendingToolApprovalResolutionInspection::StaleCallId {
                         current_call_id: current_handle.pending_approval.call.id,
@@ -8510,6 +8515,13 @@ mod tests {
                 assert_eq!(pending_handle.session_id, session_id);
                 assert_eq!(pending_handle.task_id, None);
                 assert_eq!(pending_handle.pending_approval.call, call);
+                assert_eq!(
+                    runtime
+                        .inspect_pending_tool_approval_handle(&pending_handle)
+                        .await
+                        .expect("inspect event-only handle"),
+                    PendingToolApprovalResolutionInspection::MissingSnapshot
+                );
             }
             other => panic!("expected Waiting inspection, got {other:?}"),
         }
