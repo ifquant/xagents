@@ -111,6 +111,13 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 
 这一步仍然只是 runtime library 内部的 same-process admission groundwork。它不改变 `attach_live_session(...)`、`interrupt_live_session(...)`、pending approval resolution 或 unified control-boundary inspection 的原有语义；也仍然不是 CLI reconnect、bridge protocol 或跨进程 live ownership 恢复。
 
+在这层 typed admission inspection 之上，runtime 现在还额外提供了一个同样严格限定在 same-process 的 atomic attempt API：调用方可以直接对 `session_id` 调用 `attach_reconnect_session(...)`，一次性拿到两类结果之一：
+
+- 当前 generation 已 attach 成功，直接返回 attached `LiveSessionHandle`
+- 当前不能 attach/reconnect，但会继续保留和 admission inspection 一致的 typed blocked reason：waiting-for-approval、terminalizing、cancelled、`Completed` / `Failed` / `TimedOut`、missing
+
+这个 API 的意义只是把“先 inspect，再根据 attachable 分支单独 attach”收口成一次 runtime 调用，避免同进程调用方自己手写重复的 fan-out 逻辑。它仍然不会改变 `attach_live_session(...)` 这个便利 API 折叠成 `Option<LiveSessionHandle>` 的旧语义，也不会把 attach/reconnect 扩展成 CLI 或 bridge protocol 承诺。
+
 这里要刻意区分边界：
 
 - 这次公开的是 runtime library 内部进程内可用的 live handle
@@ -203,9 +210,16 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 默认 `run` 仍然会自动分配新的 `session_id`；只有当你需要在首轮执行期间预先持有这个 id，用它驱动外部 `cancel` 或后续控制流时，才需要显式传入。
 同一个显式 `session_id` 不能重复 `run`：如果这个 id 已经 live，或者已经有持久化历史，runtime 会直接拒绝，避免把两个首轮执行混进同一个 session。已有 session 的唯一复用入口仍然是 `continue <session-id> ...`。
 
-如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，也可以先通过 runtime 的 typed attach admission API 检查当前 live entry 是 attachable、cancelled、terminalizing 还是根本不 live，再决定是否调用便利的 `attach_live_session(...)` 拿回当前 handle。如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 或新的 `session_id + request_id` raw API 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经是 pending approval handle admission 的首选键，也是新的 raw runtime control surface 的首选键；只有 legacy snapshot / event-only pending approval 才回退到 `call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
+如果你是在库里直接嵌入 runtime，而不是走 CLI，当前还可以使用新的 start-live API：它会立刻返回 public `LiveSessionHandle` 和独立 completion handle。之后如果你在同一进程里只有 `session_id`，现在有两条 runtime-only 路径：
 
-如果调用方不想自己 fan out 到 `inspect_live_session(...)`、`inspect_pending_tool_approval(...)` 和 snapshot state，也可以直接使用 unified runtime inspection：它会把 live attach、waiting approval、cancelled、terminalizing 和 persisted terminal states 收口成一个 typed answer。若调用方关心的不是“谁在拥有 control boundary”，而是“我这个新同进程调用方现在能不能 attach/reconnect”，则可以再直接调用 attach/reconnect admission inspection，让 waiting-for-approval、terminalizing、cancelled 和 persisted terminal states 保持分型可见，而不是被折叠成 generic not-live。两者都依旧只是同进程 runtime 可见性辅助，不会改变 live attach admission、pending approval resolve 规则，也不会让 CLI 自动获得 attach/reconnect 语义。
+- 如果你只想看 admission / blocked reason，可以先调用 typed attach admission inspection
+- 如果你就是想做一次 same-process atomic attach/reconnect attempt，可以直接调用 `attach_reconnect_session(...)`，拿到 attached `LiveSessionHandle` 或同样 typed 的 blocked reason
+
+保留的 `attach_live_session(...)` 仍然只是一个把非 attachable 情况全部折叠成 `None` 的便利 API。
+
+如果 session 已经进入 `WaitingForApproval`，它仍然会在 live inspection 里表现为 non-live；这时应该改用新的 pending-approval inspection API 去读取 persisted `PendingToolApprovalHandle`，必要时再用 resolution inspection API 检查这个 handle 是否仍然可解析，然后通过 runtime 的薄 resolve helper 或新的 `session_id + request_id` raw API 继续 approve / deny，而不是把它当成 retained live ownership。这个能力仍然只覆盖当前进程内的 runtime control visibility；`request_id` 现在已经是 pending approval handle admission 的首选键，也是新的 raw runtime control surface 的首选键；只有 legacy snapshot / event-only pending approval 才回退到 `call.id`，CLI attach/reconnect、跨进程 bridge protocol 和 remote reconnect 仍然是后续阶段。
+
+如果调用方不想自己 fan out 到 `inspect_live_session(...)`、`inspect_pending_tool_approval(...)` 和 snapshot state，也可以直接使用 unified runtime inspection：它会把 live attach、waiting approval、cancelled、terminalizing 和 persisted terminal states 收口成一个 typed answer。若调用方关心的不是“谁在拥有 control boundary”，而是“我这个新同进程调用方现在能不能 attach/reconnect”，则可以直接调用 attach/reconnect admission inspection，或者一步走 atomic attempt API；前者保留 inspection 语义，后者直接返回 attached handle 或同样 typed 的 blocked reason。三者都依旧只是同进程 runtime 可见性/控制辅助，不会改变 live attach admission、pending approval resolve 规则，也不会让 CLI 自动获得 attach/reconnect 语义。
 
 `resume <session-id>` 是只读回放和上下文重建入口：它不会追加新的事件，也不会再执行下一轮。
 

@@ -471,6 +471,20 @@ cargo fmt --check
 - waiting-for-approval、cancelled、terminalizing、persisted terminal states 都保持精确可见，不会被误判成 generic missing/not-live。
 - 这一步仍然只是在 runtime library 内把 attach/reconnect admission 说清楚，不提前承诺新的控制面协议。
 
+### Phase 29: Same-Process Atomic Attach/Reconnect Attempt
+
+- [x] 在已有 `inspect_attach_reconnect_admission(...)` 之上补一个 runtime-only atomic attempt API，直接把 `session_id` 变成“attached `LiveSessionHandle` 或 typed blocked reason”，不再要求调用方先 inspect 再单独 attach。
+- [x] 复用已有 runtime handle/boundary：成功分支直接返回 attached `LiveSessionHandle`；waiting-for-approval、terminalizing、cancelled、persisted `Completed` / `Failed` / `TimedOut`、missing 继续复用既有 typed result payload。
+- [x] 保持这一步 strictly runtime-only：不改 `inspect_attach_reconnect_admission(...)`、`inspect_session_control_boundary(...)`、`attach_live_session(...)`、`interrupt_live_session(...)` 或 pending approval resolution 语义，不新增 CLI reconnect、bridge protocol 或跨进程 live ownership 恢复。
+- [x] 补 targeted runtime tests，锁住 attach success、waiting request-id 保留、terminalizing、cancel overlap、persisted terminal distinctness、missing，以及与 `inspect_attach_reconnect_admission(...)` 的逐类 parity。
+- [x] 同步 README 和中文教程，明确这一步只是 same-process runtime control-plane semantics 的进一步收口，不是 CLI reconnect，也不是 bridge protocol。
+
+完成标准：
+
+- same-process runtime 调用方如果已经知道 `session_id`，可以一次调用拿到 attached `LiveSessionHandle` 或精确 typed blocked reason。
+- 调用方不必再手写“先 inspect admission，再把 attachable 分支转成 handle”的重复胶水代码。
+- 这一步仍然只覆盖 runtime library 内的同进程控制面，不提前承诺 CLI、bridge 或远端 reconnect 语义。
+
 后续 deferred：
 
 - [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突和可见性边界。

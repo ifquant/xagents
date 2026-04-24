@@ -127,6 +127,18 @@ pub enum AttachReconnectAdmissionInspection {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum AttachReconnectAttemptResult {
+    Attached(LiveSessionHandle),
+    BlockedByWaitingForApproval(PendingToolApprovalHandle),
+    BlockedByTerminalizing(LiveSessionHandle),
+    Cancelled(CancelledSessionBoundary),
+    Completed(PersistedTerminalSessionBoundary),
+    Failed(PersistedTerminalSessionBoundary),
+    TimedOut(PersistedTerminalSessionBoundary),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum PendingToolApprovalHandleAdmission {
     Matched {
         current_request_id: Option<PendingToolApprovalId>,
@@ -6427,34 +6439,18 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
     ) -> Result<AttachReconnectAdmissionInspection> {
-        Ok(
-            match self.inspect_session_control_boundary(session_id).await? {
-                SessionControlBoundaryInspection::Attached(handle) => {
-                    AttachReconnectAdmissionInspection::Attachable(handle)
-                }
-                SessionControlBoundaryInspection::WaitingForApproval(handle) => {
-                    AttachReconnectAdmissionInspection::BlockedByWaitingForApproval(handle)
-                }
-                SessionControlBoundaryInspection::Cancelled(boundary) => {
-                    AttachReconnectAdmissionInspection::Cancelled(boundary)
-                }
-                SessionControlBoundaryInspection::Terminalizing(handle) => {
-                    AttachReconnectAdmissionInspection::BlockedByTerminalizing(handle)
-                }
-                SessionControlBoundaryInspection::Completed(boundary) => {
-                    AttachReconnectAdmissionInspection::Completed(boundary)
-                }
-                SessionControlBoundaryInspection::Failed(boundary) => {
-                    AttachReconnectAdmissionInspection::Failed(boundary)
-                }
-                SessionControlBoundaryInspection::TimedOut(boundary) => {
-                    AttachReconnectAdmissionInspection::TimedOut(boundary)
-                }
-                SessionControlBoundaryInspection::Missing => {
-                    AttachReconnectAdmissionInspection::Missing
-                }
-            },
-        )
+        Ok(Self::attach_reconnect_admission_from_boundary(
+            self.inspect_session_control_boundary(session_id).await?,
+        ))
+    }
+
+    pub async fn attach_reconnect_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<AttachReconnectAttemptResult> {
+        Ok(Self::attach_reconnect_attempt_from_boundary(
+            self.inspect_session_control_boundary(session_id).await?,
+        ))
     }
 
     #[instrument(skip(self, profile))]
@@ -6592,6 +6588,66 @@ impl AgentRuntime {
                 current_request_id: current_handle.pending_approval.request_id.clone(),
                 current_call_id: current_handle.pending_approval.call.id.clone(),
             }
+        }
+    }
+
+    fn attach_reconnect_admission_from_boundary(
+        boundary: SessionControlBoundaryInspection,
+    ) -> AttachReconnectAdmissionInspection {
+        match boundary {
+            SessionControlBoundaryInspection::Attached(handle) => {
+                AttachReconnectAdmissionInspection::Attachable(handle)
+            }
+            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+                AttachReconnectAdmissionInspection::BlockedByWaitingForApproval(handle)
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                AttachReconnectAdmissionInspection::Cancelled(boundary)
+            }
+            SessionControlBoundaryInspection::Terminalizing(handle) => {
+                AttachReconnectAdmissionInspection::BlockedByTerminalizing(handle)
+            }
+            SessionControlBoundaryInspection::Completed(boundary) => {
+                AttachReconnectAdmissionInspection::Completed(boundary)
+            }
+            SessionControlBoundaryInspection::Failed(boundary) => {
+                AttachReconnectAdmissionInspection::Failed(boundary)
+            }
+            SessionControlBoundaryInspection::TimedOut(boundary) => {
+                AttachReconnectAdmissionInspection::TimedOut(boundary)
+            }
+            SessionControlBoundaryInspection::Missing => {
+                AttachReconnectAdmissionInspection::Missing
+            }
+        }
+    }
+
+    fn attach_reconnect_attempt_from_boundary(
+        boundary: SessionControlBoundaryInspection,
+    ) -> AttachReconnectAttemptResult {
+        match boundary {
+            SessionControlBoundaryInspection::Attached(handle) => {
+                AttachReconnectAttemptResult::Attached(handle)
+            }
+            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+                AttachReconnectAttemptResult::BlockedByWaitingForApproval(handle)
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                AttachReconnectAttemptResult::Cancelled(boundary)
+            }
+            SessionControlBoundaryInspection::Terminalizing(handle) => {
+                AttachReconnectAttemptResult::BlockedByTerminalizing(handle)
+            }
+            SessionControlBoundaryInspection::Completed(boundary) => {
+                AttachReconnectAttemptResult::Completed(boundary)
+            }
+            SessionControlBoundaryInspection::Failed(boundary) => {
+                AttachReconnectAttemptResult::Failed(boundary)
+            }
+            SessionControlBoundaryInspection::TimedOut(boundary) => {
+                AttachReconnectAttemptResult::TimedOut(boundary)
+            }
+            SessionControlBoundaryInspection::Missing => AttachReconnectAttemptResult::Missing,
         }
     }
 
@@ -10491,6 +10547,35 @@ mod tests {
         );
     }
 
+    fn attempt_from_admission(
+        inspection: AttachReconnectAdmissionInspection,
+    ) -> AttachReconnectAttemptResult {
+        match inspection {
+            AttachReconnectAdmissionInspection::Attachable(handle) => {
+                AttachReconnectAttemptResult::Attached(handle)
+            }
+            AttachReconnectAdmissionInspection::BlockedByWaitingForApproval(handle) => {
+                AttachReconnectAttemptResult::BlockedByWaitingForApproval(handle)
+            }
+            AttachReconnectAdmissionInspection::BlockedByTerminalizing(handle) => {
+                AttachReconnectAttemptResult::BlockedByTerminalizing(handle)
+            }
+            AttachReconnectAdmissionInspection::Cancelled(boundary) => {
+                AttachReconnectAttemptResult::Cancelled(boundary)
+            }
+            AttachReconnectAdmissionInspection::Completed(boundary) => {
+                AttachReconnectAttemptResult::Completed(boundary)
+            }
+            AttachReconnectAdmissionInspection::Failed(boundary) => {
+                AttachReconnectAttemptResult::Failed(boundary)
+            }
+            AttachReconnectAdmissionInspection::TimedOut(boundary) => {
+                AttachReconnectAttemptResult::TimedOut(boundary)
+            }
+            AttachReconnectAdmissionInspection::Missing => AttachReconnectAttemptResult::Missing,
+        }
+    }
+
     #[tokio::test]
     async fn inspect_attach_reconnect_admission_reports_attachable_live_generation() {
         let dir = tempdir().expect("tempdir");
@@ -10513,6 +10598,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_reconnect_session_attaches_current_live_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&session_id)
+                .await
+                .expect("attach/reconnect attempt"),
+            AttachReconnectAttemptResult::Attached(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_attach_reconnect_admission_blocks_terminalizing_live_generation() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -10527,6 +10633,28 @@ mod tests {
                 .await
                 .expect("attach/reconnect admission"),
             AttachReconnectAdmissionInspection::BlockedByTerminalizing(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_reconnect_session_blocks_terminalizing_live_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime.mark_live_session_terminalizing(&session_id, lease);
+
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&session_id)
+                .await
+                .expect("attach/reconnect attempt"),
+            AttachReconnectAttemptResult::BlockedByTerminalizing(LiveSessionHandle {
                 session_id,
                 task_id,
                 generation: lease.generation,
@@ -10561,6 +10689,33 @@ mod tests {
         let AttachReconnectAdmissionInspection::BlockedByWaitingForApproval(handle) = inspection
         else {
             panic!("expected waiting-for-approval boundary");
+        };
+        assert_eq!(handle.session_id, pending.session_id);
+        assert_eq!(handle.task_id, Some(pending.task_id));
+        assert!(handle.pending_approval.request_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn attach_reconnect_session_blocks_waiting_for_approval_with_request_id_preserved() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'pending reconnect attempt\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start pending task");
+
+        let attempt = runtime
+            .attach_reconnect_session(&pending.session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::BlockedByWaitingForApproval(handle) = attempt else {
+            panic!("expected waiting-for-approval block");
         };
         assert_eq!(handle.session_id, pending.session_id);
         assert_eq!(handle.task_id, Some(pending.task_id));
@@ -10667,6 +10822,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_reconnect_session_preserves_cancel_reason_and_live_generation_overlap() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        runtime
+            .cancel_live_session(&session_id)
+            .expect("cancelled live session");
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Cancelled,
+                final_output: Some("session cancelled: precise attempt reason".to_string()),
+                pending_approval: None,
+                events_written: 1,
+            })
+            .await
+            .expect("write cancelled snapshot");
+
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&session_id)
+                .await
+                .expect("attach/reconnect attempt"),
+            AttachReconnectAttemptResult::Cancelled(CancelledSessionBoundary {
+                session_id,
+                task_id,
+                live_generation: Some(lease.generation),
+                final_output: Some("session cancelled: precise attempt reason".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_attach_reconnect_admission_keeps_completed_failed_and_timed_out_distinct() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -10735,6 +10930,250 @@ mod tests {
                 .final_output
                 .as_deref()
                 .is_some_and(|output| output.starts_with("task timed out"))
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_reconnect_session_keeps_completed_failed_and_timed_out_distinct() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let completed = runtime
+            .start_task(
+                "shell:printf 'completed reconnect attempt\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("completed task");
+
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&completed.session_id)
+                .await
+                .expect("completed attempt"),
+            AttachReconnectAttemptResult::Completed(PersistedTerminalSessionBoundary {
+                session_id: completed.session_id,
+                task_id: completed.task_id,
+                final_output: Some("completed reconnect attempt".to_string()),
+            })
+        );
+
+        let mut denied_profile = shell_auto_approved_profile();
+        denied_profile.tool_allowlist = vec!["filesystem".to_string()];
+        denied_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        let failed = runtime
+            .start_task(
+                "shell:printf 'failed reconnect attempt\\n'".to_string(),
+                denied_profile,
+            )
+            .await
+            .expect("failed task");
+
+        let failed_attempt = runtime
+            .attach_reconnect_session(&failed.session_id)
+            .await
+            .expect("failed attempt");
+        let AttachReconnectAttemptResult::Failed(failed_boundary) = failed_attempt else {
+            panic!("expected failed boundary");
+        };
+        assert_eq!(failed_boundary.session_id, failed.session_id);
+        assert_eq!(failed_boundary.task_id, failed.task_id);
+        assert!(failed_boundary.final_output.is_some());
+
+        let mut timed_out_profile = shell_auto_approved_profile();
+        timed_out_profile.timeout_secs = 0;
+        let timed_out = runtime
+            .start_task("shell:sleep 1".to_string(), timed_out_profile)
+            .await
+            .expect("timed out task");
+
+        let timed_out_attempt = runtime
+            .attach_reconnect_session(&timed_out.session_id)
+            .await
+            .expect("timed-out attempt");
+        let AttachReconnectAttemptResult::TimedOut(timed_out_boundary) = timed_out_attempt else {
+            panic!("expected timed-out boundary");
+        };
+        assert_eq!(timed_out_boundary.session_id, timed_out.session_id);
+        assert_eq!(timed_out_boundary.task_id, timed_out.task_id);
+        assert!(
+            timed_out_boundary
+                .final_output
+                .as_deref()
+                .is_some_and(|output| output.starts_with("task timed out"))
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_reconnect_session_reports_missing_for_unknown_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&session_id)
+                .await
+                .expect("attach/reconnect attempt"),
+            AttachReconnectAttemptResult::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_reconnect_session_matches_attach_reconnect_admission_for_each_outcome_class() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let missing = SessionId::new();
+        let missing_attempt = runtime
+            .attach_reconnect_session(&missing)
+            .await
+            .expect("missing attempt");
+        let missing_admission = runtime
+            .inspect_attach_reconnect_admission(&missing)
+            .await
+            .expect("missing admission");
+        assert_eq!(missing_attempt, attempt_from_admission(missing_admission));
+
+        let attachable_session_id = SessionId::new();
+        let attachable_task_id = TaskId::new();
+        runtime.register_live_session(&attachable_session_id, &attachable_task_id);
+        let attachable_attempt = runtime
+            .attach_reconnect_session(&attachable_session_id)
+            .await
+            .expect("attachable attempt");
+        let attachable_admission = runtime
+            .inspect_attach_reconnect_admission(&attachable_session_id)
+            .await
+            .expect("attachable admission");
+        assert_eq!(
+            attachable_attempt,
+            attempt_from_admission(attachable_admission)
+        );
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        let terminalizing_attempt = runtime
+            .attach_reconnect_session(&terminalizing_session_id)
+            .await
+            .expect("terminalizing attempt");
+        let terminalizing_admission = runtime
+            .inspect_attach_reconnect_admission(&terminalizing_session_id)
+            .await
+            .expect("terminalizing admission");
+        assert_eq!(
+            terminalizing_attempt,
+            attempt_from_admission(terminalizing_admission)
+        );
+
+        let mut pending_profile = shell_auto_approved_profile();
+        pending_profile.permission_policy.auto_allow = false;
+        let pending = runtime
+            .start_task(
+                "shell:printf 'pending parity\\n'".to_string(),
+                pending_profile,
+            )
+            .await
+            .expect("pending task");
+        let pending_attempt = runtime
+            .attach_reconnect_session(&pending.session_id)
+            .await
+            .expect("pending attempt");
+        let pending_admission = runtime
+            .inspect_attach_reconnect_admission(&pending.session_id)
+            .await
+            .expect("pending admission");
+        assert_eq!(pending_attempt, attempt_from_admission(pending_admission));
+
+        let mut cancelled_profile = shell_auto_approved_profile();
+        cancelled_profile.permission_policy.auto_allow = false;
+        let cancelled_pending = runtime
+            .start_task(
+                "shell:printf 'cancel parity\\n'".to_string(),
+                cancelled_profile,
+            )
+            .await
+            .expect("cancelled pending task");
+        runtime
+            .cancel_session(
+                cancelled_pending.session_id.clone(),
+                "user interrupt".to_string(),
+            )
+            .await
+            .expect("cancel session");
+        let cancelled_attempt = runtime
+            .attach_reconnect_session(&cancelled_pending.session_id)
+            .await
+            .expect("cancelled attempt");
+        let cancelled_admission = runtime
+            .inspect_attach_reconnect_admission(&cancelled_pending.session_id)
+            .await
+            .expect("cancelled admission");
+        assert_eq!(
+            cancelled_attempt,
+            attempt_from_admission(cancelled_admission)
+        );
+
+        let completed = runtime
+            .start_task(
+                "shell:printf 'completed parity\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("completed task");
+        let completed_attempt = runtime
+            .attach_reconnect_session(&completed.session_id)
+            .await
+            .expect("completed attempt");
+        let completed_admission = runtime
+            .inspect_attach_reconnect_admission(&completed.session_id)
+            .await
+            .expect("completed admission");
+        assert_eq!(
+            completed_attempt,
+            attempt_from_admission(completed_admission)
+        );
+
+        let mut failed_profile = shell_auto_approved_profile();
+        failed_profile.tool_allowlist = vec!["filesystem".to_string()];
+        failed_profile.permission_policy.allowlist = vec!["filesystem".to_string()];
+        let failed = runtime
+            .start_task(
+                "shell:printf 'failed parity\\n'".to_string(),
+                failed_profile,
+            )
+            .await
+            .expect("failed task");
+        let failed_attempt = runtime
+            .attach_reconnect_session(&failed.session_id)
+            .await
+            .expect("failed attempt");
+        let failed_admission = runtime
+            .inspect_attach_reconnect_admission(&failed.session_id)
+            .await
+            .expect("failed admission");
+        assert_eq!(failed_attempt, attempt_from_admission(failed_admission));
+
+        let mut timed_out_profile = shell_auto_approved_profile();
+        timed_out_profile.timeout_secs = 0;
+        let timed_out = runtime
+            .start_task("shell:sleep 1".to_string(), timed_out_profile)
+            .await
+            .expect("timed out task");
+        let timed_out_attempt = runtime
+            .attach_reconnect_session(&timed_out.session_id)
+            .await
+            .expect("timed-out attempt");
+        let timed_out_admission = runtime
+            .inspect_attach_reconnect_admission(&timed_out.session_id)
+            .await
+            .expect("timed-out admission");
+        assert_eq!(
+            timed_out_attempt,
+            attempt_from_admission(timed_out_admission)
         );
     }
 
