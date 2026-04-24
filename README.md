@@ -122,6 +122,7 @@ runtime 库侧现在还额外公开了一个 in-process live session API：调�
 - live execution handle 仍然是 `LiveSessionHandle`
 - reconnect ownership 现在是单独的 runtime-only claimant lease，不会复用 live handle 本身
 - runtime 额外提供了 release API，用来显式释放这个 reconnect claim
+- runtime 额外提供了 claim-aware interrupt API：只有仍然持有当前 `ReconnectOwnershipClaim` 的 `AttachedReconnectHandle` 才能中断对应 live generation；成功路径仍然复用已有 generation-aware interrupt/cancel 实现
 - ownership 是 generation-scoped：新 live generation 不会被旧 claimant 卡住，旧 claim 的 stale release 也不会清掉新 generation 的 claim
 
 这一步仍然不会改变 `attach_live_session(...)` 这个便利 API 折叠成 `Option<LiveSessionHandle>` 的旧语义，也不会把 attach/reconnect 扩展成 CLI 或 bridge protocol 承诺。
@@ -223,7 +224,7 @@ cargo run -p xagents-cli -- run --session-id my-session --profile coding-default
 - 如果你只想看 admission / blocked reason，可以先调用 typed attach admission inspection
 - 如果你就是想做一次 same-process atomic attach/reconnect attempt，可以直接调用 `attach_reconnect_session(...)`，拿到 `LiveSessionHandle + ReconnectOwnershipClaim`、typed `OwnershipConflict`，或同样 typed 的 blocked reason
 
-如果 attach/reconnect success 返回了 `ReconnectOwnershipClaim`，调用方可以在不再持有该 reconnect ownership 时调用 runtime-only release API 主动释放。这个 claimant lease 只在当前进程内有意义，也只对对应 live generation 生效。
+如果 attach/reconnect success 返回了 `AttachedReconnectHandle`，调用方现在还可以直接调用 runtime-only 的 claim-aware interrupt API。这个 mutator 会先确认该 handle 里的 `ReconnectOwnershipClaim` 仍然是当前 live generation 的持有者；如果 claim 已释放、被同 generation 的更新 claim_id 取代，或者已经落到旧 generation，它会显式返回 stale / not-owner 错误，而不会绕过 ownership fence 直接中断。只有 ownership 仍然匹配时，它才会继续复用已有 generation-aware interrupt/cancel 路径。claim 不再需要时，调用方仍可用 runtime-only release API 主动释放。这个 claimant lease 只在当前进程内有意义，也只对对应 live generation 生效。
 
 保留的 `attach_live_session(...)` 仍然只是一个把非 attachable 情况全部折叠成 `None` 的便利 API。
 

@@ -1177,6 +1177,64 @@ impl AgentRuntime {
         }
     }
 
+    fn cancel_live_session_with_reconnect_claim(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+    ) -> Result<()> {
+        if attached_handle.claim.session_id != attached_handle.live.session_id
+            || attached_handle.claim.generation != attached_handle.live.generation
+        {
+            bail!(
+                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                attached_handle.live.session_id.0
+            );
+        }
+
+        let mut live_sessions = self.live_sessions.lock().expect("live session registry");
+        let Some(current_live) = live_sessions.get_mut(&attached_handle.live.session_id) else {
+            bail!(
+                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                attached_handle.live.session_id.0
+            );
+        };
+        if current_live.generation != attached_handle.live.generation
+            || current_live.task_id != attached_handle.live.task_id
+        {
+            bail!(
+                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                attached_handle.live.session_id.0
+            );
+        }
+
+        let reconnect_ownership = self
+            .reconnect_ownership
+            .lock()
+            .expect("reconnect ownership registry");
+        let Some(current_claim) = reconnect_ownership.get(&attached_handle.live.session_id) else {
+            bail!(
+                "cannot interrupt without current reconnect ownership for `{}`",
+                attached_handle.live.session_id.0
+            );
+        };
+        if current_claim.generation != attached_handle.claim.generation
+            || current_claim.task_id != attached_handle.live.task_id
+        {
+            bail!(
+                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                attached_handle.live.session_id.0
+            );
+        }
+        if current_claim.claim_id != attached_handle.claim.claim_id {
+            bail!(
+                "cannot interrupt without current reconnect ownership for `{}`",
+                attached_handle.live.session_id.0
+            );
+        }
+
+        current_live.cancelled = true;
+        Ok(())
+    }
+
     fn inspect_live_session_attach(&self, session_id: &SessionId) -> LiveSessionAttachResult {
         let Some(live) = self.live_session_state(session_id) else {
             return LiveSessionAttachResult::NotLive;
@@ -6847,6 +6905,21 @@ impl AgentRuntime {
         .await
     }
 
+    #[instrument(skip(self, attached_handle))]
+    pub async fn interrupt_attached_reconnect_session(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+        reason: String,
+    ) -> Result<SessionHandle> {
+        self.cancel_live_session_with_reconnect_claim(attached_handle)?;
+        self.cancel_session_with_generation(
+            attached_handle.live.session_id.clone(),
+            reason,
+            Some(attached_handle.live.generation),
+        )
+        .await
+    }
+
     async fn cancel_session_with_generation(
         &self,
         session_id: SessionId,
@@ -10774,6 +10847,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_reconnect_owner_can_interrupt_current_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+
+        let started = runtime
+            .start_task_live(
+                "shell:sleep 1".to_string(),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        let attached = runtime
+            .attach_reconnect_session(&started.live.session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        let cancelled = runtime
+            .interrupt_attached_reconnect_session(&attached, "reconnect interrupt".to_string())
+            .await
+            .expect("interrupt reconnect owner");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+    }
+
+    #[tokio::test]
     async fn second_same_process_attach_reconnect_returns_explicit_ownership_conflict() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -10799,6 +10902,45 @@ mod tests {
                 session_id,
                 task_id,
                 generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn released_reconnect_claim_cannot_interrupt() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&attached.claim));
+
+        let error = runtime
+            .interrupt_attached_reconnect_session(
+                &attached,
+                "stale reconnect interrupt".to_string(),
+            )
+            .await
+            .expect_err("released claim should not interrupt");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt without current reconnect ownership")
+        );
+        assert_eq!(
+            runtime.inspect_live_session(&session_id),
+            LiveSessionAttachResult::Attached(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: attached.live.generation,
             })
         );
     }
@@ -10878,6 +11020,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn older_claim_id_on_same_generation_cannot_interrupt_newer_claimant() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_handle.claim));
+
+        let second = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("second attach");
+        let AttachReconnectAttemptResult::Attached(second_handle) = second else {
+            panic!("expected second reconnect owner");
+        };
+
+        let error = runtime
+            .interrupt_attached_reconnect_session(&first_handle, "older claim".to_string())
+            .await
+            .expect_err("older claim id should not interrupt");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt without current reconnect ownership")
+        );
+
+        let cancelled = runtime
+            .interrupt_attached_reconnect_session(&second_handle, "current claim".to_string())
+            .await
+            .expect("current reconnect owner interrupts");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(cancelled.task_id, task_id);
+        assert_eq!(second_handle.live.generation, lease.generation);
+    }
+
+    #[tokio::test]
     async fn new_live_generation_is_not_blocked_by_old_reconnect_claimant() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -10922,6 +11108,52 @@ mod tests {
                 generation: second_lease.generation,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn old_generation_claim_cannot_interrupt_newer_live_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first reconnect owner");
+        };
+        assert_eq!(first_handle.live.generation, first_lease.generation);
+
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+        let second = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("second attach");
+        let AttachReconnectAttemptResult::Attached(second_handle) = second else {
+            panic!("expected second reconnect owner");
+        };
+
+        let error = runtime
+            .interrupt_attached_reconnect_session(&first_handle, "older generation".to_string())
+            .await
+            .expect_err("old generation claim should not interrupt");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt with stale reconnect ownership claim")
+        );
+
+        let cancelled = runtime
+            .interrupt_attached_reconnect_session(&second_handle, "current generation".to_string())
+            .await
+            .expect("current generation reconnect owner interrupts");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(cancelled.task_id, second_task_id);
+        assert_eq!(second_handle.live.generation, second_lease.generation);
     }
 
     #[tokio::test]
@@ -11342,6 +11574,87 @@ mod tests {
                 .expect("completed attempt"),
             AttachReconnectAttemptResult::Completed(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn ownership_conflict_loser_cannot_interrupt() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let winner = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach");
+        let AttachReconnectAttemptResult::Attached(winner_handle) = winner else {
+            panic!("expected winning reconnect owner");
+        };
+
+        assert_eq!(
+            runtime
+                .attach_reconnect_session(&session_id)
+                .await
+                .expect("second attach"),
+            AttachReconnectAttemptResult::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                generation: lease.generation,
+            })
+        );
+
+        let loser_handle = AttachedReconnectHandle {
+            live: winner_handle.live.clone(),
+            claim: ReconnectOwnershipClaim {
+                session_id: session_id.clone(),
+                generation: lease.generation,
+                claim_id: winner_handle.claim.claim_id + 1,
+            },
+        };
+        let error = runtime
+            .interrupt_attached_reconnect_session(&loser_handle, "loser interrupt".to_string())
+            .await
+            .expect_err("ownership-conflict loser should not interrupt");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot interrupt without current reconnect ownership")
+        );
+
+        let cancelled = runtime
+            .interrupt_attached_reconnect_session(&winner_handle, "winner interrupt".to_string())
+            .await
+            .expect("winner interrupts");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn reconnect_owner_interrupt_preserves_terminalizing_guard() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+        runtime.mark_live_session_terminalizing(&session_id, lease);
+
+        let error = runtime
+            .interrupt_attached_reconnect_session(&attached, "terminalizing interrupt".to_string())
+            .await
+            .expect_err("terminalizing live session should keep existing guard");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot cancel session while terminalizing")
+        );
     }
 
     #[tokio::test]

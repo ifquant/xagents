@@ -501,9 +501,24 @@ cargo fmt --check
 - 同一 live generation 的 reconnect ownership 冲突现在是显式 typed runtime 结果，不再默默给出第二个 success。
 - 这一步仍然只收口 runtime library 内部 ownership/conflict 语义，不把 CLI、bridge、跨进程 reconnect 提前定死。
 
+### Phase 31: Reconnect-Claim-Aware Runtime Interrupt
+
+- [x] 在 runtime 内补一个只接受 `AttachedReconnectHandle` 的 claim-aware interrupt mutator，不再让 reconnect owner 只能退回到裸 `LiveSessionHandle`。
+- [x] mutator 先按 `generation + claim_id` 确认当前调用方仍然拥有这条 reconnect claim；released、同 generation 的更新 claim_id、旧 generation claim 都显式返回 stale / not-owner 错误。
+- [x] ownership 校验成功后继续复用已有 generation-aware interrupt / cancel 路径，不另写第二套取消实现。
+- [x] 保持 waiting-for-approval、terminalizing、cancelled、persisted terminal、missing 等既有 runtime control boundary 优先级；claim ownership 不能覆盖这些边界。
+- [x] 补 targeted runtime tests，覆盖当前 owner 可中断、released claim、同 generation 旧 claim_id、旧 generation、ownership conflict loser，以及 blocked state guard。
+- [x] 同步 README 和中文教程，明确这一步仍然只是 same-process runtime-only control mutation，不是 CLI reconnect，也不是 bridge/protocol 工作。
+
+完成标准：
+
+- attach/reconnect 成功后拿到的 runtime-only ownership handle 现在既能 release，也能在 ownership 仍有效时做 claim-aware interrupt。
+- reconnect mutator 不再允许裸 live handle 绕过 reconnect ownership fence。
+- 这一步仍然只覆盖同进程 runtime control mutation，不提前承诺 CLI reconnect、bridge protocol 或跨进程 ownership 恢复。
+
 后续 deferred：
 
-- [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突、claim release 和可见性边界。
+- [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突、claim release、claim-aware mutator 与可见性边界。
 - [ ] 只有在 attach / reconnect 语义固定后，才设计新的 CLI live control 命令或桥接协议；不要让 CLI 直接持有临时 runtime 句柄语义。
 - [ ] 如果需要跨进程或远端控制，再单独定义 live bridge protocol，而不是把本地 in-process handle 直接外泄成协议承诺。
 - [ ] 补对应的控制面测试与教程。
