@@ -269,6 +269,12 @@ struct PendingSessionCancelResolution {
     running_cancellation: Option<ToolCancellationHandle>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SessionBookkeeping {
+    turns_completed: u32,
+    last_compaction_seq: Option<u64>,
+}
+
 struct SessionControlObservation {
     record: SessionRecord,
     boundary: SessionControlBoundaryInspection,
@@ -1221,6 +1227,14 @@ impl AgentRuntime {
     }
 
     pub async fn dispatch_command(&self, command: RuntimeCommand) -> Result<RuntimeCommandResult> {
+        self.dispatch_command_with_bookkeeping(command, None).await
+    }
+
+    async fn dispatch_command_with_bookkeeping(
+        &self,
+        command: RuntimeCommand,
+        session_bookkeeping: Option<SessionBookkeeping>,
+    ) -> Result<RuntimeCommandResult> {
         let metadata = self
             .command_registry
             .metadata(command.id())
@@ -1233,7 +1247,14 @@ impl AgentRuntime {
             })?;
         match command {
             RuntimeCommand::CancelSession(input) => {
-                let handle = self.cancel_session(input.session_id, input.reason).await?;
+                let handle = self
+                    .run_session_cancel_resolution(
+                        input.session_id,
+                        input.reason,
+                        None,
+                        session_bookkeeping,
+                    )
+                    .await?;
                 Ok(RuntimeCommandResult {
                     metadata,
                     output: RuntimeCommandOutput::CancelSession(CancelSessionCommandOutput {
@@ -1735,6 +1756,7 @@ impl AgentRuntime {
         recorded_outcome: RecordedPostTurnOutcome,
         last_state: &mut ExecutionState,
         final_output: &mut String,
+        session_bookkeeping: SessionBookkeeping,
     ) -> ResolvedPostTurnOutcome {
         match recorded_outcome {
             RecordedPostTurnOutcome::Continue => ResolvedPostTurnOutcome::Continue,
@@ -1745,7 +1767,10 @@ impl AgentRuntime {
                 ResolvedPostTurnOutcome::Break
             }
             RecordedPostTurnOutcome::DispatchCommand(command) => {
-                match self.dispatch_command(command).await {
+                match self
+                    .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
+                    .await
+                {
                     Ok(result) => match result.output {
                         RuntimeCommandOutput::CancelSession(output) => {
                             *last_state = output.state.clone();
@@ -5486,6 +5511,10 @@ impl AgentRuntime {
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
+                            SessionBookkeeping {
+                                turns_completed,
+                                last_compaction_seq,
+                            },
                         )
                         .await
                     {
@@ -5570,6 +5599,10 @@ impl AgentRuntime {
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
+                            SessionBookkeeping {
+                                turns_completed,
+                                last_compaction_seq,
+                            },
                         )
                         .await
                     {
@@ -5679,6 +5712,10 @@ impl AgentRuntime {
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
+                            SessionBookkeeping {
+                                turns_completed,
+                                last_compaction_seq,
+                            },
                         )
                         .await
                     {
@@ -5841,6 +5878,10 @@ impl AgentRuntime {
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
+                        SessionBookkeeping {
+                            turns_completed,
+                            last_compaction_seq,
+                        },
                     )
                     .await
                 {
@@ -6312,6 +6353,10 @@ impl AgentRuntime {
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
+                        SessionBookkeeping {
+                            turns_completed,
+                            last_compaction_seq,
+                        },
                     )
                     .await
                 {
@@ -6433,6 +6478,10 @@ impl AgentRuntime {
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
+                            SessionBookkeeping {
+                                turns_completed,
+                                last_compaction_seq,
+                            },
                         )
                         .await
                     {
@@ -6857,6 +6906,10 @@ impl AgentRuntime {
                     post_turn_decision,
                     &mut last_state,
                     &mut final_output,
+                    SessionBookkeeping {
+                        turns_completed,
+                        last_compaction_seq,
+                    },
                 )
                 .await
             {
@@ -7694,7 +7747,7 @@ impl AgentRuntime {
         session_id: SessionId,
         reason: String,
     ) -> Result<SessionHandle> {
-        self.run_session_cancel_resolution(session_id, reason, None)
+        self.run_session_cancel_resolution(session_id, reason, None, None)
             .await
     }
 
@@ -7708,6 +7761,7 @@ impl AgentRuntime {
             live_handle.session_id.clone(),
             reason,
             Some(live_handle.generation),
+            None,
         )
         .await
     }
@@ -7723,6 +7777,7 @@ impl AgentRuntime {
             attached_handle.live.session_id.clone(),
             reason,
             Some(attached_handle.live.generation),
+            None,
         )
         .await
     }
@@ -7731,6 +7786,7 @@ impl AgentRuntime {
         &self,
         session_id: SessionId,
         expected_generation: Option<u64>,
+        session_bookkeeping: Option<SessionBookkeeping>,
     ) -> Result<PreparedSessionCancelResolution> {
         let running_cancellation = self.running_tool_cancellation(&session_id);
         let record = self.session_store.resume(&session_id).await?;
@@ -7760,13 +7816,25 @@ impl AgentRuntime {
                 },
             ));
         }
+        let persisted_turns_completed = snapshot.map_or(0, |snapshot| snapshot.turns_completed);
+        let persisted_last_compaction_seq =
+            snapshot.and_then(|snapshot| snapshot.last_compaction_seq);
         Ok(PreparedSessionCancelResolution::Pending(
             PendingSessionCancelResolution {
                 session_id,
                 task_id,
                 events: record.events,
-                turns_completed: snapshot.map_or(0, |snapshot| snapshot.turns_completed),
-                last_compaction_seq: snapshot.and_then(|snapshot| snapshot.last_compaction_seq),
+                turns_completed: session_bookkeeping.map_or(persisted_turns_completed, |current| {
+                    current.turns_completed.max(persisted_turns_completed)
+                }),
+                last_compaction_seq: session_bookkeeping.map_or(
+                    persisted_last_compaction_seq,
+                    |current| {
+                        current
+                            .last_compaction_seq
+                            .max(persisted_last_compaction_seq)
+                    },
+                ),
                 running_cancellation,
             },
         ))
@@ -7820,10 +7888,11 @@ impl AgentRuntime {
         session_id: SessionId,
         reason: String,
         expected_generation: Option<u64>,
+        session_bookkeeping: Option<SessionBookkeeping>,
     ) -> Result<SessionHandle> {
         let _cancel_resolution_lock = self.lock_session_cancel_resolution(&session_id).await;
         match self
-            .prepare_session_cancel_resolution(session_id, expected_generation)
+            .prepare_session_cancel_resolution(session_id, expected_generation, session_bookkeeping)
             .await?
         {
             PreparedSessionCancelResolution::AlreadyCancelled(handle) => Ok(handle),
@@ -7937,6 +8006,10 @@ impl AgentRuntime {
                 post_turn_outcome,
                 &mut final_state,
                 &mut final_output,
+                SessionBookkeeping {
+                    turns_completed: prepared.turns_completed,
+                    last_compaction_seq: prepared.last_compaction_seq,
+                },
             )
             .await
         {
@@ -19134,6 +19207,7 @@ mod tests {
         let reason = "post-turn hook cancel";
         let hook = Arc::new(DispatchingCancelSessionPostTurnHook::new(reason));
         let runtime = runtime_for(&dir)
+            .with_compaction_hook(Arc::new(HistoryWindowCompactionHook::new(1, 1)))
             .with_planner_router(Arc::new(PostTurnToolStopRouter))
             .with_post_turn_hook(hook.clone());
 
@@ -19152,13 +19226,25 @@ mod tests {
             .resume_session(&handle.session_id)
             .await
             .expect("resume");
+        let snapshot = resumed.latest_snapshot.as_ref().expect("snapshot");
+        assert_eq!(snapshot.state, ExecutionState::Cancelled);
+        assert_eq!(snapshot.turns_completed, 2);
         assert_eq!(
+            snapshot.turns_completed,
             resumed
-                .latest_snapshot
-                .as_ref()
-                .map(|snapshot| &snapshot.state),
-            Some(&ExecutionState::Cancelled)
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::TurnCompleted { .. }))
+                .count() as u32
         );
+        assert_eq!(
+            snapshot.last_compaction_seq,
+            resumed
+                .latest_compaction
+                .as_ref()
+                .map(|compaction| compaction.seq)
+        );
+        assert!(snapshot.last_compaction_seq.is_some());
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::TurnCompleted {
