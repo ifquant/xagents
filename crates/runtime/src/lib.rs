@@ -1630,10 +1630,9 @@ impl AgentRuntime {
     }
 
     fn deferred_live_session_command_lease(
-        &self,
         live_handle: &LiveSessionHandle,
+        live_sessions: &HashMap<SessionId, LiveSessionState>,
     ) -> Result<LiveSessionLease> {
-        let live_sessions = self.live_sessions.lock().expect("live session registry");
         let Some(current_live) = live_sessions.get(&live_handle.session_id) else {
             bail!(
                 "cannot queue deferred cancel for stale live session handle for `{}`",
@@ -1670,7 +1669,15 @@ impl AgentRuntime {
                 command.id().as_str()
             );
         }
-        let lease = self.deferred_live_session_command_lease(live_handle)?;
+        let mut live_sessions = self.live_sessions.lock().expect("live session registry");
+        Self::deferred_live_session_command_lease(live_handle, &live_sessions)?;
+        #[cfg(test)]
+        run_deferred_live_session_command_admission_test_hook(
+            self,
+            live_handle,
+            &mut live_sessions,
+        );
+        let lease = Self::deferred_live_session_command_lease(live_handle, &live_sessions)?;
         self.enqueue_live_session_command(&live_handle.session_id, lease, command);
         Ok(())
     }
@@ -1745,9 +1752,26 @@ impl AgentRuntime {
         Ok(next_state)
     }
 
+    fn queued_live_session_command_blocks_follow_up_turn(
+        &self,
+        session_id: &SessionId,
+        lease: LiveSessionLease,
+    ) -> bool {
+        self.session_command_queues
+            .lock()
+            .expect("session command queues")
+            .get(&Self::session_command_queue_key(session_id, lease))
+            .is_some_and(|queue| {
+                queue
+                    .iter()
+                    .any(|command| matches!(command, RuntimeCommand::CancelSession(_)))
+            })
+    }
+
     async fn record_turn_completed(
         &self,
         session_id: &SessionId,
+        live_session_lease: Option<LiveSessionLease>,
         events: &mut Vec<ExecutionEvent>,
         context: PostTurnHookContext,
     ) -> Result<RecordedPostTurnOutcome> {
@@ -1770,6 +1794,11 @@ impl AgentRuntime {
                 message: format!("post-turn hook failed: {error}"),
             },
         };
+        let continue_to_next = context.continue_to_next
+            && matches!(recorded_outcome, RecordedPostTurnOutcome::Continue)
+            && !live_session_lease.is_some_and(|lease| {
+                self.queued_live_session_command_blocks_follow_up_turn(session_id, lease)
+            });
         self.persist_event(
             session_id,
             events,
@@ -1777,8 +1806,7 @@ impl AgentRuntime {
                 turn_index: context.turn_index,
                 actor: context.actor.clone(),
                 outcome: context.outcome.clone(),
-                continue_to_next: context.continue_to_next
-                    && matches!(recorded_outcome, RecordedPostTurnOutcome::Continue),
+                continue_to_next,
             },
         )
         .await?;
@@ -5654,6 +5682,7 @@ impl AgentRuntime {
                     let post_turn_decision = self
                         .record_turn_completed(
                             &session_id,
+                            Some(live_session_lease),
                             &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
@@ -5744,6 +5773,7 @@ impl AgentRuntime {
                     let post_turn_decision = self
                         .record_turn_completed(
                             &session_id,
+                            Some(live_session_lease),
                             &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
@@ -5851,6 +5881,7 @@ impl AgentRuntime {
                     let post_turn_decision = self
                         .record_turn_completed(
                             &session_id,
+                            Some(live_session_lease),
                             &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
@@ -6027,6 +6058,7 @@ impl AgentRuntime {
                 let post_turn_decision = self
                     .record_turn_completed(
                         &session_id,
+                        Some(live_session_lease),
                         &mut events,
                         PostTurnHookContext {
                             session_id: session_id.clone(),
@@ -6500,6 +6532,7 @@ impl AgentRuntime {
                 let post_turn_decision = self
                     .record_turn_completed(
                         &session_id,
+                        Some(live_session_lease),
                         &mut events,
                         PostTurnHookContext {
                             session_id: session_id.clone(),
@@ -6631,6 +6664,7 @@ impl AgentRuntime {
                     let post_turn_decision = self
                         .record_turn_completed(
                             &session_id,
+                            Some(live_session_lease),
                             &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
@@ -7056,6 +7090,7 @@ impl AgentRuntime {
             let post_turn_decision = self
                 .record_turn_completed(
                     &session_id,
+                    Some(live_session_lease),
                     &mut events,
                     PostTurnHookContext {
                         session_id: session_id.clone(),
@@ -8184,6 +8219,7 @@ impl AgentRuntime {
         let post_turn_outcome = self
             .record_turn_completed(
                 &prepared.session_id,
+                None,
                 &mut prepared.events,
                 PostTurnHookContext {
                     session_id: prepared.session_id.clone(),
@@ -8664,6 +8700,14 @@ async fn wait_for_matrix_observation_test_hook(_session_id: &SessionId) {}
 #[cfg(not(test))]
 async fn wait_for_session_cancel_resolution_test_hook(_session_id: &SessionId) {}
 
+#[cfg(not(test))]
+fn run_deferred_live_session_command_admission_test_hook(
+    _runtime: &AgentRuntime,
+    _live_handle: &LiveSessionHandle,
+    _live_sessions: &mut HashMap<SessionId, LiveSessionState>,
+) {
+}
+
 #[cfg(test)]
 #[derive(Clone)]
 struct MatrixObservationTestHook {
@@ -8723,6 +8767,56 @@ async fn wait_for_session_cancel_resolution_test_hook(session_id: &SessionId) {
     {
         hook.observed.notify_waiters();
         hook.release.notified().await;
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+enum DeferredLiveSessionCommandAdmissionTestAction {
+    UnregisterCurrent,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct DeferredLiveSessionCommandAdmissionTestHook {
+    action: DeferredLiveSessionCommandAdmissionTestAction,
+}
+
+#[cfg(test)]
+static DEFERRED_LIVE_SESSION_COMMAND_ADMISSION_TEST_HOOKS: LazyLock<
+    Mutex<HashMap<SessionId, DeferredLiveSessionCommandAdmissionTestHook>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn run_deferred_live_session_command_admission_test_hook(
+    runtime: &AgentRuntime,
+    live_handle: &LiveSessionHandle,
+    live_sessions: &mut HashMap<SessionId, LiveSessionState>,
+) {
+    let hook = DEFERRED_LIVE_SESSION_COMMAND_ADMISSION_TEST_HOOKS
+        .lock()
+        .expect("deferred live session command admission test hook")
+        .remove(&live_handle.session_id);
+    let Some(hook) = hook else {
+        return;
+    };
+    match hook.action {
+        DeferredLiveSessionCommandAdmissionTestAction::UnregisterCurrent => {
+            let lease = LiveSessionLease {
+                generation: live_handle.generation,
+            };
+            if live_sessions
+                .get(&live_handle.session_id)
+                .is_some_and(|live| live.generation == lease.generation)
+            {
+                live_sessions.remove(&live_handle.session_id);
+                runtime.clear_reconnect_ownership_for_generation(
+                    &live_handle.session_id,
+                    lease.generation,
+                );
+                runtime.clear_live_session_command_queue(&live_handle.session_id, lease);
+            }
+        }
     }
 }
 
@@ -9789,6 +9883,19 @@ mod tests {
             .lock()
             .expect("session cancel resolution test hook")
             .remove(session_id);
+    }
+
+    fn install_deferred_live_session_command_admission_test_hook(
+        session_id: SessionId,
+        action: DeferredLiveSessionCommandAdmissionTestAction,
+    ) {
+        DEFERRED_LIVE_SESSION_COMMAND_ADMISSION_TEST_HOOKS
+            .lock()
+            .expect("deferred live session command admission test hook")
+            .insert(
+                session_id,
+                DeferredLiveSessionCommandAdmissionTestHook { action },
+            );
     }
 
     fn cancelled_reason(final_output: &str) -> &str {
@@ -19603,6 +19710,15 @@ mod tests {
             ExecutionEvent::TurnCompleted {
                 actor: AgentRole::Worker,
                 outcome,
+                continue_to_next: false,
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
                 continue_to_next: true,
                 ..
             } if outcome == "completed"
@@ -19784,6 +19900,52 @@ mod tests {
         };
         assert_eq!(command.reason, "current deferred cancel");
         runtime.unregister_live_session(&session_id, second_lease);
+    }
+
+    #[test]
+    fn deferred_live_cancel_does_not_report_success_if_live_generation_unregistered_before_enqueue()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("deferred-live-cancel-admission-race".to_string());
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        let live_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id,
+            generation: lease.generation,
+        };
+
+        install_deferred_live_session_command_admission_test_hook(
+            session_id.clone(),
+            DeferredLiveSessionCommandAdmissionTestAction::UnregisterCurrent,
+        );
+
+        let error = runtime
+            .cancel_after_current_turn(&live_handle, "lost live generation".to_string())
+            .expect_err("stale deferred cancel admission should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot queue deferred cancel for stale live session handle")
+        );
+        assert!(matches!(
+            runtime.inspect_live_session(&session_id),
+            LiveSessionAttachResult::NotLive
+        ));
+        assert!(
+            runtime
+                .pop_next_live_session_command(&session_id, lease)
+                .is_none(),
+            "no orphaned queued command should remain for the unregistered generation"
+        );
+        assert!(
+            runtime
+                .session_command_queues
+                .lock()
+                .expect("session command queues")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
