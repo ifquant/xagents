@@ -632,6 +632,7 @@ cargo fmt --check
 - [x] 在不改变 queue ownership 的前提下，为 `AttachedReconnectHandle` 增加 claim-aware deferred cancel API：enqueue 前先验证当前 reconnect ownership，再复用现有 generation-scoped deferred cancel queue 和 built-in `cancel-session` drain path。released / stale / same-generation reclaimed claim 必须在 admission 时失败且不留下 orphaned queue；attached-handle defer 与裸 `LiveSessionHandle` defer 继续按 generation 维度 coalesce。
 - [x] 为 `AttachedReconnectHandle` 增加 typed inspection API，让 same-process caller 在 mutation 前就能区分 `CurrentOwner / Released / Reclaimed / StaleLiveGeneration`，以及当前 session 已经落到 `Terminalizing / Cancelled / Completed / Failed / TimedOut / Missing` 哪个 boundary，而不是只能从 mutator error string 反推状态。实现继续只复用现有 live registry、reconnect ownership registry 和 session-control boundary 观察，不扩 queue / bridge 语义。
 - [x] 在 typed inspection 之上补两个 attached-reconnect attempt API：interrupt attempt 和 deferred-cancel attempt。它们先走 `inspect_attached_reconnect_handle(...)`，只有 `CurrentOwner` 才继续进入现有 mutator workflow；其他状态一律返回 typed blocked result，而不是把 released / reclaimed / stale / terminalizing / cancelled 等路径压回 error string。现有 immediate APIs 保持不变。
+- [x] 为 `AttachedReconnectHandle` 增加 matrix API，把当前 control-request 投影和当前 attached-handle boundary 合并到一次 observation 里返回，避免调用方自己 fan-out `inspect_control_request(...)` + `inspect_attached_reconnect_handle(...)` 并在多次 await 之间吃到状态撕裂。实现继续复用 `observe_session_control(...)`、matrix observation test hook 和单次 observation discipline，不扩 queue / claim / bridge 语义。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
