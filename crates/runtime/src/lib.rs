@@ -294,6 +294,30 @@ pub struct PendingToolApprovalActionAvailabilityInspection {
     pub deny: PendingToolApprovalActionAvailability,
 }
 
+#[derive(Clone, Debug)]
+pub enum PendingToolApprovalAction {
+    Approve {
+        profile: AgentProfile,
+    },
+    Deny {
+        reason: String,
+        profile: AgentProfile,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingToolApprovalActionBlocked {
+    Approve(PendingToolApprovalActionAvailability),
+    Deny(PendingToolApprovalActionAvailability),
+}
+
+#[derive(Clone, Debug)]
+pub enum PendingToolApprovalActionAttemptResult {
+    Approved(SessionHandle),
+    Denied(SessionHandle),
+    Blocked(PendingToolApprovalActionBlocked),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttachReconnectAttemptResult {
     Attached(AttachedReconnectHandle),
@@ -7733,6 +7757,68 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn attempt_pending_tool_approval_action(
+        &self,
+        handle: &PendingToolApprovalHandle,
+        action: PendingToolApprovalAction,
+    ) -> Result<PendingToolApprovalActionAttemptResult> {
+        let availability = self
+            .inspect_pending_tool_approval_action_availability(handle)
+            .await?;
+        match action {
+            PendingToolApprovalAction::Approve { profile } => match availability.approve {
+                PendingToolApprovalActionAvailability::Available => {
+                    match self
+                        .approve_pending_tool_approval_handle(handle, profile)
+                        .await
+                    {
+                        Ok(approved) => {
+                            Ok(PendingToolApprovalActionAttemptResult::Approved(approved))
+                        }
+                        Err(error) => {
+                            let reinspection = self
+                                .inspect_pending_tool_approval_action_availability(handle)
+                                .await?;
+                            match reinspection.approve {
+                                PendingToolApprovalActionAvailability::Available => Err(error),
+                                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                                    PendingToolApprovalActionBlocked::Approve(blocked),
+                                )),
+                            }
+                        }
+                    }
+                }
+                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                    PendingToolApprovalActionBlocked::Approve(blocked),
+                )),
+            },
+            PendingToolApprovalAction::Deny { reason, profile } => match availability.deny {
+                PendingToolApprovalActionAvailability::Available => {
+                    match self
+                        .deny_pending_tool_approval_handle(handle, reason, profile)
+                        .await
+                    {
+                        Ok(denied) => Ok(PendingToolApprovalActionAttemptResult::Denied(denied)),
+                        Err(error) => {
+                            let reinspection = self
+                                .inspect_pending_tool_approval_action_availability(handle)
+                                .await?;
+                            match reinspection.deny {
+                                PendingToolApprovalActionAvailability::Available => Err(error),
+                                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                                    PendingToolApprovalActionBlocked::Deny(blocked),
+                                )),
+                            }
+                        }
+                    }
+                }
+                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                    PendingToolApprovalActionBlocked::Deny(blocked),
+                )),
+            },
+        }
+    }
+
     pub async fn inspect_attach_reconnect_admission(
         &self,
         session_id: &SessionId,
@@ -13484,6 +13570,346 @@ mod tests {
         assert_eq!(
             availability.deny,
             PendingToolApprovalActionAvailability::Available
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_tool_approval_action_attempt_matches_approve_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut attempted_profile = shell_auto_approved_profile();
+        attempted_profile.permission_policy.auto_allow = false;
+
+        let attempted_pending = runtime
+            .start_task(
+                "shell:printf 'attempt approve\\n'".to_string(),
+                attempted_profile.clone(),
+            )
+            .await
+            .expect("start attempted task");
+        let attempted_inspection = runtime
+            .inspect_pending_tool_approval(&attempted_pending.session_id)
+            .await
+            .expect("inspect attempted pending approval");
+        let PendingToolApprovalInspection::Waiting(attempted_handle) = attempted_inspection else {
+            panic!("expected waiting attempted handle");
+        };
+        let attempted_result = runtime
+            .attempt_pending_tool_approval_action(
+                &attempted_handle,
+                PendingToolApprovalAction::Approve {
+                    profile: attempted_profile,
+                },
+            )
+            .await
+            .expect("attempt approve");
+        let PendingToolApprovalActionAttemptResult::Approved(attempted_approved) = attempted_result
+        else {
+            panic!("expected approve attempt success");
+        };
+
+        let mut direct_profile = shell_auto_approved_profile();
+        direct_profile.permission_policy.auto_allow = false;
+        let direct_pending = runtime
+            .start_task(
+                "shell:printf 'direct approve\\n'".to_string(),
+                direct_profile.clone(),
+            )
+            .await
+            .expect("start direct task");
+        let direct_inspection = runtime
+            .inspect_pending_tool_approval(&direct_pending.session_id)
+            .await
+            .expect("inspect direct pending approval");
+        let PendingToolApprovalInspection::Waiting(direct_handle) = direct_inspection else {
+            panic!("expected waiting direct handle");
+        };
+        let direct_approved = runtime
+            .approve_pending_tool_approval_handle(&direct_handle, direct_profile)
+            .await
+            .expect("direct approve");
+
+        assert_eq!(attempted_approved.state, ExecutionState::Completed);
+        assert_eq!(direct_approved.state, ExecutionState::Completed);
+        assert_eq!(attempted_approved.final_output, "attempt approve");
+        assert_eq!(direct_approved.final_output, "direct approve");
+    }
+
+    #[tokio::test]
+    async fn pending_tool_approval_action_attempt_matches_deny_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut attempted_profile = shell_auto_approved_profile();
+        attempted_profile.permission_policy.auto_allow = false;
+
+        let attempted_pending = runtime
+            .start_task(
+                "shell:printf 'attempt deny\\n'".to_string(),
+                attempted_profile.clone(),
+            )
+            .await
+            .expect("start attempted task");
+        let attempted_inspection = runtime
+            .inspect_pending_tool_approval(&attempted_pending.session_id)
+            .await
+            .expect("inspect attempted pending approval");
+        let PendingToolApprovalInspection::Waiting(attempted_handle) = attempted_inspection else {
+            panic!("expected waiting attempted handle");
+        };
+        let attempted_result = runtime
+            .attempt_pending_tool_approval_action(
+                &attempted_handle,
+                PendingToolApprovalAction::Deny {
+                    reason: "attempt deny reason".to_string(),
+                    profile: attempted_profile,
+                },
+            )
+            .await
+            .expect("attempt deny");
+        let PendingToolApprovalActionAttemptResult::Denied(attempted_denied) = attempted_result
+        else {
+            panic!("expected deny attempt success");
+        };
+
+        let mut direct_profile = shell_auto_approved_profile();
+        direct_profile.permission_policy.auto_allow = false;
+        let direct_pending = runtime
+            .start_task(
+                "shell:printf 'direct deny\\n'".to_string(),
+                direct_profile.clone(),
+            )
+            .await
+            .expect("start direct task");
+        let direct_inspection = runtime
+            .inspect_pending_tool_approval(&direct_pending.session_id)
+            .await
+            .expect("inspect direct pending approval");
+        let PendingToolApprovalInspection::Waiting(direct_handle) = direct_inspection else {
+            panic!("expected waiting direct handle");
+        };
+        let direct_denied = runtime
+            .deny_pending_tool_approval_handle(
+                &direct_handle,
+                "direct deny reason".to_string(),
+                direct_profile,
+            )
+            .await
+            .expect("direct deny");
+
+        assert_eq!(attempted_denied.state, ExecutionState::Failed);
+        assert_eq!(direct_denied.state, ExecutionState::Failed);
+        assert!(
+            attempted_denied
+                .final_output
+                .contains("attempt deny reason")
+        );
+        assert!(direct_denied.final_output.contains("direct deny reason"));
+    }
+
+    #[tokio::test]
+    async fn pending_tool_approval_action_attempt_blocks_missing_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf event-only attempt" }),
+            requested_by: AgentId::new(),
+        };
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        let approve_attempt = runtime
+            .attempt_pending_tool_approval_action(
+                &pending_handle,
+                PendingToolApprovalAction::Approve {
+                    profile: shell_auto_approved_profile(),
+                },
+            )
+            .await
+            .expect("attempt approve");
+        let PendingToolApprovalActionAttemptResult::Blocked(
+            PendingToolApprovalActionBlocked::Approve(approve_attempt),
+        ) = approve_attempt
+        else {
+            panic!("expected missing snapshot approve blocked");
+        };
+        assert_eq!(
+            approve_attempt,
+            PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+        );
+
+        let deny_attempt = runtime
+            .attempt_pending_tool_approval_action(
+                &pending_handle,
+                PendingToolApprovalAction::Deny {
+                    reason: "too late".to_string(),
+                    profile: shell_auto_approved_profile(),
+                },
+            )
+            .await
+            .expect("attempt deny");
+        let PendingToolApprovalActionAttemptResult::Blocked(
+            PendingToolApprovalActionBlocked::Deny(deny_attempt),
+        ) = deny_attempt
+        else {
+            panic!("expected missing snapshot deny blocked");
+        };
+        assert_eq!(
+            deny_attempt,
+            PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_tool_approval_action_attempt_blocks_stale_handle() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'attempt stale\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(mut stale_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        stale_handle.pending_approval.request_id = Some(PendingToolApprovalId::new());
+
+        let attempt = runtime
+            .attempt_pending_tool_approval_action(
+                &stale_handle,
+                PendingToolApprovalAction::Approve {
+                    profile: shell_auto_approved_profile(),
+                },
+            )
+            .await
+            .expect("attempt approve");
+        let PendingToolApprovalActionAttemptResult::Blocked(
+            PendingToolApprovalActionBlocked::Approve(attempt),
+        ) = attempt
+        else {
+            panic!("expected stale approve blocked");
+        };
+        assert_eq!(
+            attempt,
+            PendingToolApprovalActionAvailability::BlockedByStaleHandle
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_tool_approval_action_attempt_blocks_not_waiting() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'attempt resolved\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        runtime
+            .approve_pending_tool_approval_handle(&pending_handle, profile)
+            .await
+            .expect("approve pending tool");
+
+        let attempt = runtime
+            .attempt_pending_tool_approval_action(
+                &pending_handle,
+                PendingToolApprovalAction::Deny {
+                    reason: "too late".to_string(),
+                    profile: shell_auto_approved_profile(),
+                },
+            )
+            .await
+            .expect("attempt deny");
+        let PendingToolApprovalActionAttemptResult::Blocked(
+            PendingToolApprovalActionBlocked::Deny(attempt),
+        ) = attempt
+        else {
+            panic!("expected not-waiting deny blocked");
+        };
+        assert_eq!(
+            attempt,
+            PendingToolApprovalActionAvailability::BlockedByNotWaiting
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_tool_approval_action_attempt_blocks_cancelled() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'attempt cancelled\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        let attempt = runtime
+            .attempt_pending_tool_approval_action(
+                &pending_handle,
+                PendingToolApprovalAction::Approve {
+                    profile: shell_auto_approved_profile(),
+                },
+            )
+            .await
+            .expect("attempt approve");
+        let PendingToolApprovalActionAttemptResult::Blocked(
+            PendingToolApprovalActionBlocked::Approve(attempt),
+        ) = attempt
+        else {
+            panic!("expected cancelled approve blocked");
+        };
+        assert_eq!(
+            attempt,
+            PendingToolApprovalActionAvailability::BlockedByCancelled
         );
     }
 
