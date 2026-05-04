@@ -623,12 +623,13 @@ cargo fmt --check
 - [x] 补 runtime targeted tests：覆盖 no-op、worker tool turn stop、hook context。
 - [x] review fix：hook `Err` 不再绕过 finalize/live cleanup，且 `TurnCompleted.continue_to_next` 记录的是 hook 决定后的有效 continuation。
 - [x] review fix follow-up：post-turn 派发 `cancel-session` 时，cancelled snapshot 继承刚完成 turn 的 in-memory bookkeeping，保留 fresh `turns_completed` / `last_compaction_seq`，并补回归测试直接锁住这两个字段。
+- [x] 在现有 `post_turn -> RuntimeCommand` 竖切片上补最小 runtime-only per-session command queue：当前 session 的 built-in `cancel-session` 先入队，再在共享 turn boundary drain，并确保发生在任何 queued follow-up turn 被消费之前；未使用队列时保持 no-op。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
 
 - `xagents` 有了可以承接 richer orchestration 的统一 runtime hook 边界。
-- 后续 stop hooks、post-turn automation、command queue 都有稳定插入点。
+- 后续 stop hooks、post-turn automation、command queue 都有稳定插入点；本轮已经先把 per-session queue 的第一条真实行为落在 built-in `cancel-session` 上。
 - 本阶段不做完整 TUI/REPL，不做自动后台工作全量复刻。
 
 建议验证：

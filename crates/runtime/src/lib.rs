@@ -1043,6 +1043,7 @@ pub struct AgentRuntime {
     session_cancel_resolution_locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
     reconnect_ownership: Arc<Mutex<HashMap<SessionId, ReconnectOwnershipState>>>,
+    session_command_queues: Arc<Mutex<HashMap<SessionId, VecDeque<RuntimeCommand>>>>,
     command_registry: RuntimeCommandRegistry,
     next_live_session_generation: AtomicU64,
     next_reconnect_claim_id: AtomicU64,
@@ -1179,6 +1180,7 @@ impl AgentRuntime {
             session_cancel_resolution_locks: Arc::new(Mutex::new(HashMap::new())),
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             reconnect_ownership: Arc::new(Mutex::new(HashMap::new())),
+            session_command_queues: Arc::new(Mutex::new(HashMap::new())),
             command_registry: RuntimeCommandRegistry::with_builtins(),
             next_live_session_generation: AtomicU64::new(1),
             next_reconnect_claim_id: AtomicU64::new(1),
@@ -1379,6 +1381,7 @@ impl AgentRuntime {
         {
             live_sessions.remove(session_id);
             self.clear_reconnect_ownership_for_generation(session_id, lease.generation);
+            self.clear_session_command_queue(session_id);
         }
     }
 
@@ -1743,6 +1746,41 @@ impl AgentRuntime {
         }
     }
 
+    fn enqueue_session_command(&self, session_id: &SessionId, command: RuntimeCommand) {
+        self.session_command_queues
+            .lock()
+            .expect("session command queues")
+            .entry(session_id.clone())
+            .or_default()
+            .push_back(command);
+    }
+
+    fn pop_next_session_command(&self, session_id: &SessionId) -> Option<RuntimeCommand> {
+        let mut queues = self
+            .session_command_queues
+            .lock()
+            .expect("session command queues");
+        let mut should_remove = false;
+        let command = if let Some(queue) = queues.get_mut(session_id) {
+            let command = queue.pop_front();
+            should_remove = queue.is_empty();
+            command
+        } else {
+            None
+        };
+        if should_remove {
+            queues.remove(session_id);
+        }
+        command
+    }
+
+    fn clear_session_command_queue(&self, session_id: &SessionId) {
+        self.session_command_queues
+            .lock()
+            .expect("session command queues")
+            .remove(session_id);
+    }
+
     fn apply_post_turn_failure(final_output: &mut String, message: String) {
         if final_output.is_empty() {
             *final_output = message;
@@ -1751,14 +1789,54 @@ impl AgentRuntime {
         }
     }
 
+    async fn drain_session_command_queue(
+        &self,
+        session_id: &SessionId,
+        last_state: &mut ExecutionState,
+        final_output: &mut String,
+        session_bookkeeping: SessionBookkeeping,
+    ) -> ResolvedPostTurnOutcome {
+        while let Some(command) = self.pop_next_session_command(session_id) {
+            match self
+                .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
+                .await
+            {
+                Ok(result) => match result.output {
+                    RuntimeCommandOutput::CancelSession(output) => {
+                        self.clear_session_command_queue(session_id);
+                        *last_state = output.state.clone();
+                        *final_output = output.final_output.clone();
+                        return ResolvedPostTurnOutcome::Return(SessionHandle {
+                            session_id: output.session_id,
+                            task_id: output.task_id,
+                            final_output: output.final_output,
+                            state: output.state,
+                        });
+                    }
+                },
+                Err(error) => {
+                    self.clear_session_command_queue(session_id);
+                    *last_state = ExecutionState::Failed;
+                    Self::apply_post_turn_failure(
+                        final_output,
+                        format!("post-turn command dispatch failed: {error}"),
+                    );
+                    return ResolvedPostTurnOutcome::Break;
+                }
+            }
+        }
+        ResolvedPostTurnOutcome::Continue
+    }
+
     async fn resolve_recorded_post_turn_outcome(
         &self,
+        session_id: &SessionId,
         recorded_outcome: RecordedPostTurnOutcome,
         last_state: &mut ExecutionState,
         final_output: &mut String,
         session_bookkeeping: SessionBookkeeping,
     ) -> ResolvedPostTurnOutcome {
-        match recorded_outcome {
+        let resolved = match recorded_outcome {
             RecordedPostTurnOutcome::Continue => ResolvedPostTurnOutcome::Continue,
             RecordedPostTurnOutcome::StopAfterTurn => ResolvedPostTurnOutcome::Break,
             RecordedPostTurnOutcome::HookFailed { message } => {
@@ -1767,32 +1845,21 @@ impl AgentRuntime {
                 ResolvedPostTurnOutcome::Break
             }
             RecordedPostTurnOutcome::DispatchCommand(command) => {
-                match self
-                    .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
-                    .await
-                {
-                    Ok(result) => match result.output {
-                        RuntimeCommandOutput::CancelSession(output) => {
-                            *last_state = output.state.clone();
-                            *final_output = output.final_output.clone();
-                            ResolvedPostTurnOutcome::Return(SessionHandle {
-                                session_id: output.session_id,
-                                task_id: output.task_id,
-                                final_output: output.final_output,
-                                state: output.state,
-                            })
-                        }
-                    },
-                    Err(error) => {
-                        *last_state = ExecutionState::Failed;
-                        Self::apply_post_turn_failure(
-                            final_output,
-                            format!("post-turn command dispatch failed: {error}"),
-                        );
-                        ResolvedPostTurnOutcome::Break
-                    }
-                }
+                self.enqueue_session_command(session_id, command);
+                ResolvedPostTurnOutcome::Continue
             }
+        };
+        match resolved {
+            ResolvedPostTurnOutcome::Continue => {
+                self.drain_session_command_queue(
+                    session_id,
+                    last_state,
+                    final_output,
+                    session_bookkeeping,
+                )
+                .await
+            }
+            other => other,
         }
     }
 
@@ -5508,6 +5575,7 @@ impl AgentRuntime {
                         .await;
                     match self
                         .resolve_recorded_post_turn_outcome(
+                            &session_id,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -5596,6 +5664,7 @@ impl AgentRuntime {
                         .await;
                     match self
                         .resolve_recorded_post_turn_outcome(
+                            &session_id,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -5709,6 +5778,7 @@ impl AgentRuntime {
                         .await;
                     match self
                         .resolve_recorded_post_turn_outcome(
+                            &session_id,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -5875,6 +5945,7 @@ impl AgentRuntime {
                     .await;
                 match self
                     .resolve_recorded_post_turn_outcome(
+                        &session_id,
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
@@ -6350,6 +6421,7 @@ impl AgentRuntime {
                     .await;
                 match self
                     .resolve_recorded_post_turn_outcome(
+                        &session_id,
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
@@ -6475,6 +6547,7 @@ impl AgentRuntime {
                         .await;
                     match self
                         .resolve_recorded_post_turn_outcome(
+                            &session_id,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -6903,6 +6976,7 @@ impl AgentRuntime {
 
             match self
                 .resolve_recorded_post_turn_outcome(
+                    &session_id,
                     post_turn_decision,
                     &mut last_state,
                     &mut final_output,
@@ -8003,6 +8077,7 @@ impl AgentRuntime {
         prepared.turns_completed += 1;
         match self
             .resolve_recorded_post_turn_outcome(
+                &prepared.session_id,
                 post_turn_outcome,
                 &mut final_state,
                 &mut final_output,
@@ -19202,7 +19277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_turn_hook_can_dispatch_cancel_session_after_completed_worker_tool_turn() {
+    async fn post_turn_command_queue_can_cancel_session_before_follow_up_turn_is_consumed() {
         let dir = tempdir().expect("tempdir");
         let reason = "post-turn hook cancel";
         let hook = Arc::new(DispatchingCancelSessionPostTurnHook::new(reason));
@@ -19221,6 +19296,14 @@ mod tests {
 
         assert_eq!(handle.state, ExecutionState::Cancelled);
         assert_eq!(handle.final_output, format!("session cancelled: {reason}"));
+        assert!(
+            runtime
+                .session_command_queues
+                .lock()
+                .expect("session command queues")
+                .get(&handle.session_id)
+                .is_none()
+        );
 
         let resumed = runtime
             .resume_session(&handle.session_id)
@@ -19297,6 +19380,47 @@ mod tests {
                     .as_ref()
                     .is_some_and(|tool| tool.tool_name == "shell")
         }));
+    }
+
+    #[tokio::test]
+    async fn post_turn_command_queue_drains_once_and_clears_session_local_state() {
+        let dir = tempdir().expect("tempdir");
+        let reason = "post-turn hook cancel";
+        let runtime = runtime_for(&dir)
+            .with_planner_router(Arc::new(PostTurnToolStopRouter))
+            .with_post_turn_hook(Arc::new(DispatchingCancelSessionPostTurnHook::new(reason)));
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'initial tool\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    ExecutionEvent::SessionCancelled { reason: cancelled_reason }
+                        if cancelled_reason == reason
+                ))
+                .count(),
+            1
+        );
+        assert!(
+            runtime
+                .session_command_queues
+                .lock()
+                .expect("session command queues")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
