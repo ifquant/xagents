@@ -627,6 +627,7 @@ cargo fmt --check
 - [x] review fix：post-turn command queue 改为按 live generation 隔离 ownership；旧 generation 的 queued command 不会泄漏到新 generation，也不会被错误 generation 的 cleanup 一起清掉。
 - [x] 在现有 generation-scoped post-turn command queue 上补一个 runtime-only deferred live cancel API：第二个 same-process runtime caller 可以拿 `LiveSessionHandle` 为当前 generation 排队 built-in `cancel-session`，并在下一 shared turn boundary 复用同一 queue + drain path 做 graceful cancel；stale handle 不得给新 generation 排队。
 - [x] review fix：deferred live cancel 的 admission 和 queue insertion 在同一个 live-session critical section 内完成；如果当前 generation 在 admission 途中失效，不得留下 orphaned queued command，也不能返回假成功。同时，若 queued cancel 会先于 follow-up turn drain，持久化的 `TurnCompleted.continue_to_next` 必须反映这个有效结果。
+- [x] review fix follow-up：shared turn boundary 先抽取当前 generation 的 deferred command batch，再持久化 `TurnCompleted`；这样晚到但仍赶在 boundary capture 前入队的 deferred cancel 仍会阻止 follow-up，而 capture 之后的新命令则留给下一次 boundary，并补 race 回归测试直接锁住这个窗口。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：

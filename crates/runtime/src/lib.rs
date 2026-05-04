@@ -1056,6 +1056,11 @@ enum RecordedPostTurnOutcome {
     HookFailed { message: String },
 }
 
+struct RecordedTurnCompleted {
+    outcome: RecordedPostTurnOutcome,
+    live_boundary_commands: VecDeque<RuntimeCommand>,
+}
+
 enum ResolvedPostTurnOutcome {
     Continue,
     Break,
@@ -1752,20 +1757,16 @@ impl AgentRuntime {
         Ok(next_state)
     }
 
-    fn queued_live_session_command_blocks_follow_up_turn(
+    fn take_live_session_commands_for_boundary(
         &self,
         session_id: &SessionId,
         lease: LiveSessionLease,
-    ) -> bool {
+    ) -> VecDeque<RuntimeCommand> {
         self.session_command_queues
             .lock()
             .expect("session command queues")
-            .get(&Self::session_command_queue_key(session_id, lease))
-            .is_some_and(|queue| {
-                queue
-                    .iter()
-                    .any(|command| matches!(command, RuntimeCommand::CancelSession(_)))
-            })
+            .remove(&Self::session_command_queue_key(session_id, lease))
+            .unwrap_or_default()
     }
 
     async fn record_turn_completed(
@@ -1774,7 +1775,7 @@ impl AgentRuntime {
         live_session_lease: Option<LiveSessionLease>,
         events: &mut Vec<ExecutionEvent>,
         context: PostTurnHookContext,
-    ) -> Result<RecordedPostTurnOutcome> {
+    ) -> Result<RecordedTurnCompleted> {
         let recorded_outcome = match self.post_turn_hook.after_turn(&context).await {
             Ok(PostTurnHookDecision::Continue) => RecordedPostTurnOutcome::Continue,
             Ok(PostTurnHookDecision::StopAfterTurn) => RecordedPostTurnOutcome::StopAfterTurn,
@@ -1794,11 +1795,23 @@ impl AgentRuntime {
                 message: format!("post-turn hook failed: {error}"),
             },
         };
+        let live_boundary_commands = if live_session_lease.is_some()
+            && matches!(
+                recorded_outcome,
+                RecordedPostTurnOutcome::Continue | RecordedPostTurnOutcome::DispatchCommand(_)
+            ) {
+            #[cfg(test)]
+            wait_for_live_session_command_boundary_test_hook(session_id).await;
+            self.take_live_session_commands_for_boundary(
+                session_id,
+                live_session_lease.expect("checked above"),
+            )
+        } else {
+            VecDeque::new()
+        };
         let continue_to_next = context.continue_to_next
             && matches!(recorded_outcome, RecordedPostTurnOutcome::Continue)
-            && !live_session_lease.is_some_and(|lease| {
-                self.queued_live_session_command_blocks_follow_up_turn(session_id, lease)
-            });
+            && live_boundary_commands.is_empty();
         self.persist_event(
             session_id,
             events,
@@ -1810,7 +1823,10 @@ impl AgentRuntime {
             },
         )
         .await?;
-        Ok(recorded_outcome)
+        Ok(RecordedTurnCompleted {
+            outcome: recorded_outcome,
+            live_boundary_commands,
+        })
     }
 
     fn post_turn_command_targets_session(command: &RuntimeCommand, session_id: &SessionId) -> bool {
@@ -1893,12 +1909,12 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
         live_session_lease: LiveSessionLease,
+        mut queued_commands: VecDeque<RuntimeCommand>,
         last_state: &mut ExecutionState,
         final_output: &mut String,
         session_bookkeeping: SessionBookkeeping,
     ) -> ResolvedPostTurnOutcome {
-        while let Some(command) = self.pop_next_live_session_command(session_id, live_session_lease)
-        {
+        while let Some(command) = queued_commands.pop_front() {
             match self
                 .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
                 .await
@@ -1934,11 +1950,15 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
         live_session_lease: Option<LiveSessionLease>,
-        recorded_outcome: RecordedPostTurnOutcome,
+        recorded_turn: RecordedTurnCompleted,
         last_state: &mut ExecutionState,
         final_output: &mut String,
         session_bookkeeping: SessionBookkeeping,
     ) -> ResolvedPostTurnOutcome {
+        let RecordedTurnCompleted {
+            outcome: recorded_outcome,
+            mut live_boundary_commands,
+        } = recorded_turn;
         let resolved = match recorded_outcome {
             RecordedPostTurnOutcome::Continue => ResolvedPostTurnOutcome::Continue,
             RecordedPostTurnOutcome::StopAfterTurn => ResolvedPostTurnOutcome::Break,
@@ -1948,8 +1968,8 @@ impl AgentRuntime {
                 ResolvedPostTurnOutcome::Break
             }
             RecordedPostTurnOutcome::DispatchCommand(command) => {
-                if let Some(live_session_lease) = live_session_lease {
-                    self.enqueue_live_session_command(session_id, live_session_lease, command);
+                if live_session_lease.is_some() {
+                    live_boundary_commands.push_back(command);
                     ResolvedPostTurnOutcome::Continue
                 } else {
                     match self
@@ -1982,9 +2002,13 @@ impl AgentRuntime {
         };
         match resolved {
             ResolvedPostTurnOutcome::Continue if live_session_lease.is_some() => {
+                if live_boundary_commands.is_empty() {
+                    return ResolvedPostTurnOutcome::Continue;
+                }
                 self.drain_session_command_queue(
                     session_id,
                     live_session_lease.expect("checked above"),
+                    live_boundary_commands,
                     last_state,
                     final_output,
                     session_bookkeeping,
@@ -8701,6 +8725,9 @@ async fn wait_for_matrix_observation_test_hook(_session_id: &SessionId) {}
 async fn wait_for_session_cancel_resolution_test_hook(_session_id: &SessionId) {}
 
 #[cfg(not(test))]
+async fn wait_for_live_session_command_boundary_test_hook(_session_id: &SessionId) {}
+
+#[cfg(not(test))]
 fn run_deferred_live_session_command_admission_test_hook(
     _runtime: &AgentRuntime,
     _live_handle: &LiveSessionHandle,
@@ -8754,11 +8781,41 @@ static SESSION_CANCEL_RESOLUTION_TEST_HOOKS: LazyLock<
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
+#[derive(Clone)]
+struct LiveSessionCommandBoundaryTestHook {
+    observed: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+static LIVE_SESSION_COMMAND_BOUNDARY_TEST_HOOKS: LazyLock<
+    Mutex<HashMap<SessionId, LiveSessionCommandBoundaryTestHook>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
 async fn wait_for_session_cancel_resolution_test_hook(session_id: &SessionId) {
     let hook = {
         SESSION_CANCEL_RESOLUTION_TEST_HOOKS
             .lock()
             .expect("session cancel resolution test hook")
+            .get(session_id)
+            .cloned()
+    };
+    if let Some(hook) = hook
+        && hook.armed.swap(false, Ordering::SeqCst)
+    {
+        hook.observed.notify_waiters();
+        hook.release.notified().await;
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_live_session_command_boundary_test_hook(session_id: &SessionId) {
+    let hook = {
+        LIVE_SESSION_COMMAND_BOUNDARY_TEST_HOOKS
+            .lock()
+            .expect("live session command boundary test hook")
             .get(session_id)
             .cloned()
     };
@@ -9882,6 +9939,32 @@ mod tests {
         SESSION_CANCEL_RESOLUTION_TEST_HOOKS
             .lock()
             .expect("session cancel resolution test hook")
+            .remove(session_id);
+    }
+
+    fn install_live_session_command_boundary_test_hook(
+        session_id: SessionId,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        LIVE_SESSION_COMMAND_BOUNDARY_TEST_HOOKS
+            .lock()
+            .expect("live session command boundary test hook")
+            .insert(
+                session_id,
+                LiveSessionCommandBoundaryTestHook {
+                    observed: observed.clone(),
+                    release: release.clone(),
+                    armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                },
+            );
+        (observed, release)
+    }
+
+    fn clear_live_session_command_boundary_test_hook(session_id: &SessionId) {
+        LIVE_SESSION_COMMAND_BOUNDARY_TEST_HOOKS
+            .lock()
+            .expect("live session command boundary test hook")
             .remove(session_id);
     }
 
@@ -20008,6 +20091,104 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_live_cancel_arriving_during_post_turn_boundary_keeps_worker_turn_stopped() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            Arc::new(runtime_for(&dir).with_planner_router(Arc::new(PostTurnToolStopRouter)));
+        let session_id = SessionId("deferred-live-cancel-late-boundary-race".to_string());
+
+        let started = runtime
+            .start_task_live_with_session_id(
+                session_id.clone(),
+                "shell:printf 'initial tool\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+
+        let mut observed_started = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume while deferred live session is running");
+            observed_started = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "initial tool\n"
+                )
+            });
+            if observed_started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed_started,
+            "deferred live session should become observable"
+        );
+
+        let (observed_boundary, release_boundary) =
+            install_live_session_command_boundary_test_hook(session_id.clone());
+        let reason = "late deferred live cancel";
+        let runtime_for_enqueue = runtime.clone();
+        let live_handle = started.live.clone();
+        let boundary_enqueue = tokio::spawn(async move {
+            observed_boundary.notified().await;
+            runtime_for_enqueue
+                .cancel_after_current_turn(&live_handle, reason.to_string())
+                .expect("queue deferred cancel during boundary");
+            release_boundary.notify_waiters();
+        });
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        boundary_enqueue.await.expect("boundary enqueue task");
+        clear_live_session_command_boundary_test_hook(&session_id);
+
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+        assert_eq!(
+            finished.final_output,
+            format!("session cancelled: {reason}")
+        );
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: false,
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: true,
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason: cancelled_reason }
+                if cancelled_reason == reason
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf 'follow-up tool\\n'"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallRequested { call, .. }
+                if call.tool_name == "shell"
+                    && call.arguments.to_string().contains("follow-up tool")
+        )));
     }
 
     #[test]
