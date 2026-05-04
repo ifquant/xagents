@@ -1557,15 +1557,16 @@ impl AgentRuntime {
         }
     }
 
-    fn validate_reconnect_claim_interrupt(
+    fn validate_reconnect_claim_action(
         &self,
         attached_handle: &AttachedReconnectHandle,
+        action: &str,
     ) -> Result<()> {
         if attached_handle.claim.session_id != attached_handle.live.session_id
             || attached_handle.claim.generation != attached_handle.live.generation
         {
             bail!(
-                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                "cannot {action} with stale reconnect ownership claim for `{}`",
                 attached_handle.live.session_id.0
             );
         }
@@ -1573,7 +1574,7 @@ impl AgentRuntime {
         let live_sessions = self.live_sessions.lock().expect("live session registry");
         let Some(current_live) = live_sessions.get(&attached_handle.live.session_id) else {
             bail!(
-                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                "cannot {action} with stale reconnect ownership claim for `{}`",
                 attached_handle.live.session_id.0
             );
         };
@@ -1581,7 +1582,7 @@ impl AgentRuntime {
             || current_live.task_id != attached_handle.live.task_id
         {
             bail!(
-                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                "cannot {action} with stale reconnect ownership claim for `{}`",
                 attached_handle.live.session_id.0
             );
         }
@@ -1592,7 +1593,7 @@ impl AgentRuntime {
             .expect("reconnect ownership registry");
         let Some(current_claim) = reconnect_ownership.get(&attached_handle.live.session_id) else {
             bail!(
-                "cannot interrupt without current reconnect ownership for `{}`",
+                "cannot {action} without current reconnect ownership for `{}`",
                 attached_handle.live.session_id.0
             );
         };
@@ -1600,13 +1601,13 @@ impl AgentRuntime {
             || current_claim.task_id != attached_handle.live.task_id
         {
             bail!(
-                "cannot interrupt with stale reconnect ownership claim for `{}`",
+                "cannot {action} with stale reconnect ownership claim for `{}`",
                 attached_handle.live.session_id.0
             );
         }
         if current_claim.claim_id != attached_handle.claim.claim_id {
             bail!(
-                "cannot interrupt without current reconnect ownership for `{}`",
+                "cannot {action} without current reconnect ownership for `{}`",
                 attached_handle.live.session_id.0
             );
         }
@@ -8046,12 +8047,25 @@ impl AgentRuntime {
     }
 
     #[instrument(skip(self, attached_handle))]
+    pub fn cancel_attached_reconnect_after_current_turn(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+        reason: String,
+    ) -> Result<()> {
+        self.validate_reconnect_claim_action(attached_handle, "queue deferred cancel")?;
+        self.enqueue_deferred_live_session_command(
+            &attached_handle.live,
+            RuntimeCommand::cancel_session(attached_handle.live.session_id.clone(), reason),
+        )
+    }
+
+    #[instrument(skip(self, attached_handle))]
     pub async fn interrupt_attached_reconnect_session(
         &self,
         attached_handle: &AttachedReconnectHandle,
         reason: String,
     ) -> Result<SessionHandle> {
-        self.validate_reconnect_claim_interrupt(attached_handle)?;
+        self.validate_reconnect_claim_action(attached_handle, "interrupt")?;
         self.run_session_cancel_resolution(
             attached_handle.live.session_id.clone(),
             reason,
@@ -20524,6 +20538,217 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_deferred_cancel_drains_at_next_boundary_before_follow_up_turn() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            Arc::new(runtime_for(&dir).with_planner_router(Arc::new(PostTurnToolStopRouter)));
+        let session_id = SessionId("attached-reconnect-deferred-cancel-success".to_string());
+
+        let started = runtime
+            .start_task_live_with_session_id(
+                session_id.clone(),
+                "shell:printf 'initial tool\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+
+        let mut observed_started = false;
+        for _ in 0..50 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume while attached deferred cancel is running");
+            observed_started = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "initial tool\n"
+                )
+            });
+            if observed_started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(observed_started, "live session should become observable");
+
+        let reason = "attached deferred cancel";
+        runtime
+            .cancel_attached_reconnect_after_current_turn(&attached, reason.to_string())
+            .expect("queue attached reconnect deferred cancel");
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+        assert_eq!(
+            finished.final_output,
+            format!("session cancelled: {reason}")
+        );
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason: cancelled_reason }
+                if cancelled_reason == reason
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction == "shell:printf 'follow-up tool\\n'"
+        )));
+    }
+
+    #[tokio::test]
+    async fn released_attached_reconnect_handle_cannot_queue_deferred_cancel_or_leave_orphan_queue()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("released-attached-reconnect-deferred-cancel".to_string());
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&attached.claim));
+
+        let error = runtime
+            .cancel_attached_reconnect_after_current_turn(
+                &attached,
+                "released reconnect deferred cancel".to_string(),
+            )
+            .expect_err("released reconnect claim should not queue deferred cancel");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot queue deferred cancel without current reconnect ownership")
+        );
+        assert!(
+            runtime
+                .pop_next_live_session_command(&session_id, lease)
+                .is_none(),
+            "released claim must not leave an orphaned queued command"
+        );
+        assert!(
+            runtime
+                .session_command_queues
+                .lock()
+                .expect("session command queues")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn older_same_generation_claim_cannot_queue_deferred_cancel_after_reclaim() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("older-same-generation-attached-deferred-cancel".to_string());
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach reconnect");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first attached reconnect handle");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_handle.claim));
+
+        let second = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("second attach reconnect");
+        let AttachReconnectAttemptResult::Attached(second_handle) = second else {
+            panic!("expected second attached reconnect handle");
+        };
+
+        let error = runtime
+            .cancel_attached_reconnect_after_current_turn(
+                &first_handle,
+                "older reconnect deferred cancel".to_string(),
+            )
+            .expect_err("older claim should not queue deferred cancel");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot queue deferred cancel without current reconnect ownership")
+        );
+
+        runtime
+            .cancel_attached_reconnect_after_current_turn(
+                &second_handle,
+                "current reconnect deferred cancel".to_string(),
+            )
+            .expect("current claim queues deferred cancel");
+        let Some(RuntimeCommand::CancelSession(command)) =
+            runtime.pop_next_live_session_command(&session_id, lease)
+        else {
+            panic!("expected queued deferred cancel command");
+        };
+        assert_eq!(command.reason, "current reconnect deferred cancel");
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_deferred_cancel_coalesces_with_existing_live_handle_cancel() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("attached-reconnect-deferred-cancel-coalesces".to_string());
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        let live_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id,
+            generation: lease.generation,
+        };
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+
+        runtime
+            .cancel_after_current_turn(&live_handle, "live deferred cancel".to_string())
+            .expect("queue deferred cancel via live handle");
+        runtime
+            .cancel_attached_reconnect_after_current_turn(
+                &attached,
+                "attached deferred cancel".to_string(),
+            )
+            .expect("coalesce attached deferred cancel");
+
+        let queued = runtime
+            .session_command_queues
+            .lock()
+            .expect("session command queues");
+        let queue = queued
+            .get(&AgentRuntime::session_command_queue_key(&session_id, lease))
+            .expect("generation queue should exist");
+        assert_eq!(
+            queue.len(),
+            1,
+            "deferred cancels should coalesce per generation"
+        );
+        let Some(RuntimeCommand::CancelSession(command)) = queue.front() else {
+            panic!("expected queued deferred cancel command");
+        };
+        assert_eq!(command.reason, "live deferred cancel");
     }
 
     #[test]
