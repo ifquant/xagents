@@ -203,6 +203,25 @@ pub struct SessionControlActionAvailabilityInspection {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum SessionControlAction {
+    CancelSession { reason: String },
+    AttachReconnect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionControlActionBlocked {
+    CancelSession(SessionCancelActionAvailability),
+    AttachReconnect(ClaimAwareReconnectAdmissionInspection),
+}
+
+#[derive(Clone, Debug)]
+pub enum SessionControlActionAttemptResult {
+    Cancelled(SessionHandle),
+    Attached(AttachedReconnectHandle),
+    Blocked(SessionControlActionBlocked),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AttachedReconnectHandleInspectionMatrix {
     pub request: Option<ControlRequestRecord>,
     pub boundary: AttachedReconnectHandleInspection,
@@ -7537,6 +7556,60 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn attempt_session_control_action(
+        &self,
+        session_id: &SessionId,
+        action: SessionControlAction,
+    ) -> Result<SessionControlActionAttemptResult> {
+        let availability = self
+            .inspect_session_control_action_availability(session_id)
+            .await?;
+        match action {
+            SessionControlAction::CancelSession { reason } => match availability.cancel_session {
+                SessionCancelActionAvailability::Available => {
+                    match self.cancel_session(session_id.clone(), reason).await {
+                        Ok(cancelled) => {
+                            Ok(SessionControlActionAttemptResult::Cancelled(cancelled))
+                        }
+                        Err(error) => {
+                            let reinspection = self
+                                .inspect_session_control_action_availability(session_id)
+                                .await?;
+                            match reinspection.cancel_session {
+                                SessionCancelActionAvailability::Available => Err(error),
+                                blocked => Ok(SessionControlActionAttemptResult::Blocked(
+                                    SessionControlActionBlocked::CancelSession(blocked),
+                                )),
+                            }
+                        }
+                    }
+                }
+                blocked => Ok(SessionControlActionAttemptResult::Blocked(
+                    SessionControlActionBlocked::CancelSession(blocked),
+                )),
+            },
+            SessionControlAction::AttachReconnect => match availability.attach_reconnect {
+                ClaimAwareReconnectAdmissionInspection::Attachable(_) => {
+                    Ok(match self.attach_reconnect_session(session_id).await? {
+                        AttachReconnectAttemptResult::Attached(handle) => {
+                            SessionControlActionAttemptResult::Attached(handle)
+                        }
+                        blocked => SessionControlActionAttemptResult::Blocked(
+                            SessionControlActionBlocked::AttachReconnect(
+                                Self::claim_aware_reconnect_admission_from_attach_reconnect_attempt(
+                                    blocked,
+                                ),
+                            ),
+                        ),
+                    })
+                }
+                blocked => Ok(SessionControlActionAttemptResult::Blocked(
+                    SessionControlActionBlocked::AttachReconnect(blocked),
+                )),
+            },
+        }
+    }
+
     pub async fn inspect_attached_reconnect_handle_matrix(
         &self,
         handle: &AttachedReconnectHandle,
@@ -8367,6 +8440,42 @@ impl AgentRuntime {
                 SessionCancelActionAvailability::TimedOut(boundary.clone())
             }
             SessionControlBoundaryInspection::Missing => SessionCancelActionAvailability::Missing,
+        }
+    }
+
+    fn claim_aware_reconnect_admission_from_attach_reconnect_attempt(
+        result: AttachReconnectAttemptResult,
+    ) -> ClaimAwareReconnectAdmissionInspection {
+        match result {
+            AttachReconnectAttemptResult::Attached(_) => {
+                panic!(
+                    "attached reconnect attempt success must not be converted into blocked admission"
+                );
+            }
+            AttachReconnectAttemptResult::OwnershipConflict(conflict) => {
+                ClaimAwareReconnectAdmissionInspection::OwnershipConflict(conflict)
+            }
+            AttachReconnectAttemptResult::BlockedByWaitingForApproval(handle) => {
+                ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(handle)
+            }
+            AttachReconnectAttemptResult::BlockedByTerminalizing(handle) => {
+                ClaimAwareReconnectAdmissionInspection::BlockedByTerminalizing(handle)
+            }
+            AttachReconnectAttemptResult::Cancelled(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::Cancelled(boundary)
+            }
+            AttachReconnectAttemptResult::Completed(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::Completed(boundary)
+            }
+            AttachReconnectAttemptResult::Failed(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::Failed(boundary)
+            }
+            AttachReconnectAttemptResult::TimedOut(boundary) => {
+                ClaimAwareReconnectAdmissionInspection::TimedOut(boundary)
+            }
+            AttachReconnectAttemptResult::Missing => {
+                ClaimAwareReconnectAdmissionInspection::Missing
+            }
         }
     }
 
@@ -13855,6 +13964,273 @@ mod tests {
                 session_id,
                 task_id,
                 generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn session_control_action_attempt_matches_attach_reconnect_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let attempted_session_id = SessionId::new();
+        let attempted_task_id = TaskId::new();
+        let attempted_lease =
+            runtime.register_live_session(&attempted_session_id, &attempted_task_id);
+        let attempted = runtime
+            .attempt_session_control_action(
+                &attempted_session_id,
+                SessionControlAction::AttachReconnect,
+            )
+            .await
+            .expect("attempt attach reconnect");
+        let SessionControlActionAttemptResult::Attached(attempted_handle) = attempted else {
+            panic!("expected attach reconnect action success");
+        };
+
+        let direct_session_id = SessionId::new();
+        let direct_task_id = TaskId::new();
+        let direct_lease = runtime.register_live_session(&direct_session_id, &direct_task_id);
+        let direct = runtime
+            .attach_reconnect_session(&direct_session_id)
+            .await
+            .expect("direct attach reconnect");
+        let AttachReconnectAttemptResult::Attached(direct_handle) = direct else {
+            panic!("expected direct attach success");
+        };
+
+        assert_eq!(attempted_handle.live.session_id, attempted_session_id);
+        assert_eq!(attempted_handle.live.task_id, attempted_task_id);
+        assert_eq!(attempted_handle.live.generation, attempted_lease.generation);
+        assert_eq!(direct_handle.live.session_id, direct_session_id);
+        assert_eq!(direct_handle.live.task_id, direct_task_id);
+        assert_eq!(direct_handle.live.generation, direct_lease.generation);
+    }
+
+    #[tokio::test]
+    async fn session_control_action_attempt_matches_cancel_session_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let attempted = runtime
+            .start_task(
+                "shell:printf 'before attempted cancel\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start attempted task");
+        let attempted_result = runtime
+            .attempt_session_control_action(
+                &attempted.session_id,
+                SessionControlAction::CancelSession {
+                    reason: "attempted session action cancel".to_string(),
+                },
+            )
+            .await
+            .expect("attempt cancel session action");
+        let SessionControlActionAttemptResult::Cancelled(attempted_cancelled) = attempted_result
+        else {
+            panic!("expected cancel session action success");
+        };
+
+        let direct = runtime
+            .start_task(
+                "shell:printf 'before direct cancel\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start direct task");
+        let direct_cancelled = runtime
+            .cancel_session(
+                direct.session_id.clone(),
+                "direct session action cancel".to_string(),
+            )
+            .await
+            .expect("direct cancel");
+
+        assert_eq!(attempted_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(direct_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(
+            attempted_cancelled.final_output,
+            "session cancelled: attempted session action cancel"
+        );
+        assert_eq!(
+            direct_cancelled.final_output,
+            "session cancelled: direct session action cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_control_action_attempt_blocks_ownership_conflict_attach() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("seed attach");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected seed attach success");
+        };
+        assert_eq!(attached.live.generation, lease.generation);
+
+        let attempted = runtime
+            .attempt_session_control_action(&session_id, SessionControlAction::AttachReconnect)
+            .await
+            .expect("attempt conflicting attach");
+        let SessionControlActionAttemptResult::Blocked(
+            SessionControlActionBlocked::AttachReconnect(attempted),
+        ) = attempted
+        else {
+            panic!("expected ownership-conflict attach to be blocked");
+        };
+        assert_eq!(
+            attempted,
+            ClaimAwareReconnectAdmissionInspection::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn session_control_action_attempt_blocks_waiting_terminal_and_terminal_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut pending_profile = shell_auto_approved_profile();
+        pending_profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'pending session action\\n'".to_string(),
+                pending_profile,
+            )
+            .await
+            .expect("start pending task");
+        let pending_attempt = runtime
+            .attempt_session_control_action(
+                &pending.session_id,
+                SessionControlAction::AttachReconnect,
+            )
+            .await
+            .expect("attempt attach while waiting");
+        let SessionControlActionAttemptResult::Blocked(
+            SessionControlActionBlocked::AttachReconnect(
+                ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(_),
+            ),
+        ) = pending_attempt
+        else {
+            panic!("expected waiting attach to be blocked");
+        };
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        let terminalizing_attempt = runtime
+            .attempt_session_control_action(
+                &terminalizing_session_id,
+                SessionControlAction::CancelSession {
+                    reason: "too late terminalizing".to_string(),
+                },
+            )
+            .await
+            .expect("attempt cancel while terminalizing");
+        let SessionControlActionAttemptResult::Blocked(SessionControlActionBlocked::CancelSession(
+            terminalizing_attempt,
+        )) = terminalizing_attempt
+        else {
+            panic!("expected terminalizing cancel to be blocked");
+        };
+        assert_eq!(
+            terminalizing_attempt,
+            SessionCancelActionAvailability::BlockedByTerminalizing(LiveSessionHandle {
+                session_id: terminalizing_session_id,
+                task_id: terminalizing_task_id,
+                generation: terminalizing_lease.generation,
+            })
+        );
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        let cancelled_lease =
+            runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        runtime
+            .cancel_session(
+                cancelled_session_id.clone(),
+                "already cancelled".to_string(),
+            )
+            .await
+            .expect("seed cancelled session");
+        let cancelled_attempt = runtime
+            .attempt_session_control_action(
+                &cancelled_session_id,
+                SessionControlAction::CancelSession {
+                    reason: "cancel again".to_string(),
+                },
+            )
+            .await
+            .expect("attempt cancel cancelled session");
+        let SessionControlActionAttemptResult::Blocked(SessionControlActionBlocked::CancelSession(
+            cancelled_attempt,
+        )) = cancelled_attempt
+        else {
+            panic!("expected cancelled cancel to be blocked");
+        };
+        assert_eq!(
+            cancelled_attempt,
+            SessionCancelActionAvailability::Cancelled(CancelledSessionBoundary {
+                session_id: cancelled_session_id,
+                task_id: cancelled_task_id,
+                live_generation: Some(cancelled_lease.generation),
+                final_output: Some("session cancelled: already cancelled".to_string()),
+            })
+        );
+
+        let completed_session_id = SessionId::new();
+        let completed_task_id = TaskId::new();
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: completed_session_id.clone(),
+                task_id: completed_task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Completed,
+                final_output: Some("completed session action".to_string()),
+                pending_approval: None,
+                events_written: 1,
+            })
+            .await
+            .expect("write completed snapshot");
+        let completed_attempt = runtime
+            .attempt_session_control_action(
+                &completed_session_id,
+                SessionControlAction::CancelSession {
+                    reason: "too late completed".to_string(),
+                },
+            )
+            .await
+            .expect("attempt cancel completed session");
+        let SessionControlActionAttemptResult::Blocked(SessionControlActionBlocked::CancelSession(
+            completed_attempt,
+        )) = completed_attempt
+        else {
+            panic!("expected completed cancel to be blocked");
+        };
+        assert_eq!(
+            completed_attempt,
+            SessionCancelActionAvailability::Completed(PersistedTerminalSessionBoundary {
+                session_id: completed_session_id,
+                task_id: completed_task_id,
+                final_output: Some("completed session action".to_string()),
             })
         );
     }
