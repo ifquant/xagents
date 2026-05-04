@@ -279,6 +279,22 @@ pub enum PendingControlRequestHandleInspectionMatrix {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum PendingToolApprovalActionAvailability {
+    Available,
+    BlockedByMissingSnapshot,
+    BlockedByStaleHandle,
+    BlockedByNotWaiting,
+    BlockedByCancelled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingToolApprovalActionAvailabilityInspection {
+    pub state: PendingControlRequestHandleInspectionMatrix,
+    pub approve: PendingToolApprovalActionAvailability,
+    pub deny: PendingToolApprovalActionAvailability,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum AttachReconnectAttemptResult {
     Attached(AttachedReconnectHandle),
     OwnershipConflict(ReconnectOwnershipConflict),
@@ -7703,6 +7719,20 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn inspect_pending_tool_approval_action_availability(
+        &self,
+        handle: &PendingToolApprovalHandle,
+    ) -> Result<PendingToolApprovalActionAvailabilityInspection> {
+        let state = self
+            .inspect_pending_tool_approval_handle_matrix(handle)
+            .await?;
+        Ok(PendingToolApprovalActionAvailabilityInspection {
+            approve: Self::pending_tool_approval_action_availability_from_matrix(&state),
+            deny: Self::pending_tool_approval_action_availability_from_matrix(&state),
+            state,
+        })
+    }
+
     pub async fn inspect_attach_reconnect_admission(
         &self,
         session_id: &SessionId,
@@ -8475,6 +8505,28 @@ impl AgentRuntime {
             }
             AttachReconnectAttemptResult::Missing => {
                 ClaimAwareReconnectAdmissionInspection::Missing
+            }
+        }
+    }
+
+    fn pending_tool_approval_action_availability_from_matrix(
+        state: &PendingControlRequestHandleInspectionMatrix,
+    ) -> PendingToolApprovalActionAvailability {
+        match state {
+            PendingControlRequestHandleInspectionMatrix::Current { .. } => {
+                PendingToolApprovalActionAvailability::Available
+            }
+            PendingControlRequestHandleInspectionMatrix::MissingSnapshot { .. } => {
+                PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+            }
+            PendingControlRequestHandleInspectionMatrix::StaleHandle { .. } => {
+                PendingToolApprovalActionAvailability::BlockedByStaleHandle
+            }
+            PendingControlRequestHandleInspectionMatrix::NotWaiting { .. } => {
+                PendingToolApprovalActionAvailability::BlockedByNotWaiting
+            }
+            PendingControlRequestHandleInspectionMatrix::Cancelled { .. } => {
+                PendingToolApprovalActionAvailability::BlockedByCancelled
             }
         }
     }
@@ -13139,6 +13191,300 @@ mod tests {
         assert_eq!(request.kind, ControlRequestKind::ToolApproval);
         assert_eq!(request.state, ControlRequestState::Open);
         assert_eq!(current_handle, pending_handle);
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_action_availability_reports_current_handle_available() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'availability current\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        let availability = runtime
+            .inspect_pending_tool_approval_action_availability(&pending_handle)
+            .await
+            .expect("inspect pending approval action availability");
+        let PendingControlRequestHandleInspectionMatrix::Current {
+            request,
+            current_handle,
+        } = availability.state
+        else {
+            panic!("expected current pending handle state");
+        };
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Open);
+        assert_eq!(current_handle, pending_handle);
+        assert_eq!(
+            availability.approve,
+            PendingToolApprovalActionAvailability::Available
+        );
+        assert_eq!(
+            availability.deny,
+            PendingToolApprovalActionAvailability::Available
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_action_availability_reports_missing_snapshot_blocked() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf event-only availability" }),
+            requested_by: AgentId::new(),
+        };
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+
+        let inspection = runtime
+            .inspect_pending_tool_approval(&session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        let availability = runtime
+            .inspect_pending_tool_approval_action_availability(&pending_handle)
+            .await
+            .expect("inspect pending approval action availability");
+        assert!(matches!(
+            availability.state,
+            PendingControlRequestHandleInspectionMatrix::MissingSnapshot { .. }
+        ));
+        assert_eq!(
+            availability.approve,
+            PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+        );
+        assert_eq!(
+            availability.deny,
+            PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_action_availability_reports_stale_handle_blocked() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task("shell:printf 'availability stale\\n'".to_string(), profile)
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(mut stale_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        stale_handle.pending_approval.request_id = Some(PendingToolApprovalId::new());
+
+        let availability = runtime
+            .inspect_pending_tool_approval_action_availability(&stale_handle)
+            .await
+            .expect("inspect pending approval action availability");
+        assert!(matches!(
+            availability.state,
+            PendingControlRequestHandleInspectionMatrix::StaleHandle { .. }
+        ));
+        assert_eq!(
+            availability.approve,
+            PendingToolApprovalActionAvailability::BlockedByStaleHandle
+        );
+        assert_eq!(
+            availability.deny,
+            PendingToolApprovalActionAvailability::BlockedByStaleHandle
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_action_availability_reports_resolved_not_waiting_blocked()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'availability resolved\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        runtime
+            .approve_pending_tool_approval_handle(&pending_handle, profile)
+            .await
+            .expect("approve pending tool");
+
+        let availability = runtime
+            .inspect_pending_tool_approval_action_availability(&pending_handle)
+            .await
+            .expect("inspect pending approval action availability");
+        assert!(matches!(
+            availability.state,
+            PendingControlRequestHandleInspectionMatrix::NotWaiting { .. }
+        ));
+        assert_eq!(
+            availability.approve,
+            PendingToolApprovalActionAvailability::BlockedByNotWaiting
+        );
+        assert_eq!(
+            availability.deny,
+            PendingToolApprovalActionAvailability::BlockedByNotWaiting
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_action_availability_reports_cancelled_blocked() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'availability cancelled\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+
+        let availability = runtime
+            .inspect_pending_tool_approval_action_availability(&pending_handle)
+            .await
+            .expect("inspect pending approval action availability");
+        let PendingControlRequestHandleInspectionMatrix::Cancelled { request, task_id } =
+            availability.state
+        else {
+            panic!("expected cancelled pending handle state");
+        };
+        assert_eq!(task_id, pending.task_id);
+        let request = request.expect("cancelled request");
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Resolved);
+        assert_eq!(
+            availability.approve,
+            PendingToolApprovalActionAvailability::BlockedByCancelled
+        );
+        assert_eq!(
+            availability.deny,
+            PendingToolApprovalActionAvailability::BlockedByCancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_pending_tool_approval_action_availability_keeps_current_snapshot_after_later_cancel()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'availability handle hook\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        let (observed, release) = install_matrix_observation_hook(&pending.session_id);
+
+        let runtime_for_inspection = Arc::clone(&runtime);
+        let handle_for_inspection = pending_handle.clone();
+        let availability_task = tokio::spawn(async move {
+            runtime_for_inspection
+                .inspect_pending_tool_approval_action_availability(&handle_for_inspection)
+                .await
+        });
+
+        observed.notified().await;
+        runtime
+            .cancel_session(pending.session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session after observation");
+        release.notify_waiters();
+
+        let availability = availability_task
+            .await
+            .expect("join availability task")
+            .expect("inspect pending approval action availability");
+        let PendingControlRequestHandleInspectionMatrix::Current {
+            request,
+            current_handle,
+        } = availability.state
+        else {
+            panic!("expected current pending handle snapshot");
+        };
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Open);
+        assert_eq!(current_handle, pending_handle);
+        assert_eq!(
+            availability.approve,
+            PendingToolApprovalActionAvailability::Available
+        );
+        assert_eq!(
+            availability.deny,
+            PendingToolApprovalActionAvailability::Available
+        );
     }
 
     #[tokio::test]

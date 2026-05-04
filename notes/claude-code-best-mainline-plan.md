@@ -640,6 +640,7 @@ cargo fmt --check
 - [x] review hardening：unified attached-reconnect action attempt 不再只对 release 做 post-inspection race 收口。现在 interrupt / deferred-cancel 在 inspection 看到 `CurrentOwner` 之后，如果 direct mutator 因 claim/live state 变化失败，也会立即 re-inspect 并在已变成 blocked boundary 时返回现有 typed `Blocked(...)`，而不是把 stringly mutator error 暴露给调用方；只有 reinspection 仍是 `CurrentOwner` 时才保留原始错误。
 - [x] 开始把这条 runtime-only attached-reconnect control 面重新接回更高一级的 session control surface：新增基于单次 `observe_session_control(...)` 的 session-level action availability inspection。调用方现在只给 `SessionId`，就能同时看到当前 control-request 投影、当前 session control boundary，以及 session scope 的基础 same-process action availability，当前最小覆盖 `cancel-session` 和 `attach-reconnect`。实现保持只读，不执行动作，不扩 bridge/transport 语义。
 - [x] 在 session-level same-process action availability 之上，新增统一的 session action attempt surface，当前只覆盖已经存在于 session scope 的 `CancelSession` 和 `AttachReconnect`。调用方现在可以直接用 `SessionId` 发起一个 typed action attempt，并拿到 typed success / blocked 结果；现有 `cancel_session(...)` 和 `attach_reconnect_session(...)` 保持不变，继续作为底层行为入口。
+- [x] 沿同样思路，把更高层 control-request 线重新接回 `PendingToolApprovalHandle`：新增 unified pending-tool-approval action availability inspection。调用方现在可以对一个 pending handle 一次性看到当前 request/current-handle state，以及 `Approve / Deny` 两个 control-request action 当前是否可用，而不必 fan-out 到多个 inspection。实现继续复用 `inspect_pending_tool_approval_handle_matrix(...)` 的单次 observation discipline，不改 approve/deny API 本身。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
