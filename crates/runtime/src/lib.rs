@@ -251,6 +251,12 @@ pub enum AttachedReconnectDeferredCancelAttemptResult {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum AttachedReconnectReleaseAttemptResult {
+    Released,
+    Blocked(AttachedReconnectHandleInspection),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum PendingToolApprovalHandleAdmission {
     Matched {
         current_request_id: Option<PendingToolApprovalId>,
@@ -7595,6 +7601,26 @@ impl AgentRuntime {
                 AttachedReconnectDeferredCancelAttemptResult::Queued
             }
             blocked => AttachedReconnectDeferredCancelAttemptResult::Blocked(blocked),
+        })
+    }
+
+    pub async fn attempt_release_attached_reconnect_handle(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+    ) -> Result<AttachedReconnectReleaseAttemptResult> {
+        let inspection = self
+            .inspect_attached_reconnect_handle(attached_handle)
+            .await?;
+        Ok(match inspection {
+            AttachedReconnectHandleInspection::CurrentOwner(current_handle) => {
+                let released = self.release_attach_reconnect_claim(&current_handle.claim);
+                debug_assert!(
+                    released,
+                    "current attached reconnect owner should release successfully"
+                );
+                AttachedReconnectReleaseAttemptResult::Released
+            }
+            blocked => AttachedReconnectReleaseAttemptResult::Blocked(blocked),
         })
     }
 
@@ -15688,6 +15714,221 @@ mod tests {
                     final_output: Some(
                         "session cancelled: attempt cancelled deferred cancel".to_string()
                     ),
+                }),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_release_attempt_matches_raw_release_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let attempt_session_id = SessionId::new();
+        let attempt_task_id = TaskId::new();
+        let attempt_lease = runtime.register_live_session(&attempt_session_id, &attempt_task_id);
+        let attempted = runtime
+            .attach_reconnect_session(&attempt_session_id)
+            .await
+            .expect("attempt attach");
+        let AttachReconnectAttemptResult::Attached(attempt_handle) = attempted else {
+            panic!("expected attempt reconnect owner");
+        };
+
+        let raw_session_id = SessionId::new();
+        let raw_task_id = TaskId::new();
+        let raw_lease = runtime.register_live_session(&raw_session_id, &raw_task_id);
+        let raw = runtime
+            .attach_reconnect_session(&raw_session_id)
+            .await
+            .expect("raw attach");
+        let AttachReconnectAttemptResult::Attached(raw_handle) = raw else {
+            panic!("expected raw reconnect owner");
+        };
+
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&attempt_handle)
+                .await
+                .expect("attempt release"),
+            AttachedReconnectReleaseAttemptResult::Released
+        );
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&attempt_handle)
+                .await
+                .expect("inspect released attempt handle"),
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id: attempt_session_id.clone(),
+                task_id: attempt_task_id,
+                generation: attempt_lease.generation,
+            })
+        );
+
+        assert!(
+            runtime.release_attach_reconnect_claim(&raw_handle.claim),
+            "raw release should still succeed"
+        );
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&raw_handle)
+                .await
+                .expect("inspect raw released handle"),
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id: raw_session_id,
+                task_id: raw_task_id,
+                generation: raw_lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_release_attempt_returns_typed_blocked_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let released_session_id = SessionId::new();
+        let released_task_id = TaskId::new();
+        let released_lease = runtime.register_live_session(&released_session_id, &released_task_id);
+        let released = runtime
+            .attach_reconnect_session(&released_session_id)
+            .await
+            .expect("attach released");
+        let AttachReconnectAttemptResult::Attached(released_handle) = released else {
+            panic!("expected released reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&released_handle.claim));
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&released_handle)
+                .await
+                .expect("attempt released release"),
+            AttachedReconnectReleaseAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                    session_id: released_session_id,
+                    task_id: released_task_id,
+                    generation: released_lease.generation,
+                }),
+            )
+        );
+
+        let reclaimed_session_id = SessionId::new();
+        let reclaimed_task_id = TaskId::new();
+        let reclaimed_lease =
+            runtime.register_live_session(&reclaimed_session_id, &reclaimed_task_id);
+        let first = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("first reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(first_reclaimed_handle) = first else {
+            panic!("expected first reclaimed owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_reclaimed_handle.claim));
+        let second = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("second reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(_) = second else {
+            panic!("expected second reclaimed owner");
+        };
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&first_reclaimed_handle)
+                .await
+                .expect("attempt reclaimed release"),
+            AttachedReconnectReleaseAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                    session_id: reclaimed_session_id,
+                    task_id: reclaimed_task_id,
+                    generation: reclaimed_lease.generation,
+                }),
+            )
+        );
+
+        let stale_session_id = SessionId::new();
+        let stale_first_task_id = TaskId::new();
+        let stale_second_task_id = TaskId::new();
+        let stale_first_lease =
+            runtime.register_live_session(&stale_session_id, &stale_first_task_id);
+        let stale = runtime
+            .attach_reconnect_session(&stale_session_id)
+            .await
+            .expect("attach stale");
+        let AttachReconnectAttemptResult::Attached(stale_handle) = stale else {
+            panic!("expected stale reconnect owner");
+        };
+        let stale_second_lease =
+            runtime.register_live_session(&stale_session_id, &stale_second_task_id);
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&stale_handle)
+                .await
+                .expect("attempt stale release"),
+            AttachedReconnectReleaseAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::StaleLiveGeneration(LiveSessionHandle {
+                    session_id: stale_session_id,
+                    task_id: stale_second_task_id,
+                    generation: stale_second_lease.generation,
+                }),
+            )
+        );
+        assert_eq!(stale_handle.live.generation, stale_first_lease.generation);
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        let terminalizing = runtime
+            .attach_reconnect_session(&terminalizing_session_id)
+            .await
+            .expect("attach terminalizing");
+        let AttachReconnectAttemptResult::Attached(terminalizing_handle) = terminalizing else {
+            panic!("expected terminalizing reconnect owner");
+        };
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&terminalizing_handle)
+                .await
+                .expect("attempt terminalizing release"),
+            AttachedReconnectReleaseAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Terminalizing(LiveSessionHandle {
+                    session_id: terminalizing_session_id,
+                    task_id: terminalizing_task_id,
+                    generation: terminalizing_lease.generation,
+                }),
+            )
+        );
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        let cancelled_lease =
+            runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        let cancelled = runtime
+            .attach_reconnect_session(&cancelled_session_id)
+            .await
+            .expect("attach cancelled");
+        let AttachReconnectAttemptResult::Attached(cancelled_handle) = cancelled else {
+            panic!("expected cancelled reconnect owner");
+        };
+        runtime
+            .cancel_session(
+                cancelled_session_id.clone(),
+                "attempt cancelled release".to_string(),
+            )
+            .await
+            .expect("cancel session");
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&cancelled_handle)
+                .await
+                .expect("attempt cancelled release"),
+            AttachedReconnectReleaseAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Cancelled(CancelledSessionBoundary {
+                    session_id: cancelled_session_id,
+                    task_id: cancelled_task_id,
+                    live_generation: Some(cancelled_lease.generation),
+                    final_output: Some("session cancelled: attempt cancelled release".to_string()),
                 }),
             )
         );
