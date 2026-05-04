@@ -7613,12 +7613,17 @@ impl AgentRuntime {
             .await?;
         Ok(match inspection {
             AttachedReconnectHandleInspection::CurrentOwner(current_handle) => {
+                #[cfg(test)]
+                run_attached_reconnect_release_attempt_test_hook(self, &current_handle);
                 let released = self.release_attach_reconnect_claim(&current_handle.claim);
-                debug_assert!(
-                    released,
-                    "current attached reconnect owner should release successfully"
-                );
-                AttachedReconnectReleaseAttemptResult::Released
+                if released {
+                    AttachedReconnectReleaseAttemptResult::Released
+                } else {
+                    AttachedReconnectReleaseAttemptResult::Blocked(
+                        self.inspect_attached_reconnect_handle(&current_handle)
+                            .await?,
+                    )
+                }
             }
             blocked => AttachedReconnectReleaseAttemptResult::Blocked(blocked),
         })
@@ -9114,6 +9119,54 @@ fn run_deferred_live_session_command_admission_test_hook(
     }
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+enum AttachedReconnectReleaseAttemptTestAction {
+    ReclaimSameGeneration,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct AttachedReconnectReleaseAttemptTestHook {
+    action: AttachedReconnectReleaseAttemptTestAction,
+}
+
+#[cfg(test)]
+static ATTACHED_RECONNECT_RELEASE_ATTEMPT_TEST_HOOKS: LazyLock<
+    Mutex<HashMap<SessionId, AttachedReconnectReleaseAttemptTestHook>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn run_attached_reconnect_release_attempt_test_hook(
+    runtime: &AgentRuntime,
+    attached_handle: &AttachedReconnectHandle,
+) {
+    let hook = ATTACHED_RECONNECT_RELEASE_ATTEMPT_TEST_HOOKS
+        .lock()
+        .expect("attached reconnect release attempt test hook")
+        .remove(&attached_handle.live.session_id);
+    let Some(hook) = hook else {
+        return;
+    };
+
+    match hook.action {
+        AttachedReconnectReleaseAttemptTestAction::ReclaimSameGeneration => {
+            let mut reconnect_ownership = runtime
+                .reconnect_ownership
+                .lock()
+                .expect("reconnect ownership registry");
+            reconnect_ownership.insert(
+                attached_handle.live.session_id.clone(),
+                ReconnectOwnershipState {
+                    generation: attached_handle.live.generation,
+                    task_id: attached_handle.live.task_id.clone(),
+                    claim_id: attached_handle.claim.claim_id + 1,
+                },
+            );
+        }
+    }
+}
+
 fn merge_result(input: &str, tool_result: &xagents_core::ToolResult) -> String {
     let stdout = tool_result
         .output
@@ -9279,6 +9332,19 @@ mod tests {
             release: Arc::clone(&release),
         });
         (observed, release)
+    }
+
+    fn install_attached_reconnect_release_attempt_test_hook(
+        session_id: SessionId,
+        action: AttachedReconnectReleaseAttemptTestAction,
+    ) {
+        ATTACHED_RECONNECT_RELEASE_ATTEMPT_TEST_HOOKS
+            .lock()
+            .expect("attached reconnect release attempt test hook")
+            .insert(
+                session_id,
+                AttachedReconnectReleaseAttemptTestHook { action },
+            );
     }
 
     fn shell_auto_approved_profile() -> AgentProfile {
@@ -15929,6 +15995,42 @@ mod tests {
                     task_id: cancelled_task_id,
                     live_generation: Some(cancelled_lease.generation),
                     final_output: Some("session cancelled: attempt cancelled release".to_string()),
+                }),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_release_attempt_reinspects_when_release_race_loses_current_claim() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        install_attached_reconnect_release_attempt_test_hook(
+            session_id.clone(),
+            AttachedReconnectReleaseAttemptTestAction::ReclaimSameGeneration,
+        );
+
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&attached)
+                .await
+                .expect("attempt raced release"),
+            AttachedReconnectReleaseAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                    session_id,
+                    task_id,
+                    generation: lease.generation,
                 }),
             )
         );
