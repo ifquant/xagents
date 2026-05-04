@@ -7713,18 +7713,50 @@ impl AgentRuntime {
         Ok(match inspection {
             AttachedReconnectHandleInspection::CurrentOwner(current_handle) => match action {
                 AttachedReconnectAction::Interrupt { reason } => {
-                    AttachedReconnectActionAttemptResult::Interrupted(
-                        self.interrupt_attached_reconnect_session(&current_handle, reason)
-                            .await?,
-                    )
+                    #[cfg(test)]
+                    run_attached_reconnect_action_attempt_test_hook(self, &current_handle);
+                    match self
+                        .interrupt_attached_reconnect_session(&current_handle, reason)
+                        .await
+                    {
+                        Ok(cancelled) => {
+                            AttachedReconnectActionAttemptResult::Interrupted(cancelled)
+                        }
+                        Err(error) => {
+                            let reinspection = self
+                                .inspect_attached_reconnect_handle(&current_handle)
+                                .await?;
+                            match reinspection {
+                                AttachedReconnectHandleInspection::CurrentOwner(_) => {
+                                    return Err(error);
+                                }
+                                blocked => AttachedReconnectActionAttemptResult::Blocked(blocked),
+                            }
+                        }
+                    }
                 }
                 AttachedReconnectAction::DeferredCancel { reason } => {
-                    self.cancel_attached_reconnect_after_current_turn(&current_handle, reason)?;
-                    AttachedReconnectActionAttemptResult::Queued
+                    #[cfg(test)]
+                    run_attached_reconnect_action_attempt_test_hook(self, &current_handle);
+                    match self.cancel_attached_reconnect_after_current_turn(&current_handle, reason)
+                    {
+                        Ok(()) => AttachedReconnectActionAttemptResult::Queued,
+                        Err(error) => {
+                            let reinspection = self
+                                .inspect_attached_reconnect_handle(&current_handle)
+                                .await?;
+                            match reinspection {
+                                AttachedReconnectHandleInspection::CurrentOwner(_) => {
+                                    return Err(error);
+                                }
+                                blocked => AttachedReconnectActionAttemptResult::Blocked(blocked),
+                            }
+                        }
+                    }
                 }
                 AttachedReconnectAction::Release => {
                     #[cfg(test)]
-                    run_attached_reconnect_release_attempt_test_hook(self, &current_handle);
+                    run_attached_reconnect_action_attempt_test_hook(self, &current_handle);
                     let released = self.release_attach_reconnect_claim(&current_handle.claim);
                     if released {
                         AttachedReconnectActionAttemptResult::Released
@@ -9243,36 +9275,40 @@ fn run_deferred_live_session_command_admission_test_hook(
 
 #[cfg(test)]
 #[derive(Clone)]
-enum AttachedReconnectReleaseAttemptTestAction {
+enum AttachedReconnectActionAttemptTestAction {
+    ReleaseCurrent,
     ReclaimSameGeneration,
 }
 
 #[cfg(test)]
 #[derive(Clone)]
-struct AttachedReconnectReleaseAttemptTestHook {
-    action: AttachedReconnectReleaseAttemptTestAction,
+struct AttachedReconnectActionAttemptTestHook {
+    action: AttachedReconnectActionAttemptTestAction,
 }
 
 #[cfg(test)]
-static ATTACHED_RECONNECT_RELEASE_ATTEMPT_TEST_HOOKS: LazyLock<
-    Mutex<HashMap<SessionId, AttachedReconnectReleaseAttemptTestHook>>,
+static ATTACHED_RECONNECT_ACTION_ATTEMPT_TEST_HOOKS: LazyLock<
+    Mutex<HashMap<SessionId, AttachedReconnectActionAttemptTestHook>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
-fn run_attached_reconnect_release_attempt_test_hook(
+fn run_attached_reconnect_action_attempt_test_hook(
     runtime: &AgentRuntime,
     attached_handle: &AttachedReconnectHandle,
 ) {
-    let hook = ATTACHED_RECONNECT_RELEASE_ATTEMPT_TEST_HOOKS
+    let hook = ATTACHED_RECONNECT_ACTION_ATTEMPT_TEST_HOOKS
         .lock()
-        .expect("attached reconnect release attempt test hook")
+        .expect("attached reconnect action attempt test hook")
         .remove(&attached_handle.live.session_id);
     let Some(hook) = hook else {
         return;
     };
 
     match hook.action {
-        AttachedReconnectReleaseAttemptTestAction::ReclaimSameGeneration => {
+        AttachedReconnectActionAttemptTestAction::ReleaseCurrent => {
+            let _ = runtime.release_attach_reconnect_claim(&attached_handle.claim);
+        }
+        AttachedReconnectActionAttemptTestAction::ReclaimSameGeneration => {
             let mut reconnect_ownership = runtime
                 .reconnect_ownership
                 .lock()
@@ -9456,16 +9492,16 @@ mod tests {
         (observed, release)
     }
 
-    fn install_attached_reconnect_release_attempt_test_hook(
+    fn install_attached_reconnect_action_attempt_test_hook(
         session_id: SessionId,
-        action: AttachedReconnectReleaseAttemptTestAction,
+        action: AttachedReconnectActionAttemptTestAction,
     ) {
-        ATTACHED_RECONNECT_RELEASE_ATTEMPT_TEST_HOOKS
+        ATTACHED_RECONNECT_ACTION_ATTEMPT_TEST_HOOKS
             .lock()
-            .expect("attached reconnect release attempt test hook")
+            .expect("attached reconnect action attempt test hook")
             .insert(
                 session_id,
-                AttachedReconnectReleaseAttemptTestHook { action },
+                AttachedReconnectActionAttemptTestHook { action },
             );
     }
 
@@ -16518,9 +16554,9 @@ mod tests {
             panic!("expected reconnect owner");
         };
 
-        install_attached_reconnect_release_attempt_test_hook(
+        install_attached_reconnect_action_attempt_test_hook(
             session_id.clone(),
-            AttachedReconnectReleaseAttemptTestAction::ReclaimSameGeneration,
+            AttachedReconnectActionAttemptTestAction::ReclaimSameGeneration,
         );
 
         assert_eq!(
@@ -16529,6 +16565,86 @@ mod tests {
                 .await
                 .expect("attempt raced release"),
             AttachedReconnectReleaseAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                    session_id,
+                    task_id,
+                    generation: lease.generation,
+                }),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_interrupt_attempt_reinspects_when_interrupt_race_loses_current_claim()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        install_attached_reconnect_action_attempt_test_hook(
+            session_id.clone(),
+            AttachedReconnectActionAttemptTestAction::ReleaseCurrent,
+        );
+
+        let raced_interrupt = runtime
+            .attempt_interrupt_attached_reconnect_session(&attached, "raced interrupt".to_string())
+            .await
+            .expect("attempt raced interrupt");
+        let AttachedReconnectInterruptAttemptResult::Blocked(raced_interrupt) = raced_interrupt
+        else {
+            panic!("expected raced interrupt to re-inspect into blocked result");
+        };
+        assert_eq!(
+            raced_interrupt,
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_deferred_cancel_attempt_reinspects_when_enqueue_race_loses_current_claim()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        install_attached_reconnect_action_attempt_test_hook(
+            session_id.clone(),
+            AttachedReconnectActionAttemptTestAction::ReclaimSameGeneration,
+        );
+
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &attached,
+                    "raced deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt raced deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Blocked(
                 AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
                     session_id,
                     task_id,
