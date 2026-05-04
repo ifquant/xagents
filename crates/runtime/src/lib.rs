@@ -184,6 +184,25 @@ pub struct ControlRequestInspectionMatrix {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum SessionCancelActionAvailability {
+    Available,
+    Cancelled(CancelledSessionBoundary),
+    BlockedByTerminalizing(LiveSessionHandle),
+    Completed(PersistedTerminalSessionBoundary),
+    Failed(PersistedTerminalSessionBoundary),
+    TimedOut(PersistedTerminalSessionBoundary),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionControlActionAvailabilityInspection {
+    pub request: Option<ControlRequestRecord>,
+    pub boundary: SessionControlBoundaryInspection,
+    pub cancel_session: SessionCancelActionAvailability,
+    pub attach_reconnect: ClaimAwareReconnectAdmissionInspection,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct AttachedReconnectHandleInspectionMatrix {
     pub request: Option<ControlRequestRecord>,
     pub boundary: AttachedReconnectHandleInspection,
@@ -7498,6 +7517,26 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn inspect_session_control_action_availability(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionControlActionAvailabilityInspection> {
+        let observation = self.observe_session_control(session_id).await?;
+        wait_for_matrix_observation_test_hook(session_id).await;
+        Ok(SessionControlActionAvailabilityInspection {
+            request: Self::control_request_from_session_observation(
+                session_id,
+                &observation.record,
+                &observation.boundary,
+            ),
+            boundary: observation.boundary.clone(),
+            cancel_session: Self::session_cancel_action_availability_from_boundary(
+                &observation.boundary,
+            ),
+            attach_reconnect: observation.claim_aware_boundary,
+        })
+    }
+
     pub async fn inspect_attached_reconnect_handle_matrix(
         &self,
         handle: &AttachedReconnectHandle,
@@ -8301,6 +8340,33 @@ impl AgentRuntime {
             ClaimAwareReconnectAdmissionInspection::Missing => {
                 ControlRequestBoundaryMatrix::Missing
             }
+        }
+    }
+
+    fn session_cancel_action_availability_from_boundary(
+        boundary: &SessionControlBoundaryInspection,
+    ) -> SessionCancelActionAvailability {
+        match boundary {
+            SessionControlBoundaryInspection::Attached(_)
+            | SessionControlBoundaryInspection::WaitingForApproval(_) => {
+                SessionCancelActionAvailability::Available
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                SessionCancelActionAvailability::Cancelled(boundary.clone())
+            }
+            SessionControlBoundaryInspection::Terminalizing(handle) => {
+                SessionCancelActionAvailability::BlockedByTerminalizing(handle.clone())
+            }
+            SessionControlBoundaryInspection::Completed(boundary) => {
+                SessionCancelActionAvailability::Completed(boundary.clone())
+            }
+            SessionControlBoundaryInspection::Failed(boundary) => {
+                SessionCancelActionAvailability::Failed(boundary.clone())
+            }
+            SessionControlBoundaryInspection::TimedOut(boundary) => {
+                SessionCancelActionAvailability::TimedOut(boundary.clone())
+            }
+            SessionControlBoundaryInspection::Missing => SessionCancelActionAvailability::Missing,
         }
     }
 
@@ -13527,6 +13593,268 @@ mod tests {
                 session_id,
                 task_id,
                 final_output: Some("matrix completed".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_action_availability_projects_attachable_live_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let inspection = runtime
+            .inspect_session_control_action_availability(&session_id)
+            .await
+            .expect("inspect session control action availability");
+        assert_eq!(inspection.request, None);
+        assert_eq!(
+            inspection.boundary,
+            SessionControlBoundaryInspection::Attached(LiveSessionHandle {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                generation: lease.generation,
+            })
+        );
+        assert_eq!(
+            inspection.cancel_session,
+            SessionCancelActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.attach_reconnect,
+            ClaimAwareReconnectAdmissionInspection::Attachable(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_action_availability_projects_ownership_conflict_live_session()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect claim");
+        };
+        assert_eq!(attached.live.generation, lease.generation);
+
+        let inspection = runtime
+            .inspect_session_control_action_availability(&session_id)
+            .await
+            .expect("inspect session control action availability");
+        assert_eq!(inspection.request, None);
+        assert_eq!(
+            inspection.boundary,
+            SessionControlBoundaryInspection::Attached(LiveSessionHandle {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                generation: lease.generation,
+            })
+        );
+        assert_eq!(
+            inspection.cancel_session,
+            SessionCancelActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.attach_reconnect,
+            ClaimAwareReconnectAdmissionInspection::OwnershipConflict(ReconnectOwnershipConflict {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_action_availability_projects_waiting_for_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'session control waiting\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start pending task");
+
+        let inspection = runtime
+            .inspect_session_control_action_availability(&pending.session_id)
+            .await
+            .expect("inspect session control action availability");
+        let request = inspection.request.expect("waiting control request");
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Open);
+        assert_eq!(request.target.session_id, pending.session_id);
+        assert_eq!(request.target.task_id, Some(pending.task_id.clone()));
+
+        let SessionControlBoundaryInspection::WaitingForApproval(handle) = inspection.boundary
+        else {
+            panic!("expected waiting boundary");
+        };
+        assert_eq!(handle.session_id, pending.session_id);
+        assert_eq!(handle.task_id, Some(pending.task_id.clone()));
+        assert_eq!(
+            inspection.cancel_session,
+            SessionCancelActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.attach_reconnect,
+            ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(handle)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_action_availability_projects_cancelled_and_completed_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        let cancelled_lease =
+            runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        runtime
+            .cancel_session(
+                cancelled_session_id.clone(),
+                "session action availability cancel".to_string(),
+            )
+            .await
+            .expect("cancel session");
+
+        let cancelled_inspection = runtime
+            .inspect_session_control_action_availability(&cancelled_session_id)
+            .await
+            .expect("inspect cancelled action availability");
+        let cancelled_request = cancelled_inspection
+            .request
+            .expect("cancelled control request");
+        assert_eq!(cancelled_request.kind, ControlRequestKind::SessionCancel);
+        assert_eq!(cancelled_request.state, ControlRequestState::Resolved);
+        let cancelled_boundary = CancelledSessionBoundary {
+            session_id: cancelled_session_id.clone(),
+            task_id: cancelled_task_id.clone(),
+            live_generation: Some(cancelled_lease.generation),
+            final_output: Some("session cancelled: session action availability cancel".to_string()),
+        };
+        assert_eq!(
+            cancelled_inspection.boundary,
+            SessionControlBoundaryInspection::Cancelled(cancelled_boundary.clone())
+        );
+        assert_eq!(
+            cancelled_inspection.cancel_session,
+            SessionCancelActionAvailability::Cancelled(cancelled_boundary.clone())
+        );
+        assert_eq!(
+            cancelled_inspection.attach_reconnect,
+            ClaimAwareReconnectAdmissionInspection::Cancelled(cancelled_boundary)
+        );
+
+        let completed_session_id = SessionId::new();
+        let completed_task_id = TaskId::new();
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: completed_session_id.clone(),
+                task_id: completed_task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Completed,
+                final_output: Some("session action completed".to_string()),
+                pending_approval: None,
+                events_written: 1,
+            })
+            .await
+            .expect("write completed snapshot");
+        let completed_inspection = runtime
+            .inspect_session_control_action_availability(&completed_session_id)
+            .await
+            .expect("inspect completed action availability");
+        let completed_boundary = PersistedTerminalSessionBoundary {
+            session_id: completed_session_id,
+            task_id: completed_task_id,
+            final_output: Some("session action completed".to_string()),
+        };
+        assert_eq!(completed_inspection.request, None);
+        assert_eq!(
+            completed_inspection.boundary,
+            SessionControlBoundaryInspection::Completed(completed_boundary.clone())
+        );
+        assert_eq!(
+            completed_inspection.cancel_session,
+            SessionCancelActionAvailability::Completed(completed_boundary.clone())
+        );
+        assert_eq!(
+            completed_inspection.attach_reconnect,
+            ClaimAwareReconnectAdmissionInspection::Completed(completed_boundary)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_session_control_action_availability_keeps_attachable_snapshot_before_later_claim()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        let (observed, release) = install_matrix_observation_hook(&session_id);
+
+        let runtime_for_inspection = Arc::clone(&runtime);
+        let inspected_session_id = session_id.clone();
+        let inspection_task = tokio::spawn(async move {
+            runtime_for_inspection
+                .inspect_session_control_action_availability(&inspected_session_id)
+                .await
+        });
+
+        observed.notified().await;
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach after observation");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect claim");
+        };
+        assert_eq!(attached.live.generation, lease.generation);
+        release.notify_waiters();
+
+        let inspection = inspection_task
+            .await
+            .expect("join inspection task")
+            .expect("inspect session control action availability");
+        assert_eq!(inspection.request, None);
+        assert_eq!(
+            inspection.boundary,
+            SessionControlBoundaryInspection::Attached(LiveSessionHandle {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                generation: lease.generation,
+            })
+        );
+        assert_eq!(
+            inspection.cancel_session,
+            SessionCancelActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.attach_reconnect,
+            ClaimAwareReconnectAdmissionInspection::Attachable(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
             })
         );
     }

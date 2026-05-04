@@ -638,6 +638,7 @@ cargo fmt --check
 - [x] 在不改变 interrupt / deferred-cancel / release 既有语义的前提下，为 `AttachedReconnectHandle` 增加统一 action entrypoint：调用方现在可以通过一个 runtime-only attempt API 分派三种 action，而旧的三个 attempt 方法退成薄 wrapper。实现继续复用同一条 typed inspection 和既有 mutator workflow，不改 queue、claim storage 或 transport surface。
 - [x] 在统一 action 语义之上，为 `AttachedReconnectHandle` 增加 single-observation action availability inspection：调用方现在可以一次性看见 `Interrupt / DeferredCancel / Release` 三个 action 当前是 `Available` 还是被哪种 typed boundary 阻塞，而不必 fan-out 到三个 attempt API。实现继续复用 `observe_session_control(...)`、attached-handle matrix discipline 和既有 typed boundary，不改实际 action、queue、claim storage 或 transport surface。
 - [x] review hardening：unified attached-reconnect action attempt 不再只对 release 做 post-inspection race 收口。现在 interrupt / deferred-cancel 在 inspection 看到 `CurrentOwner` 之后，如果 direct mutator 因 claim/live state 变化失败，也会立即 re-inspect 并在已变成 blocked boundary 时返回现有 typed `Blocked(...)`，而不是把 stringly mutator error 暴露给调用方；只有 reinspection 仍是 `CurrentOwner` 时才保留原始错误。
+- [x] 开始把这条 runtime-only attached-reconnect control 面重新接回更高一级的 session control surface：新增基于单次 `observe_session_control(...)` 的 session-level action availability inspection。调用方现在只给 `SessionId`，就能同时看到当前 control-request 投影、当前 session control boundary，以及 session scope 的基础 same-process action availability，当前最小覆盖 `cancel-session` 和 `attach-reconnect`。实现保持只读，不执行动作，不扩 bridge/transport 语义。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
