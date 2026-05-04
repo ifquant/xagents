@@ -232,6 +232,18 @@ pub enum AttachReconnectAttemptResult {
     Missing,
 }
 
+#[derive(Clone, Debug)]
+pub enum AttachedReconnectInterruptAttemptResult {
+    Interrupted(SessionHandle),
+    Blocked(AttachedReconnectHandleInspection),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttachedReconnectDeferredCancelAttemptResult {
+    Queued,
+    Blocked(AttachedReconnectHandleInspection),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum PendingToolApprovalHandleAdmission {
     Matched {
@@ -7569,6 +7581,42 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn attempt_interrupt_attached_reconnect_session(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+        reason: String,
+    ) -> Result<AttachedReconnectInterruptAttemptResult> {
+        let inspection = self
+            .inspect_attached_reconnect_handle(attached_handle)
+            .await?;
+        Ok(match inspection {
+            AttachedReconnectHandleInspection::CurrentOwner(current_handle) => {
+                AttachedReconnectInterruptAttemptResult::Interrupted(
+                    self.interrupt_attached_reconnect_session(&current_handle, reason)
+                        .await?,
+                )
+            }
+            blocked => AttachedReconnectInterruptAttemptResult::Blocked(blocked),
+        })
+    }
+
+    pub async fn attempt_cancel_attached_reconnect_after_current_turn(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+        reason: String,
+    ) -> Result<AttachedReconnectDeferredCancelAttemptResult> {
+        let inspection = self
+            .inspect_attached_reconnect_handle(attached_handle)
+            .await?;
+        Ok(match inspection {
+            AttachedReconnectHandleInspection::CurrentOwner(current_handle) => {
+                self.cancel_attached_reconnect_after_current_turn(&current_handle, reason)?;
+                AttachedReconnectDeferredCancelAttemptResult::Queued
+            }
+            blocked => AttachedReconnectDeferredCancelAttemptResult::Blocked(blocked),
+        })
+    }
+
     pub async fn attach_reconnect_session(
         &self,
         session_id: &SessionId,
@@ -14763,6 +14811,577 @@ mod tests {
                 live_generation: Some(lease.generation),
                 final_output: Some("session cancelled: attached handle cancelled".to_string()),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_interrupt_attempt_matches_existing_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let attempted_session_id = SessionId::new();
+        let attempted_task_id = TaskId::new();
+        runtime.register_live_session(&attempted_session_id, &attempted_task_id);
+        let attempted = runtime
+            .attach_reconnect_session(&attempted_session_id)
+            .await
+            .expect("attempt attach");
+        let AttachReconnectAttemptResult::Attached(attempted_handle) = attempted else {
+            panic!("expected attempt reconnect owner");
+        };
+
+        let direct_session_id = SessionId::new();
+        let direct_task_id = TaskId::new();
+        runtime.register_live_session(&direct_session_id, &direct_task_id);
+        let direct = runtime
+            .attach_reconnect_session(&direct_session_id)
+            .await
+            .expect("direct attach");
+        let AttachReconnectAttemptResult::Attached(direct_handle) = direct else {
+            panic!("expected direct reconnect owner");
+        };
+
+        let attempted = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &attempted_handle,
+                "attempt interrupt".to_string(),
+            )
+            .await
+            .expect("attempt interrupt");
+        let AttachedReconnectInterruptAttemptResult::Interrupted(attempted_cancelled) = attempted
+        else {
+            panic!("expected current owner interrupt attempt to succeed");
+        };
+
+        let direct_cancelled = runtime
+            .interrupt_attached_reconnect_session(&direct_handle, "direct interrupt".to_string())
+            .await
+            .expect("direct interrupt");
+
+        assert_eq!(attempted_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(direct_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(
+            attempted_cancelled.final_output,
+            "session cancelled: attempt interrupt"
+        );
+        assert_eq!(
+            direct_cancelled.final_output,
+            "session cancelled: direct interrupt"
+        );
+
+        let attempted_request = assert_session_cancel_control_request(
+            &runtime,
+            &attempted_session_id,
+            &attempted_task_id,
+            "attempt interrupt",
+        )
+        .await;
+        let direct_request = assert_session_cancel_control_request(
+            &runtime,
+            &direct_session_id,
+            &direct_task_id,
+            "direct interrupt",
+        )
+        .await;
+        assert_eq!(attempted_request.kind, direct_request.kind);
+        assert_eq!(attempted_request.state, direct_request.state);
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_deferred_cancel_attempt_matches_existing_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            Arc::new(runtime_for(&dir).with_planner_router(Arc::new(PostTurnToolStopRouter)));
+
+        let attempted_session_id = SessionId("attempted-attached-deferred-cancel".to_string());
+        let attempted_started = runtime
+            .start_task_live_with_session_id(
+                attempted_session_id.clone(),
+                "shell:printf 'initial tool\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start attempted live task");
+        let attempted_attach = runtime
+            .attach_reconnect_session(&attempted_session_id)
+            .await
+            .expect("attach attempted reconnect");
+        let AttachReconnectAttemptResult::Attached(attempted_handle) = attempted_attach else {
+            panic!("expected attempted reconnect owner");
+        };
+
+        let direct_session_id = SessionId("direct-attached-deferred-cancel".to_string());
+        let direct_started = runtime
+            .start_task_live_with_session_id(
+                direct_session_id.clone(),
+                "shell:printf 'initial tool\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start direct live task");
+        let direct_attach = runtime
+            .attach_reconnect_session(&direct_session_id)
+            .await
+            .expect("attach direct reconnect");
+        let AttachReconnectAttemptResult::Attached(direct_handle) = direct_attach else {
+            panic!("expected direct reconnect owner");
+        };
+
+        for started_session_id in [&attempted_session_id, &direct_session_id] {
+            let mut observed_started = false;
+            for _ in 0..50 {
+                let resumed = runtime
+                    .resume_session(started_session_id)
+                    .await
+                    .expect("resume live session");
+                observed_started = resumed.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "initial tool\n"
+                    )
+                });
+                if observed_started {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(observed_started, "live session should become observable");
+        }
+
+        let attempted = runtime
+            .attempt_cancel_attached_reconnect_after_current_turn(
+                &attempted_handle,
+                "attempt deferred cancel".to_string(),
+            )
+            .await
+            .expect("attempt deferred cancel");
+        assert_eq!(
+            attempted,
+            AttachedReconnectDeferredCancelAttemptResult::Queued
+        );
+
+        runtime
+            .cancel_attached_reconnect_after_current_turn(
+                &direct_handle,
+                "direct deferred cancel".to_string(),
+            )
+            .expect("direct deferred cancel");
+
+        let attempted_finished = attempted_started
+            .completion
+            .await
+            .expect("attempt join")
+            .expect("attempt run result");
+        let direct_finished = direct_started
+            .completion
+            .await
+            .expect("direct join")
+            .expect("direct run result");
+
+        assert_eq!(attempted_finished.state, ExecutionState::Cancelled);
+        assert_eq!(direct_finished.state, ExecutionState::Cancelled);
+        assert_eq!(
+            attempted_finished.final_output,
+            "session cancelled: attempt deferred cancel"
+        );
+        assert_eq!(
+            direct_finished.final_output,
+            "session cancelled: direct deferred cancel"
+        );
+
+        let attempted_request = assert_session_cancel_control_request(
+            &runtime,
+            &attempted_session_id,
+            &attempted_finished.task_id,
+            "attempt deferred cancel",
+        )
+        .await;
+        let direct_request = assert_session_cancel_control_request(
+            &runtime,
+            &direct_session_id,
+            &direct_finished.task_id,
+            "direct deferred cancel",
+        )
+        .await;
+        assert_eq!(attempted_request.kind, direct_request.kind);
+        assert_eq!(attempted_request.state, direct_request.state);
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_interrupt_attempt_returns_typed_blocked_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let released_session_id = SessionId::new();
+        let released_task_id = TaskId::new();
+        let released_lease = runtime.register_live_session(&released_session_id, &released_task_id);
+        let released = runtime
+            .attach_reconnect_session(&released_session_id)
+            .await
+            .expect("attach released");
+        let AttachReconnectAttemptResult::Attached(released_handle) = released else {
+            panic!("expected released reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&released_handle.claim));
+        let released_attempt = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &released_handle,
+                "released interrupt".to_string(),
+            )
+            .await
+            .expect("attempt released interrupt");
+        let AttachedReconnectInterruptAttemptResult::Blocked(released_attempt) = released_attempt
+        else {
+            panic!("expected released interrupt attempt to be blocked");
+        };
+        assert_eq!(
+            released_attempt,
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id: released_session_id,
+                task_id: released_task_id,
+                generation: released_lease.generation,
+            })
+        );
+
+        let reclaimed_session_id = SessionId::new();
+        let reclaimed_task_id = TaskId::new();
+        let reclaimed_lease =
+            runtime.register_live_session(&reclaimed_session_id, &reclaimed_task_id);
+        let first = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("first reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(first_reclaimed_handle) = first else {
+            panic!("expected first reclaimed owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_reclaimed_handle.claim));
+        let second = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("second reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(second_reclaimed_handle) = second else {
+            panic!("expected second reclaimed owner");
+        };
+        let reclaimed_attempt = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &first_reclaimed_handle,
+                "reclaimed interrupt".to_string(),
+            )
+            .await
+            .expect("attempt reclaimed interrupt");
+        let AttachedReconnectInterruptAttemptResult::Blocked(reclaimed_attempt) = reclaimed_attempt
+        else {
+            panic!("expected reclaimed interrupt attempt to be blocked");
+        };
+        assert_eq!(
+            reclaimed_attempt,
+            AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                session_id: reclaimed_session_id,
+                task_id: reclaimed_task_id,
+                generation: reclaimed_lease.generation,
+            })
+        );
+        let current_interrupt = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &second_reclaimed_handle,
+                "current interrupt".to_string(),
+            )
+            .await
+            .expect("attempt current interrupt");
+        let AttachedReconnectInterruptAttemptResult::Interrupted(current_interrupt) =
+            current_interrupt
+        else {
+            panic!("expected current reconnect owner interrupt attempt to succeed");
+        };
+        assert_eq!(current_interrupt.state, ExecutionState::Cancelled);
+        assert_eq!(
+            current_interrupt.final_output,
+            "session cancelled: current interrupt"
+        );
+
+        let stale_session_id = SessionId::new();
+        let stale_first_task_id = TaskId::new();
+        let stale_second_task_id = TaskId::new();
+        let stale_first_lease =
+            runtime.register_live_session(&stale_session_id, &stale_first_task_id);
+        let stale = runtime
+            .attach_reconnect_session(&stale_session_id)
+            .await
+            .expect("attach stale");
+        let AttachReconnectAttemptResult::Attached(stale_handle) = stale else {
+            panic!("expected stale reconnect owner");
+        };
+        let stale_second_lease =
+            runtime.register_live_session(&stale_session_id, &stale_second_task_id);
+        let stale_attempt = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &stale_handle,
+                "stale interrupt".to_string(),
+            )
+            .await
+            .expect("attempt stale interrupt");
+        let AttachedReconnectInterruptAttemptResult::Blocked(stale_attempt) = stale_attempt else {
+            panic!("expected stale interrupt attempt to be blocked");
+        };
+        assert_eq!(
+            stale_attempt,
+            AttachedReconnectHandleInspection::StaleLiveGeneration(LiveSessionHandle {
+                session_id: stale_session_id,
+                task_id: stale_second_task_id,
+                generation: stale_second_lease.generation,
+            })
+        );
+        assert_eq!(stale_handle.live.generation, stale_first_lease.generation);
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        let terminalizing = runtime
+            .attach_reconnect_session(&terminalizing_session_id)
+            .await
+            .expect("attach terminalizing");
+        let AttachReconnectAttemptResult::Attached(terminalizing_handle) = terminalizing else {
+            panic!("expected terminalizing reconnect owner");
+        };
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        let terminalizing_attempt = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &terminalizing_handle,
+                "terminalizing interrupt".to_string(),
+            )
+            .await
+            .expect("attempt terminalizing interrupt");
+        let AttachedReconnectInterruptAttemptResult::Blocked(terminalizing_attempt) =
+            terminalizing_attempt
+        else {
+            panic!("expected terminalizing interrupt attempt to be blocked");
+        };
+        assert_eq!(
+            terminalizing_attempt,
+            AttachedReconnectHandleInspection::Terminalizing(LiveSessionHandle {
+                session_id: terminalizing_session_id,
+                task_id: terminalizing_task_id,
+                generation: terminalizing_lease.generation,
+            })
+        );
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        let cancelled_lease =
+            runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        let cancelled = runtime
+            .attach_reconnect_session(&cancelled_session_id)
+            .await
+            .expect("attach cancelled");
+        let AttachReconnectAttemptResult::Attached(cancelled_handle) = cancelled else {
+            panic!("expected cancelled reconnect owner");
+        };
+        runtime
+            .cancel_session(
+                cancelled_session_id.clone(),
+                "attempt cancelled interrupt".to_string(),
+            )
+            .await
+            .expect("cancel session");
+        let cancelled_attempt = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &cancelled_handle,
+                "cancelled interrupt".to_string(),
+            )
+            .await
+            .expect("attempt cancelled interrupt");
+        let AttachedReconnectInterruptAttemptResult::Blocked(cancelled_attempt) = cancelled_attempt
+        else {
+            panic!("expected cancelled interrupt attempt to be blocked");
+        };
+        assert_eq!(
+            cancelled_attempt,
+            AttachedReconnectHandleInspection::Cancelled(CancelledSessionBoundary {
+                session_id: cancelled_session_id,
+                task_id: cancelled_task_id,
+                live_generation: Some(cancelled_lease.generation),
+                final_output: Some("session cancelled: attempt cancelled interrupt".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_deferred_cancel_attempt_returns_typed_blocked_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let released_session_id = SessionId::new();
+        let released_task_id = TaskId::new();
+        let released_lease = runtime.register_live_session(&released_session_id, &released_task_id);
+        let released = runtime
+            .attach_reconnect_session(&released_session_id)
+            .await
+            .expect("attach released");
+        let AttachReconnectAttemptResult::Attached(released_handle) = released else {
+            panic!("expected released reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&released_handle.claim));
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &released_handle,
+                    "released deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt released deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                    session_id: released_session_id,
+                    task_id: released_task_id,
+                    generation: released_lease.generation,
+                }),
+            )
+        );
+
+        let reclaimed_session_id = SessionId::new();
+        let reclaimed_task_id = TaskId::new();
+        let reclaimed_lease =
+            runtime.register_live_session(&reclaimed_session_id, &reclaimed_task_id);
+        let first = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("first reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(first_reclaimed_handle) = first else {
+            panic!("expected first reclaimed owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_reclaimed_handle.claim));
+        let second = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("second reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(second_reclaimed_handle) = second else {
+            panic!("expected second reclaimed owner");
+        };
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &first_reclaimed_handle,
+                    "reclaimed deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt reclaimed deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                    session_id: reclaimed_session_id,
+                    task_id: reclaimed_task_id,
+                    generation: reclaimed_lease.generation,
+                }),
+            )
+        );
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &second_reclaimed_handle,
+                    "current deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt current deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Queued
+        );
+
+        let stale_session_id = SessionId::new();
+        let stale_first_task_id = TaskId::new();
+        let stale_second_task_id = TaskId::new();
+        let stale_first_lease =
+            runtime.register_live_session(&stale_session_id, &stale_first_task_id);
+        let stale = runtime
+            .attach_reconnect_session(&stale_session_id)
+            .await
+            .expect("attach stale");
+        let AttachReconnectAttemptResult::Attached(stale_handle) = stale else {
+            panic!("expected stale reconnect owner");
+        };
+        let stale_second_lease =
+            runtime.register_live_session(&stale_session_id, &stale_second_task_id);
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &stale_handle,
+                    "stale deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt stale deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::StaleLiveGeneration(LiveSessionHandle {
+                    session_id: stale_session_id,
+                    task_id: stale_second_task_id,
+                    generation: stale_second_lease.generation,
+                }),
+            )
+        );
+        assert_eq!(stale_handle.live.generation, stale_first_lease.generation);
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        let terminalizing = runtime
+            .attach_reconnect_session(&terminalizing_session_id)
+            .await
+            .expect("attach terminalizing");
+        let AttachReconnectAttemptResult::Attached(terminalizing_handle) = terminalizing else {
+            panic!("expected terminalizing reconnect owner");
+        };
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &terminalizing_handle,
+                    "terminalizing deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt terminalizing deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Terminalizing(LiveSessionHandle {
+                    session_id: terminalizing_session_id,
+                    task_id: terminalizing_task_id,
+                    generation: terminalizing_lease.generation,
+                }),
+            )
+        );
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        let cancelled_lease =
+            runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        let cancelled = runtime
+            .attach_reconnect_session(&cancelled_session_id)
+            .await
+            .expect("attach cancelled");
+        let AttachReconnectAttemptResult::Attached(cancelled_handle) = cancelled else {
+            panic!("expected cancelled reconnect owner");
+        };
+        runtime
+            .cancel_session(
+                cancelled_session_id.clone(),
+                "attempt cancelled deferred cancel".to_string(),
+            )
+            .await
+            .expect("cancel session");
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &cancelled_handle,
+                    "cancelled deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt cancelled deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Blocked(
+                AttachedReconnectHandleInspection::Cancelled(CancelledSessionBoundary {
+                    session_id: cancelled_session_id,
+                    task_id: cancelled_task_id,
+                    live_generation: Some(cancelled_lease.generation),
+                    final_output: Some(
+                        "session cancelled: attempt cancelled deferred cancel".to_string()
+                    ),
+                }),
+            )
         );
     }
 
