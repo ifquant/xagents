@@ -635,6 +635,7 @@ cargo fmt --check
 - [x] 为 `AttachedReconnectHandle` 增加 matrix API，把当前 control-request 投影和当前 attached-handle boundary 合并到一次 observation 里返回，避免调用方自己 fan-out `inspect_control_request(...)` + `inspect_attached_reconnect_handle(...)` 并在多次 await 之间吃到状态撕裂。实现继续复用 `observe_session_control(...)`、matrix observation test hook 和单次 observation discipline，不扩 queue / claim / bridge 语义。
 - [x] 为 `AttachedReconnectHandle` 增加 typed release attempt API，避免调用方继续直接用 `release_attach_reconnect_claim(&ReconnectOwnershipClaim) -> bool` 再自己补 reinspection。新 API 先走现有 attached-handle inspection，`CurrentOwner` 时映射成 typed success，其他 released / reclaimed / stale / terminalizing / cancelled 等状态统一返回 typed blocked result；raw release API 保持不变。
 - [x] review fix：`attempt_release_attached_reconnect_handle(...)` 不再把 inspection 之后的 raw release 失败误报成 `Released`。如果 ownership 在 race window 内被释放或被同 generation 新 claim 抢走，attempt API 会重新 inspection 并返回现有 typed blocked state；同时补 targeted regression test 直接锁住这条窗口。
+- [x] 在不改变 interrupt / deferred-cancel / release 既有语义的前提下，为 `AttachedReconnectHandle` 增加统一 action entrypoint：调用方现在可以通过一个 runtime-only attempt API 分派三种 action，而旧的三个 attempt 方法退成薄 wrapper。实现继续复用同一条 typed inspection 和既有 mutator workflow，不改 queue、claim storage 或 transport surface。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：

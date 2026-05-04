@@ -257,6 +257,21 @@ pub enum AttachedReconnectReleaseAttemptResult {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum AttachedReconnectAction {
+    Interrupt { reason: String },
+    DeferredCancel { reason: String },
+    Release,
+}
+
+#[derive(Clone, Debug)]
+pub enum AttachedReconnectActionAttemptResult {
+    Interrupted(SessionHandle),
+    Queued,
+    Released,
+    Blocked(AttachedReconnectHandleInspection),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum PendingToolApprovalHandleAdmission {
     Matched {
         current_request_id: Option<PendingToolApprovalId>,
@@ -7573,18 +7588,26 @@ impl AgentRuntime {
         attached_handle: &AttachedReconnectHandle,
         reason: String,
     ) -> Result<AttachedReconnectInterruptAttemptResult> {
-        let inspection = self
-            .inspect_attached_reconnect_handle(attached_handle)
-            .await?;
-        Ok(match inspection {
-            AttachedReconnectHandleInspection::CurrentOwner(current_handle) => {
-                AttachedReconnectInterruptAttemptResult::Interrupted(
-                    self.interrupt_attached_reconnect_session(&current_handle, reason)
-                        .await?,
+        Ok(
+            match self
+                .attempt_attached_reconnect_action(
+                    attached_handle,
+                    AttachedReconnectAction::Interrupt { reason },
                 )
-            }
-            blocked => AttachedReconnectInterruptAttemptResult::Blocked(blocked),
-        })
+                .await?
+            {
+                AttachedReconnectActionAttemptResult::Interrupted(cancelled) => {
+                    AttachedReconnectInterruptAttemptResult::Interrupted(cancelled)
+                }
+                AttachedReconnectActionAttemptResult::Blocked(blocked) => {
+                    AttachedReconnectInterruptAttemptResult::Blocked(blocked)
+                }
+                other => unreachable!(
+                    "interrupt attached reconnect action returned incompatible result: {:?}",
+                    other
+                ),
+            },
+        )
     }
 
     pub async fn attempt_cancel_attached_reconnect_after_current_turn(
@@ -7592,40 +7615,89 @@ impl AgentRuntime {
         attached_handle: &AttachedReconnectHandle,
         reason: String,
     ) -> Result<AttachedReconnectDeferredCancelAttemptResult> {
-        let inspection = self
-            .inspect_attached_reconnect_handle(attached_handle)
-            .await?;
-        Ok(match inspection {
-            AttachedReconnectHandleInspection::CurrentOwner(current_handle) => {
-                self.cancel_attached_reconnect_after_current_turn(&current_handle, reason)?;
-                AttachedReconnectDeferredCancelAttemptResult::Queued
-            }
-            blocked => AttachedReconnectDeferredCancelAttemptResult::Blocked(blocked),
-        })
+        Ok(
+            match self
+                .attempt_attached_reconnect_action(
+                    attached_handle,
+                    AttachedReconnectAction::DeferredCancel { reason },
+                )
+                .await?
+            {
+                AttachedReconnectActionAttemptResult::Queued => {
+                    AttachedReconnectDeferredCancelAttemptResult::Queued
+                }
+                AttachedReconnectActionAttemptResult::Blocked(blocked) => {
+                    AttachedReconnectDeferredCancelAttemptResult::Blocked(blocked)
+                }
+                other => unreachable!(
+                    "deferred cancel attached reconnect action returned incompatible result: {:?}",
+                    other
+                ),
+            },
+        )
     }
 
     pub async fn attempt_release_attached_reconnect_handle(
         &self,
         attached_handle: &AttachedReconnectHandle,
     ) -> Result<AttachedReconnectReleaseAttemptResult> {
+        Ok(
+            match self
+                .attempt_attached_reconnect_action(
+                    attached_handle,
+                    AttachedReconnectAction::Release,
+                )
+                .await?
+            {
+                AttachedReconnectActionAttemptResult::Released => {
+                    AttachedReconnectReleaseAttemptResult::Released
+                }
+                AttachedReconnectActionAttemptResult::Blocked(blocked) => {
+                    AttachedReconnectReleaseAttemptResult::Blocked(blocked)
+                }
+                other => unreachable!(
+                    "release attached reconnect action returned incompatible result: {:?}",
+                    other
+                ),
+            },
+        )
+    }
+
+    pub async fn attempt_attached_reconnect_action(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+        action: AttachedReconnectAction,
+    ) -> Result<AttachedReconnectActionAttemptResult> {
         let inspection = self
             .inspect_attached_reconnect_handle(attached_handle)
             .await?;
         Ok(match inspection {
-            AttachedReconnectHandleInspection::CurrentOwner(current_handle) => {
-                #[cfg(test)]
-                run_attached_reconnect_release_attempt_test_hook(self, &current_handle);
-                let released = self.release_attach_reconnect_claim(&current_handle.claim);
-                if released {
-                    AttachedReconnectReleaseAttemptResult::Released
-                } else {
-                    AttachedReconnectReleaseAttemptResult::Blocked(
-                        self.inspect_attached_reconnect_handle(&current_handle)
+            AttachedReconnectHandleInspection::CurrentOwner(current_handle) => match action {
+                AttachedReconnectAction::Interrupt { reason } => {
+                    AttachedReconnectActionAttemptResult::Interrupted(
+                        self.interrupt_attached_reconnect_session(&current_handle, reason)
                             .await?,
                     )
                 }
-            }
-            blocked => AttachedReconnectReleaseAttemptResult::Blocked(blocked),
+                AttachedReconnectAction::DeferredCancel { reason } => {
+                    self.cancel_attached_reconnect_after_current_turn(&current_handle, reason)?;
+                    AttachedReconnectActionAttemptResult::Queued
+                }
+                AttachedReconnectAction::Release => {
+                    #[cfg(test)]
+                    run_attached_reconnect_release_attempt_test_hook(self, &current_handle);
+                    let released = self.release_attach_reconnect_claim(&current_handle.claim);
+                    if released {
+                        AttachedReconnectActionAttemptResult::Released
+                    } else {
+                        AttachedReconnectActionAttemptResult::Blocked(
+                            self.inspect_attached_reconnect_handle(&current_handle)
+                                .await?,
+                        )
+                    }
+                }
+            },
+            blocked => AttachedReconnectActionAttemptResult::Blocked(blocked),
         })
     }
 
@@ -16034,6 +16106,337 @@ mod tests {
                 }),
             )
         );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_action_attempt_matches_existing_success_paths() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            Arc::new(runtime_for(&dir).with_planner_router(Arc::new(PostTurnToolStopRouter)));
+
+        let interrupt_action_session_id = SessionId::new();
+        let interrupt_action_task_id = TaskId::new();
+        runtime.register_live_session(&interrupt_action_session_id, &interrupt_action_task_id);
+        let interrupt_action = runtime
+            .attach_reconnect_session(&interrupt_action_session_id)
+            .await
+            .expect("attach interrupt action owner");
+        let AttachReconnectAttemptResult::Attached(interrupt_action_handle) = interrupt_action
+        else {
+            panic!("expected interrupt action owner");
+        };
+
+        let interrupt_wrapper_session_id = SessionId::new();
+        let interrupt_wrapper_task_id = TaskId::new();
+        runtime.register_live_session(&interrupt_wrapper_session_id, &interrupt_wrapper_task_id);
+        let interrupt_wrapper = runtime
+            .attach_reconnect_session(&interrupt_wrapper_session_id)
+            .await
+            .expect("attach interrupt wrapper owner");
+        let AttachReconnectAttemptResult::Attached(interrupt_wrapper_handle) = interrupt_wrapper
+        else {
+            panic!("expected interrupt wrapper owner");
+        };
+
+        let interrupt_action_result = runtime
+            .attempt_attached_reconnect_action(
+                &interrupt_action_handle,
+                AttachedReconnectAction::Interrupt {
+                    reason: "unified interrupt".to_string(),
+                },
+            )
+            .await
+            .expect("attempt unified interrupt");
+        let AttachedReconnectActionAttemptResult::Interrupted(interrupt_action_cancelled) =
+            interrupt_action_result
+        else {
+            panic!("expected unified interrupt success");
+        };
+        let interrupt_wrapper_result = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &interrupt_wrapper_handle,
+                "wrapped interrupt".to_string(),
+            )
+            .await
+            .expect("attempt wrapped interrupt");
+        let AttachedReconnectInterruptAttemptResult::Interrupted(interrupt_wrapper_cancelled) =
+            interrupt_wrapper_result
+        else {
+            panic!("expected wrapped interrupt success");
+        };
+        assert_eq!(interrupt_action_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(interrupt_wrapper_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(
+            interrupt_action_cancelled.final_output,
+            "session cancelled: unified interrupt"
+        );
+        assert_eq!(
+            interrupt_wrapper_cancelled.final_output,
+            "session cancelled: wrapped interrupt"
+        );
+
+        let deferred_action_session_id = SessionId("unified-attached-deferred-action".to_string());
+        let deferred_action_started = runtime
+            .start_task_live_with_session_id(
+                deferred_action_session_id.clone(),
+                "shell:printf 'action initial\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start deferred action task");
+        let deferred_action = runtime
+            .attach_reconnect_session(&deferred_action_session_id)
+            .await
+            .expect("attach deferred action owner");
+        let AttachReconnectAttemptResult::Attached(deferred_action_handle) = deferred_action else {
+            panic!("expected deferred action owner");
+        };
+
+        let deferred_wrapper_session_id = SessionId("wrapped-attached-deferred-action".to_string());
+        let deferred_wrapper_started = runtime
+            .start_task_live_with_session_id(
+                deferred_wrapper_session_id.clone(),
+                "shell:printf 'wrapper initial\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start deferred wrapper task");
+        let deferred_wrapper = runtime
+            .attach_reconnect_session(&deferred_wrapper_session_id)
+            .await
+            .expect("attach deferred wrapper owner");
+        let AttachReconnectAttemptResult::Attached(deferred_wrapper_handle) = deferred_wrapper
+        else {
+            panic!("expected deferred wrapper owner");
+        };
+
+        for started_session_id in [&deferred_action_session_id, &deferred_wrapper_session_id] {
+            let mut observed_started = false;
+            for _ in 0..50 {
+                let resumed = runtime
+                    .resume_session(started_session_id)
+                    .await
+                    .expect("resume live session");
+                observed_started = resumed.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        ExecutionEvent::ToolCallStdoutChunk { chunk, .. }
+                            if chunk.ends_with("initial\n")
+                    )
+                });
+                if observed_started {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(observed_started, "live session should become observable");
+        }
+
+        let deferred_action_attempt = runtime
+            .attempt_attached_reconnect_action(
+                &deferred_action_handle,
+                AttachedReconnectAction::DeferredCancel {
+                    reason: "unified deferred cancel".to_string(),
+                },
+            )
+            .await
+            .expect("attempt unified deferred cancel");
+        let AttachedReconnectActionAttemptResult::Queued = deferred_action_attempt else {
+            panic!("expected unified deferred cancel queue result");
+        };
+        assert_eq!(
+            runtime
+                .attempt_cancel_attached_reconnect_after_current_turn(
+                    &deferred_wrapper_handle,
+                    "wrapped deferred cancel".to_string(),
+                )
+                .await
+                .expect("attempt wrapped deferred cancel"),
+            AttachedReconnectDeferredCancelAttemptResult::Queued
+        );
+
+        let deferred_action_finished = deferred_action_started
+            .completion
+            .await
+            .expect("join deferred action")
+            .expect("deferred action result");
+        let deferred_wrapper_finished = deferred_wrapper_started
+            .completion
+            .await
+            .expect("join deferred wrapper")
+            .expect("deferred wrapper result");
+        assert_eq!(deferred_action_finished.state, ExecutionState::Cancelled);
+        assert_eq!(deferred_wrapper_finished.state, ExecutionState::Cancelled);
+        assert_eq!(
+            deferred_action_finished.final_output,
+            "session cancelled: unified deferred cancel"
+        );
+        assert_eq!(
+            deferred_wrapper_finished.final_output,
+            "session cancelled: wrapped deferred cancel"
+        );
+
+        let release_action_session_id = SessionId::new();
+        let release_action_task_id = TaskId::new();
+        let release_action_lease =
+            runtime.register_live_session(&release_action_session_id, &release_action_task_id);
+        let release_action = runtime
+            .attach_reconnect_session(&release_action_session_id)
+            .await
+            .expect("attach release action owner");
+        let AttachReconnectAttemptResult::Attached(release_action_handle) = release_action else {
+            panic!("expected release action owner");
+        };
+
+        let release_wrapper_session_id = SessionId::new();
+        let release_wrapper_task_id = TaskId::new();
+        let release_wrapper_lease =
+            runtime.register_live_session(&release_wrapper_session_id, &release_wrapper_task_id);
+        let release_wrapper = runtime
+            .attach_reconnect_session(&release_wrapper_session_id)
+            .await
+            .expect("attach release wrapper owner");
+        let AttachReconnectAttemptResult::Attached(release_wrapper_handle) = release_wrapper else {
+            panic!("expected release wrapper owner");
+        };
+
+        let release_action_attempt = runtime
+            .attempt_attached_reconnect_action(
+                &release_action_handle,
+                AttachedReconnectAction::Release,
+            )
+            .await
+            .expect("attempt unified release");
+        let AttachedReconnectActionAttemptResult::Released = release_action_attempt else {
+            panic!("expected unified release result");
+        };
+        assert_eq!(
+            runtime
+                .attempt_release_attached_reconnect_handle(&release_wrapper_handle)
+                .await
+                .expect("attempt wrapped release"),
+            AttachedReconnectReleaseAttemptResult::Released
+        );
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&release_action_handle)
+                .await
+                .expect("inspect unified release handle"),
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id: release_action_session_id,
+                task_id: release_action_task_id,
+                generation: release_action_lease.generation,
+            })
+        );
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&release_wrapper_handle)
+                .await
+                .expect("inspect wrapped release handle"),
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id: release_wrapper_session_id,
+                task_id: release_wrapper_task_id,
+                generation: release_wrapper_lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_action_attempt_matches_existing_blocked_results() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let released_session_id = SessionId::new();
+        let released_task_id = TaskId::new();
+        let released_lease = runtime.register_live_session(&released_session_id, &released_task_id);
+        let released = runtime
+            .attach_reconnect_session(&released_session_id)
+            .await
+            .expect("attach released");
+        let AttachReconnectAttemptResult::Attached(released_handle) = released else {
+            panic!("expected released reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&released_handle.claim));
+        let released_blocked = AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+            session_id: released_session_id,
+            task_id: released_task_id,
+            generation: released_lease.generation,
+        });
+        let unified_interrupt = runtime
+            .attempt_attached_reconnect_action(
+                &released_handle,
+                AttachedReconnectAction::Interrupt {
+                    reason: "released unified interrupt".to_string(),
+                },
+            )
+            .await
+            .expect("attempt unified released interrupt");
+        let AttachedReconnectActionAttemptResult::Blocked(unified_interrupt) = unified_interrupt
+        else {
+            panic!("expected unified interrupt blocked result");
+        };
+        assert_eq!(unified_interrupt, released_blocked);
+
+        let wrapped_interrupt = runtime
+            .attempt_interrupt_attached_reconnect_session(
+                &released_handle,
+                "released wrapped interrupt".to_string(),
+            )
+            .await
+            .expect("attempt wrapped released interrupt");
+        let AttachedReconnectInterruptAttemptResult::Blocked(wrapped_interrupt) = wrapped_interrupt
+        else {
+            panic!("expected wrapped interrupt blocked result");
+        };
+        assert_eq!(wrapped_interrupt, released_blocked);
+
+        let unified_deferred = runtime
+            .attempt_attached_reconnect_action(
+                &released_handle,
+                AttachedReconnectAction::DeferredCancel {
+                    reason: "released unified deferred".to_string(),
+                },
+            )
+            .await
+            .expect("attempt unified released deferred");
+        let AttachedReconnectActionAttemptResult::Blocked(unified_deferred) = unified_deferred
+        else {
+            panic!("expected unified deferred blocked result");
+        };
+        assert_eq!(unified_deferred, released_blocked);
+
+        let wrapped_deferred = runtime
+            .attempt_cancel_attached_reconnect_after_current_turn(
+                &released_handle,
+                "released wrapped deferred".to_string(),
+            )
+            .await
+            .expect("attempt wrapped released deferred");
+        let AttachedReconnectDeferredCancelAttemptResult::Blocked(wrapped_deferred) =
+            wrapped_deferred
+        else {
+            panic!("expected wrapped deferred blocked result");
+        };
+        assert_eq!(wrapped_deferred, released_blocked);
+
+        let unified_release = runtime
+            .attempt_attached_reconnect_action(&released_handle, AttachedReconnectAction::Release)
+            .await
+            .expect("attempt unified released release");
+        let AttachedReconnectActionAttemptResult::Blocked(unified_release) = unified_release else {
+            panic!("expected unified release blocked result");
+        };
+        assert_eq!(unified_release, released_blocked);
+
+        let wrapped_release = runtime
+            .attempt_release_attached_reconnect_handle(&released_handle)
+            .await
+            .expect("attempt wrapped released release");
+        let AttachedReconnectReleaseAttemptResult::Blocked(wrapped_release) = wrapped_release
+        else {
+            panic!("expected wrapped release blocked result");
+        };
+        assert_eq!(wrapped_release, released_blocked);
     }
 
     #[tokio::test]
