@@ -630,6 +630,7 @@ cargo fmt --check
 - [x] review fix follow-up：shared turn boundary 先抽取当前 generation 的 deferred command batch，再持久化 `TurnCompleted`；这样晚到但仍赶在 boundary capture 前入队的 deferred cancel 仍会阻止 follow-up，而 capture 之后的新命令则留给下一次 boundary，并补 race 回归测试直接锁住这个窗口。
 - [x] review fix follow-up：same-generation deferred live cancel 改成显式幂等。runtime 现在为每个 live generation 记录一个 pending deferred cancel 标记；只要该 generation 已经有待处理 cancel，后续 `cancel_after_current_turn(...)` 就在 admission path 直接 coalesce 成成功 no-op，不再在 boundary 前重复入队，也不会在 boundary capture / drain 窗口里因为 live state 已标记 cancelled 而返回假错误。旧 generation 标记继续按 generation 隔离，不会阻塞新 generation。
 - [x] 在不改变 queue ownership 的前提下，为 `AttachedReconnectHandle` 增加 claim-aware deferred cancel API：enqueue 前先验证当前 reconnect ownership，再复用现有 generation-scoped deferred cancel queue 和 built-in `cancel-session` drain path。released / stale / same-generation reclaimed claim 必须在 admission 时失败且不留下 orphaned queue；attached-handle defer 与裸 `LiveSessionHandle` defer 继续按 generation 维度 coalesce。
+- [x] 为 `AttachedReconnectHandle` 增加 typed inspection API，让 same-process caller 在 mutation 前就能区分 `CurrentOwner / Released / Reclaimed / StaleLiveGeneration`，以及当前 session 已经落到 `Terminalizing / Cancelled / Completed / Failed / TimedOut / Missing` 哪个 boundary，而不是只能从 mutator error string 反推状态。实现继续只复用现有 live registry、reconnect ownership registry 和 session-control boundary 观察，不扩 queue / bridge 语义。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：

@@ -163,6 +163,21 @@ pub enum ClaimAwareReconnectAdmissionInspection {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum AttachedReconnectHandleInspection {
+    CurrentOwner(AttachedReconnectHandle),
+    Released(LiveSessionHandle),
+    Reclaimed(ReconnectOwnershipConflict),
+    StaleLiveGeneration(LiveSessionHandle),
+    WaitingForApproval(PendingToolApprovalHandle),
+    Terminalizing(LiveSessionHandle),
+    Cancelled(CancelledSessionBoundary),
+    Completed(PersistedTerminalSessionBoundary),
+    Failed(PersistedTerminalSessionBoundary),
+    TimedOut(PersistedTerminalSessionBoundary),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ControlRequestInspectionMatrix {
     pub request: Option<ControlRequestRecord>,
     pub boundary: ControlRequestBoundaryMatrix,
@@ -1524,6 +1539,17 @@ impl AgentRuntime {
                 task_id: claim.task_id.clone(),
                 generation: claim.generation,
             })
+    }
+
+    fn current_reconnect_ownership_state(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<ReconnectOwnershipState> {
+        self.reconnect_ownership
+            .lock()
+            .expect("reconnect ownership registry")
+            .get(session_id)
+            .cloned()
     }
 
     fn clear_reconnect_ownership_for_generation(&self, session_id: &SessionId, generation: u64) {
@@ -7481,6 +7507,66 @@ impl AgentRuntime {
         Ok(self.claim_aware_reconnect_admission_from_boundary(
             self.inspect_session_control_boundary(session_id).await?,
         ))
+    }
+
+    pub async fn inspect_attached_reconnect_handle(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+    ) -> Result<AttachedReconnectHandleInspection> {
+        let boundary = self
+            .inspect_session_control_boundary(&attached_handle.live.session_id)
+            .await?;
+        Ok(match boundary {
+            SessionControlBoundaryInspection::Attached(current_live) => {
+                if current_live.generation != attached_handle.live.generation
+                    || current_live.task_id != attached_handle.live.task_id
+                {
+                    AttachedReconnectHandleInspection::StaleLiveGeneration(current_live)
+                } else {
+                    match self.current_reconnect_ownership_state(&attached_handle.live.session_id) {
+                        Some(current_claim)
+                            if current_claim.generation == attached_handle.claim.generation
+                                && current_claim.task_id == attached_handle.live.task_id
+                                && current_claim.claim_id == attached_handle.claim.claim_id =>
+                        {
+                            AttachedReconnectHandleInspection::CurrentOwner(attached_handle.clone())
+                        }
+                        Some(current_claim)
+                            if current_claim.generation == current_live.generation
+                                && current_claim.task_id == current_live.task_id =>
+                        {
+                            AttachedReconnectHandleInspection::Reclaimed(
+                                ReconnectOwnershipConflict {
+                                    session_id: current_live.session_id.clone(),
+                                    task_id: current_live.task_id.clone(),
+                                    generation: current_live.generation,
+                                },
+                            )
+                        }
+                        _ => AttachedReconnectHandleInspection::Released(current_live),
+                    }
+                }
+            }
+            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+                AttachedReconnectHandleInspection::WaitingForApproval(handle)
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                AttachedReconnectHandleInspection::Cancelled(boundary)
+            }
+            SessionControlBoundaryInspection::Terminalizing(handle) => {
+                AttachedReconnectHandleInspection::Terminalizing(handle)
+            }
+            SessionControlBoundaryInspection::Completed(boundary) => {
+                AttachedReconnectHandleInspection::Completed(boundary)
+            }
+            SessionControlBoundaryInspection::Failed(boundary) => {
+                AttachedReconnectHandleInspection::Failed(boundary)
+            }
+            SessionControlBoundaryInspection::TimedOut(boundary) => {
+                AttachedReconnectHandleInspection::TimedOut(boundary)
+            }
+            SessionControlBoundaryInspection::Missing => AttachedReconnectHandleInspection::Missing,
+        })
     }
 
     pub async fn attach_reconnect_session(
@@ -14471,6 +14557,212 @@ mod tests {
                 task_id,
                 generation: lease.generation,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_handle_reports_current_owner() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&attached)
+                .await
+                .expect("inspect attached reconnect handle"),
+            AttachedReconnectHandleInspection::CurrentOwner(AttachedReconnectHandle {
+                live: LiveSessionHandle {
+                    session_id,
+                    task_id,
+                    generation: lease.generation,
+                },
+                claim: attached.claim.clone(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_handle_reports_released_claim() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&attached.claim));
+
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&attached)
+                .await
+                .expect("inspect attached reconnect handle"),
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_handle_reports_reclaimed_same_generation_claim() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_handle.claim));
+
+        let second = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("second attach");
+        let AttachReconnectAttemptResult::Attached(second_handle) = second else {
+            panic!("expected second reconnect owner");
+        };
+
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&first_handle)
+                .await
+                .expect("inspect stale attached reconnect handle"),
+            AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&second_handle)
+                .await
+                .expect("inspect current attached reconnect handle"),
+            AttachedReconnectHandleInspection::CurrentOwner(second_handle)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_handle_reports_stale_live_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first reconnect owner");
+        };
+
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&first_handle)
+                .await
+                .expect("inspect stale live generation"),
+            AttachedReconnectHandleInspection::StaleLiveGeneration(LiveSessionHandle {
+                session_id,
+                task_id: second_task_id,
+                generation: second_lease.generation,
+            })
+        );
+        assert_eq!(first_handle.live.generation, first_lease.generation);
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_handle_reports_terminalizing_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+        runtime.mark_live_session_terminalizing(&session_id, lease);
+
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&attached)
+                .await
+                .expect("inspect terminalizing attached reconnect handle"),
+            AttachedReconnectHandleInspection::Terminalizing(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_handle_reports_cancelled_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        let cancelled = runtime
+            .cancel_session(session_id.clone(), "attached handle cancelled".to_string())
+            .await
+            .expect("cancel session");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_handle(&attached)
+                .await
+                .expect("inspect cancelled attached reconnect handle"),
+            AttachedReconnectHandleInspection::Cancelled(CancelledSessionBoundary {
+                session_id,
+                task_id,
+                live_generation: Some(lease.generation),
+                final_output: Some("session cancelled: attached handle cancelled".to_string()),
+            })
         );
     }
 
