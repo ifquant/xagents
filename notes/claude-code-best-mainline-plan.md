@@ -625,6 +625,7 @@ cargo fmt --check
 - [x] review fix follow-up：post-turn 派发 `cancel-session` 时，cancelled snapshot 继承刚完成 turn 的 in-memory bookkeeping，保留 fresh `turns_completed` / `last_compaction_seq`，并补回归测试直接锁住这两个字段。
 - [x] 在现有 `post_turn -> RuntimeCommand` 竖切片上补最小 runtime-only per-session command queue：当前 session 的 built-in `cancel-session` 先入队，再在共享 turn boundary drain，并确保发生在任何 queued follow-up turn 被消费之前；未使用队列时保持 no-op。
 - [x] review fix：post-turn command queue 改为按 live generation 隔离 ownership；旧 generation 的 queued command 不会泄漏到新 generation，也不会被错误 generation 的 cleanup 一起清掉。
+- [x] 在现有 generation-scoped post-turn command queue 上补一个 runtime-only deferred live cancel API：第二个 same-process runtime caller 可以拿 `LiveSessionHandle` 为当前 generation 排队 built-in `cancel-session`，并在下一 shared turn boundary 复用同一 queue + drain path 做 graceful cancel；stale handle 不得给新 generation 排队。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
