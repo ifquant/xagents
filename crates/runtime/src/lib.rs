@@ -1,8 +1,8 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -1044,6 +1044,7 @@ pub struct AgentRuntime {
     live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
     reconnect_ownership: Arc<Mutex<HashMap<SessionId, ReconnectOwnershipState>>>,
     session_command_queues: Arc<Mutex<HashMap<SessionCommandQueueKey, VecDeque<RuntimeCommand>>>>,
+    pending_deferred_live_cancels: Arc<Mutex<HashSet<SessionCommandQueueKey>>>,
     command_registry: RuntimeCommandRegistry,
     next_live_session_generation: AtomicU64,
     next_reconnect_claim_id: AtomicU64,
@@ -1192,6 +1193,7 @@ impl AgentRuntime {
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             reconnect_ownership: Arc::new(Mutex::new(HashMap::new())),
             session_command_queues: Arc::new(Mutex::new(HashMap::new())),
+            pending_deferred_live_cancels: Arc::new(Mutex::new(HashSet::new())),
             command_registry: RuntimeCommandRegistry::with_builtins(),
             next_live_session_generation: AtomicU64::new(1),
             next_reconnect_claim_id: AtomicU64::new(1),
@@ -1652,12 +1654,6 @@ impl AgentRuntime {
                 live_handle.session_id.0
             );
         }
-        if current_live.cancelled || current_live.terminalizing {
-            bail!(
-                "cannot queue deferred cancel while session `{}` is not attachable",
-                live_handle.session_id.0
-            );
-        }
         Ok(LiveSessionLease {
             generation: live_handle.generation,
         })
@@ -1683,6 +1679,25 @@ impl AgentRuntime {
             &mut live_sessions,
         );
         let lease = Self::deferred_live_session_command_lease(live_handle, &live_sessions)?;
+        let queue_key = Self::session_command_queue_key(&live_handle.session_id, lease);
+        let mut pending_deferred_live_cancels = self
+            .pending_deferred_live_cancels
+            .lock()
+            .expect("pending deferred live cancels");
+        if pending_deferred_live_cancels.contains(&queue_key) {
+            return Ok(());
+        }
+        let current_live = live_sessions
+            .get(&live_handle.session_id)
+            .expect("validated live session should remain present");
+        if current_live.cancelled || current_live.terminalizing {
+            bail!(
+                "cannot queue deferred cancel while session `{}` is not attachable",
+                live_handle.session_id.0
+            );
+        }
+        pending_deferred_live_cancels.insert(queue_key);
+        drop(pending_deferred_live_cancels);
         self.enqueue_live_session_command(&live_handle.session_id, lease, command);
         Ok(())
     }
@@ -1886,6 +1901,10 @@ impl AgentRuntime {
         };
         if should_remove {
             queues.remove(&key);
+            self.pending_deferred_live_cancels
+                .lock()
+                .expect("pending deferred live cancels")
+                .remove(&key);
         }
         command
     }
@@ -1894,6 +1913,10 @@ impl AgentRuntime {
         self.session_command_queues
             .lock()
             .expect("session command queues")
+            .remove(&Self::session_command_queue_key(session_id, lease));
+        self.pending_deferred_live_cancels
+            .lock()
+            .expect("pending deferred live cancels")
             .remove(&Self::session_command_queue_key(session_id, lease));
     }
 
@@ -19934,6 +19957,144 @@ mod tests {
     }
 
     #[test]
+    fn deferred_live_cancel_coalesces_same_generation_requests_before_boundary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("deferred-live-cancel-coalesce-before-boundary".to_string());
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        let live_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id,
+            generation: lease.generation,
+        };
+
+        let first_reason = "first deferred cancel";
+        let second_reason = "second deferred cancel";
+        runtime
+            .cancel_after_current_turn(&live_handle, first_reason.to_string())
+            .expect("queue first deferred live cancel");
+        runtime
+            .cancel_after_current_turn(&live_handle, second_reason.to_string())
+            .expect("coalesce second deferred live cancel");
+
+        let queued = runtime
+            .session_command_queues
+            .lock()
+            .expect("session command queues");
+        let queue = queued
+            .get(&AgentRuntime::session_command_queue_key(&session_id, lease))
+            .expect("generation queue should exist");
+        assert_eq!(
+            queue.len(),
+            1,
+            "same-generation deferred cancels should coalesce into one queued command"
+        );
+        let Some(RuntimeCommand::CancelSession(command)) = queue.front() else {
+            panic!("expected queued deferred cancel command");
+        };
+        assert_eq!(command.reason, first_reason);
+
+        drop(queued);
+        runtime.unregister_live_session(&session_id, lease);
+    }
+
+    #[tokio::test]
+    async fn deferred_live_cancel_same_generation_duplicates_preserve_single_resolution_summary() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            Arc::new(runtime_for(&dir).with_planner_router(Arc::new(PostTurnToolStopRouter)));
+        let session_id = SessionId("deferred-live-cancel-single-resolution-summary".to_string());
+
+        let started = runtime
+            .start_task_live_with_session_id(
+                session_id.clone(),
+                "shell:printf 'initial tool\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+
+        let mut observed_started = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume while live session is running");
+            observed_started = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "initial tool\n"
+                )
+            });
+            if observed_started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed_started,
+            "deferred-cancel live run should become observable"
+        );
+
+        let first_reason = "first deferred cancel";
+        let second_reason = "second deferred cancel";
+        runtime
+            .cancel_after_current_turn(&started.live, first_reason.to_string())
+            .expect("queue first deferred live cancel");
+        runtime
+            .cancel_after_current_turn(&started.live, second_reason.to_string())
+            .expect("coalesce second deferred live cancel");
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+        assert_eq!(
+            finished.final_output,
+            format!("session cancelled: {first_reason}")
+        );
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    ExecutionEvent::SessionCancelled { reason }
+                        if reason == first_reason || reason == second_reason
+                ))
+                .count(),
+            1
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason } if reason == first_reason
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason } if reason == second_reason
+        )));
+        let control_request = runtime
+            .inspect_control_request(&session_id)
+            .await
+            .expect("inspect control request")
+            .expect("cancel control request");
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Cancelled {
+                reason: Some(first_reason.to_string()),
+            })
+        );
+        assert!(
+            runtime
+                .session_command_queues
+                .lock()
+                .expect("session command queues")
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn stale_live_handle_cannot_queue_deferred_cancel_for_newer_generation() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -19982,6 +20143,49 @@ mod tests {
             panic!("expected current generation deferred cancel command");
         };
         assert_eq!(command.reason, "current deferred cancel");
+        runtime.unregister_live_session(&session_id, second_lease);
+    }
+
+    #[test]
+    fn older_generation_pending_deferred_cancel_does_not_block_new_generation_enqueue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("deferred-live-cancel-generation-isolation".to_string());
+        let first_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+        let first_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: first_task_id,
+            generation: first_lease.generation,
+        };
+        runtime
+            .cancel_after_current_turn(&first_handle, "older generation command".to_string())
+            .expect("queue older generation deferred cancel");
+
+        let second_task_id = TaskId::new();
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+        let second_handle = LiveSessionHandle {
+            session_id: session_id.clone(),
+            task_id: second_task_id,
+            generation: second_lease.generation,
+        };
+        runtime
+            .cancel_after_current_turn(&second_handle, "newer generation command".to_string())
+            .expect("queue newer generation deferred cancel");
+
+        let Some(RuntimeCommand::CancelSession(newer_command)) =
+            runtime.pop_next_live_session_command(&session_id, second_lease)
+        else {
+            panic!("expected current generation deferred cancel");
+        };
+        assert_eq!(newer_command.reason, "newer generation command");
+        let Some(RuntimeCommand::CancelSession(older_command)) =
+            runtime.pop_next_live_session_command(&session_id, first_lease)
+        else {
+            panic!("expected older generation deferred cancel");
+        };
+        assert_eq!(older_command.reason, "older generation command");
+
         runtime.unregister_live_session(&session_id, second_lease);
     }
 
@@ -20048,7 +20252,7 @@ mod tests {
             .expect("start live task");
 
         let mut observed_started = false;
-        for _ in 0..20 {
+        for _ in 0..100 {
             let resumed = runtime
                 .resume_session(&session_id)
                 .await
@@ -20110,7 +20314,7 @@ mod tests {
             .expect("start live task");
 
         let mut observed_started = false;
-        for _ in 0..20 {
+        for _ in 0..100 {
             let resumed = runtime
                 .resume_session(&session_id)
                 .await
@@ -20189,6 +20393,137 @@ mod tests {
                 if call.tool_name == "shell"
                     && call.arguments.to_string().contains("follow-up tool")
         )));
+    }
+
+    #[tokio::test]
+    async fn deferred_live_cancel_arriving_during_boundary_coalesces_without_residue() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            Arc::new(runtime_for(&dir).with_planner_router(Arc::new(PostTurnToolStopRouter)));
+        let session_id = SessionId("deferred-live-cancel-late-boundary-coalesce".to_string());
+
+        let started = runtime
+            .start_task_live_with_session_id(
+                session_id.clone(),
+                "shell:printf 'initial tool\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+
+        let mut observed_started = false;
+        for _ in 0..20 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume while deferred live session is running");
+            observed_started = resumed.events.iter().any(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "initial tool\n"
+                )
+            });
+            if observed_started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed_started,
+            "deferred live session should become observable"
+        );
+
+        let first_reason = "first late deferred live cancel";
+        let second_reason = "second late deferred live cancel";
+        runtime
+            .cancel_after_current_turn(&started.live, first_reason.to_string())
+            .expect("queue first deferred cancel");
+
+        let (observed_cancel_resolution, release_cancel_resolution) =
+            install_session_cancel_resolution_test_hook(session_id.clone());
+        let runtime_for_enqueue = runtime.clone();
+        let live_handle = started.live.clone();
+        let completion = started.completion;
+        let finish_task = tokio::spawn(async move { completion.await.expect("join") });
+
+        observed_cancel_resolution.notified().await;
+        runtime_for_enqueue
+            .cancel_after_current_turn(&live_handle, second_reason.to_string())
+            .expect("coalesce second deferred cancel during boundary drain");
+        assert!(
+            runtime
+                .session_command_queues
+                .lock()
+                .expect("session command queues")
+                .get(&AgentRuntime::session_command_queue_key(
+                    &session_id,
+                    LiveSessionLease {
+                        generation: started.live.generation,
+                    },
+                ))
+                .is_none(),
+            "coalesced late deferred cancel should not leave a second queued command"
+        );
+        release_cancel_resolution.notify_waiters();
+
+        let finished = finish_task.await.expect("finish task").expect("run result");
+        clear_session_cancel_resolution_test_hook(&session_id);
+
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+        assert_eq!(
+            finished.final_output,
+            format!("session cancelled: {first_reason}")
+        );
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    ExecutionEvent::SessionCancelled { reason }
+                        if reason == first_reason || reason == second_reason
+                ))
+                .count(),
+            1
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason } if reason == first_reason
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason } if reason == second_reason
+        )));
+        let control_request = runtime
+            .inspect_control_request(&session_id)
+            .await
+            .expect("inspect control request")
+            .expect("cancel control request");
+        assert_eq!(
+            control_request.summary,
+            Some(ControlRequestResolutionSummary::Cancelled {
+                reason: Some(first_reason.to_string()),
+            })
+        );
+        assert!(
+            runtime
+                .session_command_queues
+                .lock()
+                .expect("session command queues")
+                .is_empty()
+        );
+        assert!(
+            runtime
+                .pop_next_live_session_command(
+                    &session_id,
+                    LiveSessionLease {
+                        generation: started.live.generation,
+                    },
+                )
+                .is_none()
+        );
     }
 
     #[test]
