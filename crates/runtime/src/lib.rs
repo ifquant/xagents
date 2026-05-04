@@ -1043,7 +1043,7 @@ pub struct AgentRuntime {
     session_cancel_resolution_locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
     reconnect_ownership: Arc<Mutex<HashMap<SessionId, ReconnectOwnershipState>>>,
-    session_command_queues: Arc<Mutex<HashMap<SessionId, VecDeque<RuntimeCommand>>>>,
+    session_command_queues: Arc<Mutex<HashMap<SessionCommandQueueKey, VecDeque<RuntimeCommand>>>>,
     command_registry: RuntimeCommandRegistry,
     next_live_session_generation: AtomicU64,
     next_reconnect_claim_id: AtomicU64,
@@ -1081,6 +1081,12 @@ struct LiveSessionState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LiveSessionLease {
+    generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SessionCommandQueueKey {
+    session_id: SessionId,
     generation: u64,
 }
 
@@ -1381,7 +1387,7 @@ impl AgentRuntime {
         {
             live_sessions.remove(session_id);
             self.clear_reconnect_ownership_for_generation(session_id, lease.generation);
-            self.clear_session_command_queue(session_id);
+            self.clear_live_session_command_queue(session_id, lease);
         }
     }
 
@@ -1746,22 +1752,42 @@ impl AgentRuntime {
         }
     }
 
-    fn enqueue_session_command(&self, session_id: &SessionId, command: RuntimeCommand) {
+    fn session_command_queue_key(
+        session_id: &SessionId,
+        lease: LiveSessionLease,
+    ) -> SessionCommandQueueKey {
+        SessionCommandQueueKey {
+            session_id: session_id.clone(),
+            generation: lease.generation,
+        }
+    }
+
+    fn enqueue_live_session_command(
+        &self,
+        session_id: &SessionId,
+        lease: LiveSessionLease,
+        command: RuntimeCommand,
+    ) {
         self.session_command_queues
             .lock()
             .expect("session command queues")
-            .entry(session_id.clone())
+            .entry(Self::session_command_queue_key(session_id, lease))
             .or_default()
             .push_back(command);
     }
 
-    fn pop_next_session_command(&self, session_id: &SessionId) -> Option<RuntimeCommand> {
+    fn pop_next_live_session_command(
+        &self,
+        session_id: &SessionId,
+        lease: LiveSessionLease,
+    ) -> Option<RuntimeCommand> {
         let mut queues = self
             .session_command_queues
             .lock()
             .expect("session command queues");
+        let key = Self::session_command_queue_key(session_id, lease);
         let mut should_remove = false;
-        let command = if let Some(queue) = queues.get_mut(session_id) {
+        let command = if let Some(queue) = queues.get_mut(&key) {
             let command = queue.pop_front();
             should_remove = queue.is_empty();
             command
@@ -1769,16 +1795,16 @@ impl AgentRuntime {
             None
         };
         if should_remove {
-            queues.remove(session_id);
+            queues.remove(&key);
         }
         command
     }
 
-    fn clear_session_command_queue(&self, session_id: &SessionId) {
+    fn clear_live_session_command_queue(&self, session_id: &SessionId, lease: LiveSessionLease) {
         self.session_command_queues
             .lock()
             .expect("session command queues")
-            .remove(session_id);
+            .remove(&Self::session_command_queue_key(session_id, lease));
     }
 
     fn apply_post_turn_failure(final_output: &mut String, message: String) {
@@ -1792,18 +1818,19 @@ impl AgentRuntime {
     async fn drain_session_command_queue(
         &self,
         session_id: &SessionId,
+        live_session_lease: LiveSessionLease,
         last_state: &mut ExecutionState,
         final_output: &mut String,
         session_bookkeeping: SessionBookkeeping,
     ) -> ResolvedPostTurnOutcome {
-        while let Some(command) = self.pop_next_session_command(session_id) {
+        while let Some(command) = self.pop_next_live_session_command(session_id, live_session_lease) {
             match self
                 .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
                 .await
             {
                 Ok(result) => match result.output {
                     RuntimeCommandOutput::CancelSession(output) => {
-                        self.clear_session_command_queue(session_id);
+                        self.clear_live_session_command_queue(session_id, live_session_lease);
                         *last_state = output.state.clone();
                         *final_output = output.final_output.clone();
                         return ResolvedPostTurnOutcome::Return(SessionHandle {
@@ -1815,7 +1842,7 @@ impl AgentRuntime {
                     }
                 },
                 Err(error) => {
-                    self.clear_session_command_queue(session_id);
+                    self.clear_live_session_command_queue(session_id, live_session_lease);
                     *last_state = ExecutionState::Failed;
                     Self::apply_post_turn_failure(
                         final_output,
@@ -1831,6 +1858,7 @@ impl AgentRuntime {
     async fn resolve_recorded_post_turn_outcome(
         &self,
         session_id: &SessionId,
+        live_session_lease: Option<LiveSessionLease>,
         recorded_outcome: RecordedPostTurnOutcome,
         last_state: &mut ExecutionState,
         final_output: &mut String,
@@ -1845,14 +1873,43 @@ impl AgentRuntime {
                 ResolvedPostTurnOutcome::Break
             }
             RecordedPostTurnOutcome::DispatchCommand(command) => {
-                self.enqueue_session_command(session_id, command);
-                ResolvedPostTurnOutcome::Continue
+                if let Some(live_session_lease) = live_session_lease {
+                    self.enqueue_live_session_command(session_id, live_session_lease, command);
+                    ResolvedPostTurnOutcome::Continue
+                } else {
+                    match self
+                        .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
+                        .await
+                    {
+                        Ok(result) => match result.output {
+                            RuntimeCommandOutput::CancelSession(output) => {
+                                *last_state = output.state.clone();
+                                *final_output = output.final_output.clone();
+                                ResolvedPostTurnOutcome::Return(SessionHandle {
+                                    session_id: output.session_id,
+                                    task_id: output.task_id,
+                                    final_output: output.final_output,
+                                    state: output.state,
+                                })
+                            }
+                        },
+                        Err(error) => {
+                            *last_state = ExecutionState::Failed;
+                            Self::apply_post_turn_failure(
+                                final_output,
+                                format!("post-turn command dispatch failed: {error}"),
+                            );
+                            ResolvedPostTurnOutcome::Break
+                        }
+                    }
+                }
             }
         };
         match resolved {
-            ResolvedPostTurnOutcome::Continue => {
+            ResolvedPostTurnOutcome::Continue if live_session_lease.is_some() => {
                 self.drain_session_command_queue(
                     session_id,
+                    live_session_lease.expect("checked above"),
                     last_state,
                     final_output,
                     session_bookkeeping,
@@ -5576,6 +5633,7 @@ impl AgentRuntime {
                     match self
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
+                            Some(live_session_lease),
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -5665,6 +5723,7 @@ impl AgentRuntime {
                     match self
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
+                            Some(live_session_lease),
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -5779,6 +5838,7 @@ impl AgentRuntime {
                     match self
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
+                            Some(live_session_lease),
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -5946,6 +6006,7 @@ impl AgentRuntime {
                 match self
                     .resolve_recorded_post_turn_outcome(
                         &session_id,
+                        Some(live_session_lease),
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
@@ -6422,6 +6483,7 @@ impl AgentRuntime {
                 match self
                     .resolve_recorded_post_turn_outcome(
                         &session_id,
+                        Some(live_session_lease),
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
@@ -6548,6 +6610,7 @@ impl AgentRuntime {
                     match self
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
+                            Some(live_session_lease),
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -6977,6 +7040,7 @@ impl AgentRuntime {
             match self
                 .resolve_recorded_post_turn_outcome(
                     &session_id,
+                    Some(live_session_lease),
                     post_turn_decision,
                     &mut last_state,
                     &mut final_output,
@@ -8078,6 +8142,7 @@ impl AgentRuntime {
         match self
             .resolve_recorded_post_turn_outcome(
                 &prepared.session_id,
+                None,
                 post_turn_outcome,
                 &mut final_state,
                 &mut final_output,
@@ -19301,8 +19366,7 @@ mod tests {
                 .session_command_queues
                 .lock()
                 .expect("session command queues")
-                .get(&handle.session_id)
-                .is_none()
+                .is_empty()
         );
 
         let resumed = runtime
@@ -19421,6 +19485,97 @@ mod tests {
                 .expect("session command queues")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn stale_generation_command_queue_does_not_leak_into_newer_generation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+
+        runtime.enqueue_live_session_command(
+            &session_id,
+            first_lease,
+            RuntimeCommand::cancel_session(
+                session_id.clone(),
+                "older generation command".to_string(),
+            ),
+        );
+
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+        runtime.enqueue_live_session_command(
+            &session_id,
+            second_lease,
+            RuntimeCommand::cancel_session(
+                session_id.clone(),
+                "newer generation command".to_string(),
+            ),
+        );
+
+        runtime.unregister_live_session(&session_id, first_lease);
+
+        let Some(RuntimeCommand::CancelSession(command)) = runtime
+            .pop_next_live_session_command(&session_id, second_lease)
+        else {
+            panic!("expected current live generation command");
+        };
+        assert_eq!(command.reason, "newer generation command");
+        let Some(RuntimeCommand::CancelSession(command)) = runtime
+            .pop_next_live_session_command(&session_id, first_lease)
+        else {
+            panic!("expected stale generation command to remain isolated");
+        };
+        assert_eq!(command.reason, "older generation command");
+
+        runtime.unregister_live_session(&session_id, second_lease);
+    }
+
+    #[test]
+    fn current_generation_command_queue_cleanup_keeps_older_generation_queue_isolated() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let first_task_id = TaskId::new();
+        let second_task_id = TaskId::new();
+        let first_lease = runtime.register_live_session(&session_id, &first_task_id);
+        let second_lease = runtime.register_live_session(&session_id, &second_task_id);
+
+        runtime.enqueue_live_session_command(
+            &session_id,
+            first_lease,
+            RuntimeCommand::cancel_session(
+                session_id.clone(),
+                "older generation command".to_string(),
+            ),
+        );
+        runtime.enqueue_live_session_command(
+            &session_id,
+            second_lease,
+            RuntimeCommand::cancel_session(
+                session_id.clone(),
+                "newer generation command".to_string(),
+            ),
+        );
+
+        runtime.unregister_live_session(&session_id, second_lease);
+
+        assert!(
+            runtime
+                .pop_next_live_session_command(&session_id, second_lease)
+                .is_none(),
+            "newer generation cleanup should clear only its own queue"
+        );
+        let Some(RuntimeCommand::CancelSession(command)) = runtime
+            .pop_next_live_session_command(&session_id, first_lease)
+        else {
+            panic!("expected older generation queue to survive newer cleanup");
+        };
+        assert_eq!(command.reason, "older generation command");
+
+        runtime.unregister_live_session(&session_id, first_lease);
     }
 
     #[tokio::test]
