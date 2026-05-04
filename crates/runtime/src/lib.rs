@@ -190,6 +190,21 @@ pub struct AttachedReconnectHandleInspectionMatrix {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum AttachedReconnectActionAvailability {
+    Available,
+    Blocked(AttachedReconnectHandleInspection),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachedReconnectActionAvailabilityInspection {
+    pub request: Option<ControlRequestRecord>,
+    pub boundary: AttachedReconnectHandleInspection,
+    pub interrupt: AttachedReconnectActionAvailability,
+    pub deferred_cancel: AttachedReconnectActionAvailability,
+    pub release: AttachedReconnectActionAvailability,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ControlRequestBoundaryMatrix {
     Attachable(LiveSessionHandle),
     OwnershipConflict(ReconnectOwnershipConflict),
@@ -7504,6 +7519,30 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn inspect_attached_reconnect_action_availability(
+        &self,
+        handle: &AttachedReconnectHandle,
+    ) -> Result<AttachedReconnectActionAvailabilityInspection> {
+        let observation = self
+            .observe_session_control(&handle.live.session_id)
+            .await?;
+        wait_for_matrix_observation_test_hook(&handle.live.session_id).await;
+        let request = Self::control_request_from_session_observation(
+            &handle.live.session_id,
+            &observation.record,
+            &observation.boundary,
+        );
+        let boundary =
+            Self::attached_reconnect_handle_inspection_from_observation(handle, &observation);
+        Ok(AttachedReconnectActionAvailabilityInspection {
+            request,
+            interrupt: Self::attached_reconnect_action_availability_from_boundary(&boundary),
+            deferred_cancel: Self::attached_reconnect_action_availability_from_boundary(&boundary),
+            release: Self::attached_reconnect_action_availability_from_boundary(&boundary),
+            boundary,
+        })
+    }
+
     pub async fn inspect_pending_tool_approval_handle_matrix(
         &self,
         handle: &PendingToolApprovalHandle,
@@ -8230,6 +8269,17 @@ impl AgentRuntime {
             ClaimAwareReconnectAdmissionInspection::Missing => {
                 ControlRequestBoundaryMatrix::Missing
             }
+        }
+    }
+
+    fn attached_reconnect_action_availability_from_boundary(
+        boundary: &AttachedReconnectHandleInspection,
+    ) -> AttachedReconnectActionAvailability {
+        match boundary {
+            AttachedReconnectHandleInspection::CurrentOwner(_) => {
+                AttachedReconnectActionAvailability::Available
+            }
+            blocked => AttachedReconnectActionAvailability::Blocked(blocked.clone()),
         }
     }
 
@@ -13710,6 +13760,386 @@ mod tests {
                 },
                 claim: attached.claim.clone(),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_action_availability_projects_current_owner_without_request()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+
+        let inspection = runtime
+            .inspect_attached_reconnect_action_availability(&attached)
+            .await
+            .expect("inspect attached reconnect action availability");
+        assert_eq!(inspection.request, None);
+        assert_eq!(
+            inspection.boundary,
+            AttachedReconnectHandleInspection::CurrentOwner(AttachedReconnectHandle {
+                live: LiveSessionHandle {
+                    session_id,
+                    task_id,
+                    generation: lease.generation,
+                },
+                claim: attached.claim.clone(),
+            })
+        );
+        assert_eq!(
+            inspection.interrupt,
+            AttachedReconnectActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.deferred_cancel,
+            AttachedReconnectActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.release,
+            AttachedReconnectActionAvailability::Available
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_action_availability_projects_waiting_request_and_blocked_actions()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'attached availability waiting\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start pending task");
+        let attached = AttachedReconnectHandle {
+            live: LiveSessionHandle {
+                session_id: pending.session_id.clone(),
+                task_id: pending.task_id.clone(),
+                generation: 1,
+            },
+            claim: ReconnectOwnershipClaim {
+                session_id: pending.session_id.clone(),
+                generation: 1,
+                claim_id: 1,
+            },
+        };
+
+        let inspection = runtime
+            .inspect_attached_reconnect_action_availability(&attached)
+            .await
+            .expect("inspect attached reconnect action availability");
+        let request = inspection.request.expect("waiting control request");
+        assert_eq!(request.kind, ControlRequestKind::ToolApproval);
+        assert_eq!(request.state, ControlRequestState::Open);
+        assert_eq!(request.target.session_id, pending.session_id);
+        assert_eq!(request.target.task_id, Some(pending.task_id.clone()));
+
+        let AttachedReconnectHandleInspection::WaitingForApproval(handle) = inspection.boundary
+        else {
+            panic!("expected waiting-for-approval boundary");
+        };
+        assert_eq!(handle.session_id, pending.session_id);
+        assert_eq!(handle.task_id, Some(pending.task_id.clone()));
+
+        let waiting_blocked = AttachedReconnectActionAvailability::Blocked(
+            AttachedReconnectHandleInspection::WaitingForApproval(handle),
+        );
+        assert_eq!(inspection.interrupt, waiting_blocked);
+        assert_eq!(inspection.deferred_cancel, waiting_blocked);
+        assert_eq!(inspection.release, waiting_blocked);
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_action_availability_projects_released_reclaimed_and_stale_states()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let released_session_id = SessionId::new();
+        let released_task_id = TaskId::new();
+        let released_lease = runtime.register_live_session(&released_session_id, &released_task_id);
+        let released = runtime
+            .attach_reconnect_session(&released_session_id)
+            .await
+            .expect("attach released");
+        let AttachReconnectAttemptResult::Attached(released_handle) = released else {
+            panic!("expected released reconnect owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&released_handle.claim));
+        let released_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&released_handle)
+            .await
+            .expect("inspect released action availability");
+        let released_boundary = AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+            session_id: released_session_id,
+            task_id: released_task_id,
+            generation: released_lease.generation,
+        });
+        assert_eq!(released_inspection.request, None);
+        assert_eq!(released_inspection.boundary, released_boundary.clone());
+        assert_eq!(
+            released_inspection.interrupt,
+            AttachedReconnectActionAvailability::Blocked(released_boundary.clone())
+        );
+        assert_eq!(
+            released_inspection.deferred_cancel,
+            AttachedReconnectActionAvailability::Blocked(released_boundary.clone())
+        );
+        assert_eq!(
+            released_inspection.release,
+            AttachedReconnectActionAvailability::Blocked(released_boundary)
+        );
+
+        let reclaimed_session_id = SessionId::new();
+        let reclaimed_task_id = TaskId::new();
+        let reclaimed_lease =
+            runtime.register_live_session(&reclaimed_session_id, &reclaimed_task_id);
+        let first = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("first reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(first_reclaimed_handle) = first else {
+            panic!("expected first reclaimed owner");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_reclaimed_handle.claim));
+        let second = runtime
+            .attach_reconnect_session(&reclaimed_session_id)
+            .await
+            .expect("second reclaimed attach");
+        let AttachReconnectAttemptResult::Attached(_) = second else {
+            panic!("expected second reclaimed owner");
+        };
+        let reclaimed_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&first_reclaimed_handle)
+            .await
+            .expect("inspect reclaimed action availability");
+        let reclaimed_boundary =
+            AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                session_id: reclaimed_session_id,
+                task_id: reclaimed_task_id,
+                generation: reclaimed_lease.generation,
+            });
+        assert_eq!(reclaimed_inspection.request, None);
+        assert_eq!(reclaimed_inspection.boundary, reclaimed_boundary.clone());
+        assert_eq!(
+            reclaimed_inspection.interrupt,
+            AttachedReconnectActionAvailability::Blocked(reclaimed_boundary.clone())
+        );
+        assert_eq!(
+            reclaimed_inspection.deferred_cancel,
+            AttachedReconnectActionAvailability::Blocked(reclaimed_boundary.clone())
+        );
+        assert_eq!(
+            reclaimed_inspection.release,
+            AttachedReconnectActionAvailability::Blocked(reclaimed_boundary)
+        );
+
+        let stale_session_id = SessionId::new();
+        let stale_first_task_id = TaskId::new();
+        let stale_second_task_id = TaskId::new();
+        let stale_first_lease =
+            runtime.register_live_session(&stale_session_id, &stale_first_task_id);
+        let stale = runtime
+            .attach_reconnect_session(&stale_session_id)
+            .await
+            .expect("attach stale");
+        let AttachReconnectAttemptResult::Attached(stale_handle) = stale else {
+            panic!("expected stale reconnect owner");
+        };
+        let stale_second_lease =
+            runtime.register_live_session(&stale_session_id, &stale_second_task_id);
+        let stale_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&stale_handle)
+            .await
+            .expect("inspect stale action availability");
+        let stale_boundary =
+            AttachedReconnectHandleInspection::StaleLiveGeneration(LiveSessionHandle {
+                session_id: stale_session_id,
+                task_id: stale_second_task_id,
+                generation: stale_second_lease.generation,
+            });
+        assert_eq!(stale_inspection.request, None);
+        assert_eq!(stale_inspection.boundary, stale_boundary.clone());
+        assert_eq!(
+            stale_inspection.interrupt,
+            AttachedReconnectActionAvailability::Blocked(stale_boundary.clone())
+        );
+        assert_eq!(
+            stale_inspection.deferred_cancel,
+            AttachedReconnectActionAvailability::Blocked(stale_boundary.clone())
+        );
+        assert_eq!(
+            stale_inspection.release,
+            AttachedReconnectActionAvailability::Blocked(stale_boundary)
+        );
+        assert_eq!(stale_handle.live.generation, stale_first_lease.generation);
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_action_availability_projects_terminalizing_and_cancelled_states()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let terminalizing_session_id = SessionId::new();
+        let terminalizing_task_id = TaskId::new();
+        let terminalizing_lease =
+            runtime.register_live_session(&terminalizing_session_id, &terminalizing_task_id);
+        let terminalizing = runtime
+            .attach_reconnect_session(&terminalizing_session_id)
+            .await
+            .expect("attach terminalizing");
+        let AttachReconnectAttemptResult::Attached(terminalizing_handle) = terminalizing else {
+            panic!("expected terminalizing reconnect owner");
+        };
+        runtime.mark_live_session_terminalizing(&terminalizing_session_id, terminalizing_lease);
+        let terminalizing_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&terminalizing_handle)
+            .await
+            .expect("inspect terminalizing action availability");
+        let terminalizing_boundary =
+            AttachedReconnectHandleInspection::Terminalizing(LiveSessionHandle {
+                session_id: terminalizing_session_id,
+                task_id: terminalizing_task_id,
+                generation: terminalizing_lease.generation,
+            });
+        assert_eq!(terminalizing_inspection.request, None);
+        assert_eq!(
+            terminalizing_inspection.boundary,
+            terminalizing_boundary.clone()
+        );
+        assert_eq!(
+            terminalizing_inspection.interrupt,
+            AttachedReconnectActionAvailability::Blocked(terminalizing_boundary.clone())
+        );
+        assert_eq!(
+            terminalizing_inspection.deferred_cancel,
+            AttachedReconnectActionAvailability::Blocked(terminalizing_boundary.clone())
+        );
+        assert_eq!(
+            terminalizing_inspection.release,
+            AttachedReconnectActionAvailability::Blocked(terminalizing_boundary)
+        );
+
+        let cancelled_session_id = SessionId::new();
+        let cancelled_task_id = TaskId::new();
+        let cancelled_lease =
+            runtime.register_live_session(&cancelled_session_id, &cancelled_task_id);
+        let cancelled = runtime
+            .attach_reconnect_session(&cancelled_session_id)
+            .await
+            .expect("attach cancelled");
+        let AttachReconnectAttemptResult::Attached(cancelled_handle) = cancelled else {
+            panic!("expected cancelled reconnect owner");
+        };
+        runtime
+            .cancel_session(
+                cancelled_session_id.clone(),
+                "availability cancelled".to_string(),
+            )
+            .await
+            .expect("cancel session");
+        let cancelled_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&cancelled_handle)
+            .await
+            .expect("inspect cancelled action availability");
+        let cancelled_boundary =
+            AttachedReconnectHandleInspection::Cancelled(CancelledSessionBoundary {
+                session_id: cancelled_session_id,
+                task_id: cancelled_task_id,
+                live_generation: Some(cancelled_lease.generation),
+                final_output: Some("session cancelled: availability cancelled".to_string()),
+            });
+        let request = cancelled_inspection
+            .request
+            .expect("cancel control request");
+        assert_eq!(request.kind, ControlRequestKind::SessionCancel);
+        assert_eq!(request.state, ControlRequestState::Resolved);
+        assert_eq!(cancelled_inspection.boundary, cancelled_boundary.clone());
+        assert_eq!(
+            cancelled_inspection.interrupt,
+            AttachedReconnectActionAvailability::Blocked(cancelled_boundary.clone())
+        );
+        assert_eq!(
+            cancelled_inspection.deferred_cancel,
+            AttachedReconnectActionAvailability::Blocked(cancelled_boundary.clone())
+        );
+        assert_eq!(
+            cancelled_inspection.release,
+            AttachedReconnectActionAvailability::Blocked(cancelled_boundary)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_attached_reconnect_action_availability_keeps_current_owner_snapshot_before_later_release()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach/reconnect attempt");
+        let AttachReconnectAttemptResult::Attached(attached) = attached else {
+            panic!("expected reconnect owner");
+        };
+        let (observed, release) = install_matrix_observation_hook(&session_id);
+
+        let runtime_for_inspection = Arc::clone(&runtime);
+        let handle_for_inspection = attached.clone();
+        let inspection_task = tokio::spawn(async move {
+            runtime_for_inspection
+                .inspect_attached_reconnect_action_availability(&handle_for_inspection)
+                .await
+        });
+
+        observed.notified().await;
+        assert!(runtime.release_attach_reconnect_claim(&attached.claim));
+        release.notify_waiters();
+
+        let inspection = inspection_task
+            .await
+            .expect("join action availability task")
+            .expect("inspect attached reconnect action availability");
+        assert_eq!(inspection.request, None);
+        assert_eq!(
+            inspection.boundary,
+            AttachedReconnectHandleInspection::CurrentOwner(AttachedReconnectHandle {
+                live: LiveSessionHandle {
+                    session_id,
+                    task_id,
+                    generation: lease.generation,
+                },
+                claim: attached.claim.clone(),
+            })
+        );
+        assert_eq!(
+            inspection.interrupt,
+            AttachedReconnectActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.deferred_cancel,
+            AttachedReconnectActionAvailability::Available
+        );
+        assert_eq!(
+            inspection.release,
+            AttachedReconnectActionAvailability::Available
         );
     }
 
