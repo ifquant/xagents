@@ -113,10 +113,15 @@ pub struct CancelSessionCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingToolApprovalCommandSelector {
+    pub call_id: ToolCallId,
+    pub request_id: Option<PendingToolApprovalId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingToolApprovalCommandTarget {
     pub session_id: SessionId,
-    pub task_id: Option<TaskId>,
-    pub pending_approval: PendingToolApproval,
+    pub selector: PendingToolApprovalCommandSelector,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2597,20 +2602,9 @@ mod tests {
     fn runtime_pending_tool_approval_commands_use_control_request_metadata() {
         let target = PendingToolApprovalCommandTarget {
             session_id: SessionId("session-1".to_string()),
-            task_id: Some(TaskId("task-1".to_string())),
-            pending_approval: PendingToolApproval {
+            selector: PendingToolApprovalCommandSelector {
+                call_id: ToolCallId("call-1".to_string()),
                 request_id: Some(PendingToolApprovalId("request-1".to_string())),
-                call: ToolCall {
-                    id: ToolCallId("call-1".to_string()),
-                    tool_name: "shell".to_string(),
-                    arguments: serde_json::json!({ "command": "printf hi" }),
-                    requested_by: AgentId("agent-1".to_string()),
-                },
-                trace_id: None,
-                task_step_id: None,
-                turn_index: Some(0),
-                worker_prompt: Some("worker prompt".to_string()),
-                worker_source_request: Some("source request".to_string()),
             },
         };
         let approve = RuntimeCommand::approve_pending_tool_approval(

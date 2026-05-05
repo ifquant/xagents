@@ -21,18 +21,18 @@ use xagents_core::{
     DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
     DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
     ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PendingToolApproval, PendingToolApprovalCommandOutput, PendingToolApprovalCommandTarget,
-    PendingToolApprovalId, PermissionDeniedObservation, PlanControlKind,
-    PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
-    PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
-    RecoveryClass, ResumeConfirmationPattern, ResumeConfirmationSource,
-    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
-    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
-    RuntimeCommandKind, RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult,
-    RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
-    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, WorkerSpawnStrategy,
+    PendingToolApproval, PendingToolApprovalCommandOutput, PendingToolApprovalCommandSelector,
+    PendingToolApprovalCommandTarget, PendingToolApprovalId, PermissionDeniedObservation,
+    PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision,
+    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    PlanningTraceId, QueueUpdateAction, RecoveryClass, ResumeConfirmationPattern,
+    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
+    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
+    RuntimeCommand, RuntimeCommandId, RuntimeCommandKind, RuntimeCommandMetadata,
+    RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
+    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
+    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -314,6 +314,15 @@ pub enum PendingToolApprovalActionBlocked {
 }
 
 #[derive(Clone, Debug)]
+pub enum PendingToolApprovalControlTarget {
+    Handle(PendingToolApprovalHandle),
+    Selector {
+        session_id: SessionId,
+        selector: PendingToolApprovalCommandSelector,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub enum PendingToolApprovalActionAttemptResult {
     Approved(SessionHandle),
     Denied(SessionHandle),
@@ -327,7 +336,7 @@ pub enum SameProcessControlActionTarget {
         action: SessionControlAction,
     },
     PendingToolApproval {
-        handle: PendingToolApprovalHandle,
+        target: PendingToolApprovalControlTarget,
         action: PendingToolApprovalAction,
     },
     AttachedReconnect {
@@ -1622,10 +1631,9 @@ impl AgentRuntime {
             },
             RuntimeCommand::ApprovePendingToolApproval(input) => {
                 SameProcessControlActionTarget::PendingToolApproval {
-                    handle: PendingToolApprovalHandle {
+                    target: PendingToolApprovalControlTarget::Selector {
                         session_id: input.target.session_id.clone(),
-                        task_id: input.target.task_id.clone(),
-                        pending_approval: input.target.pending_approval.clone(),
+                        selector: input.target.selector.clone(),
                     },
                     action: PendingToolApprovalAction::Approve {
                         profile: input.profile.clone(),
@@ -1634,10 +1642,9 @@ impl AgentRuntime {
             }
             RuntimeCommand::DenyPendingToolApproval(input) => {
                 SameProcessControlActionTarget::PendingToolApproval {
-                    handle: PendingToolApprovalHandle {
+                    target: PendingToolApprovalControlTarget::Selector {
                         session_id: input.target.session_id.clone(),
-                        task_id: input.target.task_id.clone(),
-                        pending_approval: input.target.pending_approval.clone(),
+                        selector: input.target.selector.clone(),
                     },
                     action: PendingToolApprovalAction::Deny {
                         reason: input.reason.clone(),
@@ -8027,12 +8034,74 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn inspect_pending_tool_approval_command_target_matrix(
+        &self,
+        session_id: &SessionId,
+        selector: &PendingToolApprovalCommandSelector,
+    ) -> Result<PendingControlRequestHandleInspectionMatrix> {
+        let observation = self.observe_pending_tool_approval(session_id).await?;
+        wait_for_matrix_observation_test_hook(session_id).await;
+        match observation.inspection {
+            PendingToolApprovalInspection::Waiting(current_handle) => {
+                let current_request = observation.request.unwrap_or_else(|| {
+                    Self::control_request_record_from_pending_handle(&current_handle)
+                });
+                match Self::match_pending_tool_approval_selector(&current_handle, selector) {
+                    PendingToolApprovalHandleAdmission::Matched {
+                        task_id: Some(_), ..
+                    } => Ok(PendingControlRequestHandleInspectionMatrix::Current {
+                        request: current_request,
+                        current_handle,
+                    }),
+                    PendingToolApprovalHandleAdmission::Matched { task_id: None, .. } => Ok(
+                        PendingControlRequestHandleInspectionMatrix::MissingSnapshot {
+                            request: current_request,
+                            current_handle,
+                        },
+                    ),
+                    PendingToolApprovalHandleAdmission::Stale { .. } => {
+                        Ok(PendingControlRequestHandleInspectionMatrix::StaleHandle {
+                            current_request,
+                            current_handle,
+                        })
+                    }
+                }
+            }
+            PendingToolApprovalInspection::NotWaiting => {
+                Ok(PendingControlRequestHandleInspectionMatrix::NotWaiting {
+                    request: observation.request,
+                })
+            }
+            PendingToolApprovalInspection::Cancelled { task_id } => {
+                Ok(PendingControlRequestHandleInspectionMatrix::Cancelled {
+                    request: observation.request,
+                    task_id,
+                })
+            }
+        }
+    }
+
     pub async fn inspect_pending_tool_approval_action_availability(
         &self,
         handle: &PendingToolApprovalHandle,
     ) -> Result<PendingToolApprovalActionAvailabilityInspection> {
         let state = self
             .inspect_pending_tool_approval_handle_matrix(handle)
+            .await?;
+        Ok(PendingToolApprovalActionAvailabilityInspection {
+            approve: Self::pending_tool_approval_action_availability_from_matrix(&state),
+            deny: Self::pending_tool_approval_action_availability_from_matrix(&state),
+            state,
+        })
+    }
+
+    pub async fn inspect_pending_tool_approval_command_target_action_availability(
+        &self,
+        session_id: &SessionId,
+        selector: &PendingToolApprovalCommandSelector,
+    ) -> Result<PendingToolApprovalActionAvailabilityInspection> {
+        let state = self
+            .inspect_pending_tool_approval_command_target_matrix(session_id, selector)
             .await?;
         Ok(PendingToolApprovalActionAvailabilityInspection {
             approve: Self::pending_tool_approval_action_availability_from_matrix(&state),
@@ -8103,6 +8172,82 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn attempt_pending_tool_approval_command_target_action(
+        &self,
+        session_id: &SessionId,
+        selector: &PendingToolApprovalCommandSelector,
+        action: PendingToolApprovalAction,
+    ) -> Result<PendingToolApprovalActionAttemptResult> {
+        let availability = self
+            .inspect_pending_tool_approval_command_target_action_availability(session_id, selector)
+            .await?;
+        match action {
+            PendingToolApprovalAction::Approve { profile } => match availability.approve {
+                PendingToolApprovalActionAvailability::Available => {
+                    match self
+                        .approve_pending_tool_approval_selector(
+                            session_id.clone(),
+                            selector.clone(),
+                            profile,
+                        )
+                        .await
+                    {
+                        Ok(approved) => {
+                            Ok(PendingToolApprovalActionAttemptResult::Approved(approved))
+                        }
+                        Err(error) => {
+                            let reinspection = self
+                                .inspect_pending_tool_approval_command_target_action_availability(
+                                    session_id, selector,
+                                )
+                                .await?;
+                            match reinspection.approve {
+                                PendingToolApprovalActionAvailability::Available => Err(error),
+                                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                                    PendingToolApprovalActionBlocked::Approve(blocked),
+                                )),
+                            }
+                        }
+                    }
+                }
+                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                    PendingToolApprovalActionBlocked::Approve(blocked),
+                )),
+            },
+            PendingToolApprovalAction::Deny { reason, profile } => match availability.deny {
+                PendingToolApprovalActionAvailability::Available => {
+                    match self
+                        .deny_pending_tool_approval_selector(
+                            session_id.clone(),
+                            selector.clone(),
+                            reason,
+                            profile,
+                        )
+                        .await
+                    {
+                        Ok(denied) => Ok(PendingToolApprovalActionAttemptResult::Denied(denied)),
+                        Err(error) => {
+                            let reinspection = self
+                                .inspect_pending_tool_approval_command_target_action_availability(
+                                    session_id, selector,
+                                )
+                                .await?;
+                            match reinspection.deny {
+                                PendingToolApprovalActionAvailability::Available => Err(error),
+                                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                                    PendingToolApprovalActionBlocked::Deny(blocked),
+                                )),
+                            }
+                        }
+                    }
+                }
+                blocked => Ok(PendingToolApprovalActionAttemptResult::Blocked(
+                    PendingToolApprovalActionBlocked::Deny(blocked),
+                )),
+            },
+        }
+    }
+
     pub async fn inspect_same_process_control_action_availability(
         &self,
         target: &SameProcessControlActionTarget,
@@ -8129,10 +8274,22 @@ impl AgentRuntime {
                     availability,
                 })
             }
-            SameProcessControlActionTarget::PendingToolApproval { handle, action } => {
-                let inspection = self
-                    .inspect_pending_tool_approval_action_availability(handle)
-                    .await?;
+            SameProcessControlActionTarget::PendingToolApproval { target, action } => {
+                let inspection = match target {
+                    PendingToolApprovalControlTarget::Handle(handle) => {
+                        self.inspect_pending_tool_approval_action_availability(handle)
+                            .await?
+                    }
+                    PendingToolApprovalControlTarget::Selector {
+                        session_id,
+                        selector,
+                    } => {
+                        self.inspect_pending_tool_approval_command_target_action_availability(
+                            session_id, selector,
+                        )
+                        .await?
+                    }
+                };
                 let availability = match action {
                     PendingToolApprovalAction::Approve { .. } => {
                         SameProcessControlActionAvailability::PendingApprove(
@@ -8190,10 +8347,25 @@ impl AgentRuntime {
                 .attempt_session_control_action(&session_id, action)
                 .await
                 .map(SameProcessControlActionAttemptResult::Session),
-            SameProcessControlActionTarget::PendingToolApproval { handle, action } => self
-                .attempt_pending_tool_approval_action(&handle, action)
-                .await
-                .map(SameProcessControlActionAttemptResult::PendingToolApproval),
+            SameProcessControlActionTarget::PendingToolApproval { target, action } => {
+                match target {
+                    PendingToolApprovalControlTarget::Handle(handle) => self
+                        .attempt_pending_tool_approval_action(&handle, action)
+                        .await
+                        .map(SameProcessControlActionAttemptResult::PendingToolApproval),
+                    PendingToolApprovalControlTarget::Selector {
+                        session_id,
+                        selector,
+                    } => self
+                        .attempt_pending_tool_approval_command_target_action(
+                            &session_id,
+                            &selector,
+                            action,
+                        )
+                        .await
+                        .map(SameProcessControlActionAttemptResult::PendingToolApproval),
+                }
+            }
             SameProcessControlActionTarget::AttachedReconnect { handle, action } => self
                 .attempt_attached_reconnect_action(&handle, action)
                 .await
@@ -8440,6 +8612,25 @@ impl AgentRuntime {
             .await
     }
 
+    #[instrument(skip(self, profile))]
+    pub async fn approve_pending_tool_approval_selector(
+        &self,
+        session_id: SessionId,
+        selector: PendingToolApprovalCommandSelector,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
+        match selector.request_id {
+            Some(request_id) => {
+                self.approve_pending_tool_call_request_id(session_id, request_id, profile)
+                    .await
+            }
+            None => {
+                self.approve_pending_tool_call(session_id, selector.call_id, profile)
+                    .await
+            }
+        }
+    }
+
     #[instrument(skip(self, handle, profile))]
     pub async fn deny_pending_tool_approval_handle(
         &self,
@@ -8452,6 +8643,26 @@ impl AgentRuntime {
             .await?;
         self.deny_pending_tool_call(handle.session_id.clone(), current_call_id, reason, profile)
             .await
+    }
+
+    #[instrument(skip(self, profile))]
+    pub async fn deny_pending_tool_approval_selector(
+        &self,
+        session_id: SessionId,
+        selector: PendingToolApprovalCommandSelector,
+        reason: String,
+        profile: AgentProfile,
+    ) -> Result<SessionHandle> {
+        match selector.request_id {
+            Some(request_id) => {
+                self.deny_pending_tool_call_request_id(session_id, request_id, reason, profile)
+                    .await
+            }
+            None => {
+                self.deny_pending_tool_call(session_id, selector.call_id, reason, profile)
+                    .await
+            }
+        }
     }
 
     async fn resolve_pending_tool_approval_handle_call_id(
@@ -8511,6 +8722,30 @@ impl AgentRuntime {
             _ => {
                 current_handle.pending_approval.call.id == inspected_handle.pending_approval.call.id
             }
+        };
+        if matches {
+            PendingToolApprovalHandleAdmission::Matched {
+                current_request_id: current_handle.pending_approval.request_id.clone(),
+                current_call_id: current_handle.pending_approval.call.id.clone(),
+                task_id: current_handle.task_id.clone(),
+            }
+        } else {
+            PendingToolApprovalHandleAdmission::Stale {
+                current_request_id: current_handle.pending_approval.request_id.clone(),
+                current_call_id: current_handle.pending_approval.call.id.clone(),
+            }
+        }
+    }
+
+    fn match_pending_tool_approval_selector(
+        current_handle: &PendingToolApprovalHandle,
+        selector: &PendingToolApprovalCommandSelector,
+    ) -> PendingToolApprovalHandleAdmission {
+        let matches = match selector.request_id.as_ref() {
+            Some(request_id) => {
+                current_handle.pending_approval.request_id.as_ref() == Some(request_id)
+            }
+            None => current_handle.pending_approval.call.id == selector.call_id,
         };
         if matches {
             PendingToolApprovalHandleAdmission::Matched {
@@ -14319,7 +14554,7 @@ mod tests {
         let attempted_result = runtime
             .attempt_same_process_control_action(
                 SameProcessControlActionTarget::PendingToolApproval {
-                    handle: attempted_handle,
+                    target: PendingToolApprovalControlTarget::Handle(attempted_handle),
                     action: PendingToolApprovalAction::Approve {
                         profile: attempted_profile,
                     },
@@ -14397,7 +14632,7 @@ mod tests {
         let attempted_result = runtime
             .attempt_same_process_control_action(
                 SameProcessControlActionTarget::PendingToolApproval {
-                    handle: attempted_handle,
+                    target: PendingToolApprovalControlTarget::Handle(attempted_handle),
                     action: PendingToolApprovalAction::Deny {
                         reason: "same-process deny reason".to_string(),
                         profile: attempted_profile,
@@ -14492,7 +14727,7 @@ mod tests {
         let attempted = runtime
             .attempt_same_process_control_action(
                 SameProcessControlActionTarget::PendingToolApproval {
-                    handle: pending_handle.clone(),
+                    target: PendingToolApprovalControlTarget::Handle(pending_handle.clone()),
                     action: PendingToolApprovalAction::Approve {
                         profile: shell_auto_approved_profile(),
                     },
@@ -14638,7 +14873,7 @@ mod tests {
         let attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::PendingToolApproval {
-                    handle: handle.clone(),
+                    target: PendingToolApprovalControlTarget::Handle(handle.clone()),
                     action: PendingToolApprovalAction::Approve {
                         profile: shell_auto_approved_profile(),
                     },
@@ -14687,7 +14922,7 @@ mod tests {
         let attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::PendingToolApproval {
-                    handle: handle.clone(),
+                    target: PendingToolApprovalControlTarget::Handle(handle.clone()),
                     action: PendingToolApprovalAction::Deny {
                         reason: "unused deny reason".to_string(),
                         profile: shell_auto_approved_profile(),
@@ -14786,7 +15021,7 @@ mod tests {
         let attempted_pending = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::PendingToolApproval {
-                    handle: handle.clone(),
+                    target: PendingToolApprovalControlTarget::Handle(handle.clone()),
                     action: PendingToolApprovalAction::Approve {
                         profile: shell_auto_approved_profile(),
                     },
@@ -20761,8 +20996,10 @@ mod tests {
         let command = RuntimeCommand::approve_pending_tool_approval(
             PendingToolApprovalCommandTarget {
                 session_id: handle.session_id.clone(),
-                task_id: handle.task_id.clone(),
-                pending_approval: handle.pending_approval.clone(),
+                selector: PendingToolApprovalCommandSelector {
+                    call_id: handle.pending_approval.call.id.clone(),
+                    request_id: handle.pending_approval.request_id.clone(),
+                },
             },
             profile,
         );
@@ -20816,8 +21053,10 @@ mod tests {
         let command = RuntimeCommand::deny_pending_tool_approval(
             PendingToolApprovalCommandTarget {
                 session_id: handle.session_id.clone(),
-                task_id: handle.task_id.clone(),
-                pending_approval: handle.pending_approval.clone(),
+                selector: PendingToolApprovalCommandSelector {
+                    call_id: handle.pending_approval.call.id.clone(),
+                    request_id: handle.pending_approval.request_id.clone(),
+                },
             },
             "deny for parity".to_string(),
             profile,
@@ -20873,8 +21112,10 @@ mod tests {
             .dispatch_command(RuntimeCommand::approve_pending_tool_approval(
                 PendingToolApprovalCommandTarget {
                     session_id: handle.session_id.clone(),
-                    task_id: handle.task_id.clone(),
-                    pending_approval: handle.pending_approval.clone(),
+                    selector: PendingToolApprovalCommandSelector {
+                        call_id: handle.pending_approval.call.id.clone(),
+                        request_id: handle.pending_approval.request_id.clone(),
+                    },
                 },
                 profile,
             ))
@@ -20890,6 +21131,51 @@ mod tests {
                 assert_eq!(output.session_id, pending.session_id);
                 assert_eq!(output.state, ExecutionState::Completed);
                 assert_eq!(output.final_output, "dispatch approve command");
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_pending_tool_approval_selector_prefers_request_id() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'dispatch selector request id\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting pending approval");
+        };
+        let result = runtime
+            .dispatch_command(RuntimeCommand::approve_pending_tool_approval(
+                PendingToolApprovalCommandTarget {
+                    session_id: handle.session_id.clone(),
+                    selector: PendingToolApprovalCommandSelector {
+                        call_id: ToolCallId::new(),
+                        request_id: handle.pending_approval.request_id.clone(),
+                    },
+                },
+                profile,
+            ))
+            .await
+            .expect("dispatch approve command by request id selector");
+
+        match result.output {
+            RuntimeCommandOutput::ApprovePendingToolApproval(output) => {
+                assert_eq!(output.session_id, pending.session_id);
+                assert_eq!(output.state, ExecutionState::Completed);
+                assert_eq!(output.final_output, "dispatch selector request id");
             }
             other => panic!("unexpected output: {other:?}"),
         }
@@ -20920,8 +21206,10 @@ mod tests {
             .dispatch_command(RuntimeCommand::deny_pending_tool_approval(
                 PendingToolApprovalCommandTarget {
                     session_id: handle.session_id.clone(),
-                    task_id: handle.task_id.clone(),
-                    pending_approval: handle.pending_approval.clone(),
+                    selector: PendingToolApprovalCommandSelector {
+                        call_id: handle.pending_approval.call.id.clone(),
+                        request_id: handle.pending_approval.request_id.clone(),
+                    },
                 },
                 "dispatch deny reason".to_string(),
                 profile,
@@ -21085,8 +21373,10 @@ mod tests {
             .dispatch_command(RuntimeCommand::approve_pending_tool_approval(
                 PendingToolApprovalCommandTarget {
                     session_id: handle.session_id.clone(),
-                    task_id: handle.task_id.clone(),
-                    pending_approval: handle.pending_approval.clone(),
+                    selector: PendingToolApprovalCommandSelector {
+                        call_id: handle.pending_approval.call.id.clone(),
+                        request_id: handle.pending_approval.request_id.clone(),
+                    },
                 },
                 shell_auto_approved_profile(),
             ))
