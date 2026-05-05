@@ -124,6 +124,14 @@ pub struct PendingToolApprovalCommandTarget {
     pub selector: PendingToolApprovalCommandSelector,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttachedReconnectLeaseToken {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub generation: u64,
+    pub claim_id: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ApprovePendingToolApprovalCommand {
     pub target: PendingToolApprovalCommandTarget,
@@ -2683,5 +2691,20 @@ mod tests {
         let json = serde_json::to_string(&result).expect("serialize");
         let decoded: RuntimeCommandResult = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn attached_reconnect_lease_token_round_trips() {
+        let token = AttachedReconnectLeaseToken {
+            session_id: SessionId("session-1".to_string()),
+            task_id: TaskId("task-1".to_string()),
+            generation: 7,
+            claim_id: 42,
+        };
+
+        let json = serde_json::to_string(&token).expect("serialize");
+        let decoded: AttachedReconnectLeaseToken =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, token);
     }
 }

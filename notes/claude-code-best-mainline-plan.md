@@ -715,6 +715,7 @@ cargo fmt --check
 
 ### Phase 37: Transport / Remote Control Plane Foundation
 
+- [x] 第一执行切片：先不给 CLI/bridge 暴露 live handle，而是为 attached reconnect 引入 transport-neutral 的 opaque lease token。runtime 现在可以从当前 owner handle 投影出 lease token，并按 lease token 继续做 inspection / action attempt，为后续 manager-side forwarding 留出稳定边界。
 - [ ] 先把 current same-process control family 与 `ControlRequestRecord` 重新抽象成 transport-neutral control-plane contract：request envelope、response envelope、controller/viewer role、reconnect intent、cancel/approval resolution lineage。
 - [ ] 明确哪些语义属于 runtime-internal handle，哪些可以安全升格为 transport contract；禁止直接把 `LiveSessionHandle`、`AttachedReconnectHandle` 这类本地句柄外泄成协议承诺。
 - [ ] 为 remote session manager 定义最小职责边界：session lookup、controller attach、viewer attach、ownership conflict、request forwarding、disconnect/reconnect 恢复。

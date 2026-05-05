@@ -14,9 +14,9 @@ use xagents_brains::{
     ModelResponseKind,
 };
 use xagents_core::{
-    AgentId, AgentProfile, AgentRole, ApprovalDecision, CancelSessionCommandOutput,
-    CompactionArtifactV2, ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestKind,
-    ControlRequestRecord, ControlRequestResolutionSummary, CriticReviewMode,
+    AgentId, AgentProfile, AgentRole, ApprovalDecision, AttachedReconnectLeaseToken,
+    CancelSessionCommandOutput, CompactionArtifactV2, ControlPlaneBudgetSnapshot, ControlRequestId,
+    ControlRequestKind, ControlRequestRecord, ControlRequestResolutionSummary, CriticReviewMode,
     CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
     DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
     DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
@@ -8404,6 +8404,28 @@ impl AgentRuntime {
         ))
     }
 
+    #[must_use]
+    pub fn attached_reconnect_lease_token(
+        &self,
+        attached_handle: &AttachedReconnectHandle,
+    ) -> AttachedReconnectLeaseToken {
+        AttachedReconnectLeaseToken {
+            session_id: attached_handle.live.session_id.clone(),
+            task_id: attached_handle.live.task_id.clone(),
+            generation: attached_handle.live.generation,
+            claim_id: attached_handle.claim.claim_id,
+        }
+    }
+
+    pub async fn inspect_attached_reconnect_lease(
+        &self,
+        lease: &AttachedReconnectLeaseToken,
+    ) -> Result<AttachedReconnectHandleInspection> {
+        let attached_handle = self.attached_reconnect_handle_from_lease(lease);
+        self.inspect_attached_reconnect_handle(&attached_handle)
+            .await
+    }
+
     pub async fn attempt_interrupt_attached_reconnect_session(
         &self,
         attached_handle: &AttachedReconnectHandle,
@@ -8554,6 +8576,16 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn attempt_attached_reconnect_lease_action(
+        &self,
+        lease: &AttachedReconnectLeaseToken,
+        action: AttachedReconnectAction,
+    ) -> Result<AttachedReconnectActionAttemptResult> {
+        let attached_handle = self.attached_reconnect_handle_from_lease(lease);
+        self.attempt_attached_reconnect_action(&attached_handle, action)
+            .await
+    }
+
     pub async fn attach_reconnect_session(
         &self,
         session_id: &SessionId,
@@ -8597,6 +8629,24 @@ impl AgentRuntime {
             }
             AttachReconnectAdmissionInspection::Missing => AttachReconnectAttemptResult::Missing,
         })
+    }
+
+    fn attached_reconnect_handle_from_lease(
+        &self,
+        lease: &AttachedReconnectLeaseToken,
+    ) -> AttachedReconnectHandle {
+        AttachedReconnectHandle {
+            live: LiveSessionHandle {
+                session_id: lease.session_id.clone(),
+                task_id: lease.task_id.clone(),
+                generation: lease.generation,
+            },
+            claim: ReconnectOwnershipClaim {
+                session_id: lease.session_id.clone(),
+                generation: lease.generation,
+                claim_id: lease.claim_id,
+            },
+        }
     }
 
     #[instrument(skip(self, profile))]
@@ -20267,6 +20317,81 @@ mod tests {
                 session_id: release_wrapper_session_id,
                 task_id: release_wrapper_task_id,
                 generation: release_wrapper_lease.generation,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_lease_inspection_matches_handle_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let live_lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let token = runtime.attached_reconnect_lease_token(&handle);
+
+        assert_eq!(
+            token,
+            AttachedReconnectLeaseToken {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                generation: live_lease.generation,
+                claim_id: handle.claim.claim_id,
+            }
+        );
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_lease(&token)
+                .await
+                .expect("inspect attached reconnect lease"),
+            runtime
+                .inspect_attached_reconnect_handle(&handle)
+                .await
+                .expect("inspect attached reconnect handle")
+        );
+    }
+
+    #[tokio::test]
+    async fn attached_reconnect_lease_action_matches_handle_release_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let live_lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let token = runtime.attached_reconnect_lease_token(&handle);
+
+        let result = runtime
+            .attempt_attached_reconnect_lease_action(&token, AttachedReconnectAction::Release)
+            .await
+            .expect("release attached reconnect lease");
+        let AttachedReconnectActionAttemptResult::Released = result else {
+            panic!("expected released result");
+        };
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_lease(&token)
+                .await
+                .expect("inspect released attached reconnect lease"),
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: live_lease.generation,
             })
         );
     }
