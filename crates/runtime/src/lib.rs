@@ -27,16 +27,16 @@ use xagents_core::{
     PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
     PlanningTraceId, QueueUpdateAction, RecoveryClass, RemoteControlActorRole,
     RemoteControlBoundarySummary, RemoteControlCancelEnvelope, RemoteControlRequestEnvelope,
-    RemoteControlRequestId, RemoteControlRequestKind, RemoteControlRequestPayload,
-    RemoteControlRequestRecord, RemoteControlResponseEnvelope, RemoteControlResponseOutcome,
-    RemoteControlTarget, ResumeConfirmationPattern, ResumeConfirmationSource,
-    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
-    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
-    RuntimeCommandKind, RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult,
-    RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
-    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, WorkerSpawnStrategy,
+    RemoteControlRequestId, RemoteControlRequestKind, RemoteControlRequestLifecycleState,
+    RemoteControlRequestPayload, RemoteControlRequestRecord, RemoteControlResponseEnvelope,
+    RemoteControlResponseOutcome, RemoteControlTarget, ResumeConfirmationPattern,
+    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
+    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
+    RuntimeCommand, RuntimeCommandId, RuntimeCommandKind, RuntimeCommandMetadata,
+    RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
+    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
+    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -8783,6 +8783,55 @@ impl AgentRuntime {
         Some(cancelled)
     }
 
+    pub async fn forward_remote_control_request(
+        &self,
+        request: &RemoteControlRequestEnvelope,
+    ) -> Result<RemoteControlResponseEnvelope> {
+        let registered = self.register_remote_control_request(request).await?;
+        if registered.state != RemoteControlRequestLifecycleState::Admitted {
+            return Ok(Self::remote_control_response_from_request_record(
+                &registered,
+            ));
+        }
+
+        let Some(command) = Self::remote_control_runtime_command(request) else {
+            return Ok(Self::remote_control_response_from_request_record(
+                &registered,
+            ));
+        };
+
+        if let Err(error) = self.dispatch_command(command).await {
+            if error
+                .downcast_ref::<RuntimeCommandDispatchBlockedError>()
+                .is_some()
+            {
+                let response = self
+                    .inspect_remote_control_request_admission(request)
+                    .await?;
+                if response.outcome == RemoteControlResponseOutcome::Admitted {
+                    return Err(error);
+                }
+                let record = RemoteControlRequestRecord::from_response(request, &response);
+                self.remote_control_requests
+                    .lock()
+                    .expect("remote control request registry")
+                    .insert(record.request_id.clone(), record);
+                return Ok(response);
+            }
+            return Err(error);
+        }
+
+        let response = self
+            .remote_control_completed_response_after_forward(request)
+            .await?;
+        let record = RemoteControlRequestRecord::from_response(request, &response);
+        self.remote_control_requests
+            .lock()
+            .expect("remote control request registry")
+            .insert(record.request_id.clone(), record);
+        Ok(response)
+    }
+
     pub async fn attempt_same_process_control_action(
         &self,
         target: SameProcessControlActionTarget,
@@ -9694,6 +9743,164 @@ impl AgentRuntime {
                 .and_then(|record| record.summary.clone()),
             control_request,
             message: Some(message),
+        }
+    }
+
+    fn remote_control_response_from_request_record(
+        record: &RemoteControlRequestRecord,
+    ) -> RemoteControlResponseEnvelope {
+        RemoteControlResponseEnvelope {
+            request_id: record.request_id.clone(),
+            session_id: record.session_id.clone(),
+            outcome: match record.state {
+                RemoteControlRequestLifecycleState::Admitted => {
+                    RemoteControlResponseOutcome::Admitted
+                }
+                RemoteControlRequestLifecycleState::Blocked => {
+                    RemoteControlResponseOutcome::Blocked
+                }
+                RemoteControlRequestLifecycleState::Completed
+                | RemoteControlRequestLifecycleState::Cancelled => {
+                    RemoteControlResponseOutcome::Completed
+                }
+                RemoteControlRequestLifecycleState::Stale => RemoteControlResponseOutcome::Stale,
+                RemoteControlRequestLifecycleState::Rejected => {
+                    RemoteControlResponseOutcome::Rejected
+                }
+            },
+            boundary: record.boundary.clone(),
+            control_request: record.control_request.clone(),
+            resolution_summary: record.resolution_summary.clone(),
+            message: record
+                .message
+                .clone()
+                .or_else(|| record.cancel_reason.clone()),
+        }
+    }
+
+    fn remote_control_runtime_command(
+        request: &RemoteControlRequestEnvelope,
+    ) -> Option<RuntimeCommand> {
+        match (&request.kind, &request.target, &request.payload) {
+            (
+                RemoteControlRequestKind::CancelSession,
+                RemoteControlTarget::Session { session_id, .. },
+                RemoteControlRequestPayload::SessionReason { reason },
+            ) => Some(RuntimeCommand::cancel_session(
+                session_id.clone(),
+                reason.clone(),
+            )),
+            (
+                RemoteControlRequestKind::ApprovePendingToolApproval,
+                RemoteControlTarget::PendingApproval {
+                    session_id,
+                    call_id,
+                    request_id,
+                },
+                RemoteControlRequestPayload::PendingApprovalResolution { profile, .. },
+            ) => Some(RuntimeCommand::approve_pending_tool_approval(
+                PendingToolApprovalCommandTarget {
+                    session_id: session_id.clone(),
+                    selector: PendingToolApprovalCommandSelector {
+                        call_id: call_id.clone(),
+                        request_id: request_id.clone(),
+                    },
+                },
+                profile.clone(),
+            )),
+            (
+                RemoteControlRequestKind::DenyPendingToolApproval,
+                RemoteControlTarget::PendingApproval {
+                    session_id,
+                    call_id,
+                    request_id,
+                },
+                RemoteControlRequestPayload::PendingApprovalResolution { profile, reason },
+            ) => Some(RuntimeCommand::deny_pending_tool_approval(
+                PendingToolApprovalCommandTarget {
+                    session_id: session_id.clone(),
+                    selector: PendingToolApprovalCommandSelector {
+                        call_id: call_id.clone(),
+                        request_id: request_id.clone(),
+                    },
+                },
+                reason
+                    .clone()
+                    .unwrap_or_else(|| "remote control deny".to_string()),
+                profile.clone(),
+            )),
+            (
+                RemoteControlRequestKind::ReleaseAttachedReconnect,
+                RemoteControlTarget::ReconnectLease { lease, .. },
+                RemoteControlRequestPayload::None,
+            ) => Some(RuntimeCommand::release_attached_reconnect(lease.clone())),
+            (
+                RemoteControlRequestKind::InterruptAttachedReconnect,
+                RemoteControlTarget::ReconnectLease { lease, .. },
+                RemoteControlRequestPayload::SessionReason { reason },
+            ) => Some(RuntimeCommand::interrupt_attached_reconnect(
+                lease.clone(),
+                reason.clone(),
+            )),
+            (
+                RemoteControlRequestKind::DeferredCancelAttachedReconnect,
+                RemoteControlTarget::ReconnectLease { lease, .. },
+                RemoteControlRequestPayload::SessionReason { reason },
+            ) => Some(RuntimeCommand::deferred_cancel_attached_reconnect(
+                lease.clone(),
+                reason.clone(),
+            )),
+            _ => None,
+        }
+    }
+
+    async fn remote_control_completed_response_after_forward(
+        &self,
+        request: &RemoteControlRequestEnvelope,
+    ) -> Result<RemoteControlResponseEnvelope> {
+        match (&request.kind, &request.target) {
+            (
+                RemoteControlRequestKind::ReleaseAttachedReconnect
+                | RemoteControlRequestKind::InterruptAttachedReconnect
+                | RemoteControlRequestKind::DeferredCancelAttachedReconnect,
+                RemoteControlTarget::ReconnectLease { lease, .. },
+            ) => {
+                let inspection = self
+                    .inspect_attached_reconnect_lease_action_availability(lease)
+                    .await?;
+                let control_request = self.inspect_control_request(&request.session_id).await?;
+                Ok(RemoteControlResponseEnvelope {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    outcome: RemoteControlResponseOutcome::Completed,
+                    boundary: Some(
+                        Self::remote_control_boundary_from_attached_reconnect_handle(
+                            &inspection.boundary,
+                        ),
+                    ),
+                    resolution_summary: control_request
+                        .as_ref()
+                        .and_then(|record| record.summary.clone()),
+                    control_request,
+                    message: None,
+                })
+            }
+            _ => {
+                let control_request = self.inspect_control_request(&request.session_id).await?;
+                Ok(RemoteControlResponseEnvelope {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    outcome: RemoteControlResponseOutcome::Completed,
+                    boundary: self
+                        .remote_control_boundary_for_session(&request.session_id)
+                        .await?,
+                    resolution_summary: control_request
+                        .as_ref()
+                        .and_then(|record| record.summary.clone()),
+                    control_request,
+                    message: None,
+                })
+            }
         }
     }
 
@@ -23108,6 +23315,140 @@ mod tests {
                     reason: "disconnect".to_string(),
                 })
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_remote_control_request_executes_cancel_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-forward-cancel-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "forwarded cancel".to_string(),
+            },
+        };
+
+        let response = runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote cancel request");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Completed);
+        match response.boundary {
+            Some(RemoteControlBoundarySummary::Cancelled { task_id: seen, .. }) => {
+                assert_eq!(seen, task_id);
+            }
+            other => panic!("unexpected boundary: {other:?}"),
+        }
+        assert_eq!(
+            runtime
+                .inspect_registered_remote_control_request(&request.request_id)
+                .expect("stored forwarded request")
+                .state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_remote_control_request_executes_pending_approval_approve() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'forward approve\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting pending approval");
+        };
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-forward-approve-1".to_string()),
+            session_id: pending.session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::ApprovePendingToolApproval,
+            target: RemoteControlTarget::PendingApproval {
+                session_id: pending.session_id.clone(),
+                call_id: handle.pending_approval.call.id.clone(),
+                request_id: handle.pending_approval.request_id.clone(),
+            },
+            payload: RemoteControlRequestPayload::PendingApprovalResolution {
+                reason: None,
+                profile,
+            },
+        };
+
+        let response = runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote approve request");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Completed);
+        assert_eq!(
+            response.resolution_summary,
+            Some(ControlRequestResolutionSummary::Approved)
+        );
+        assert_eq!(
+            runtime
+                .inspect_registered_remote_control_request(&request.request_id)
+                .expect("stored forwarded approve request")
+                .state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_remote_control_request_keeps_attach_viewer_as_admitted_only() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-forward-viewer-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+
+        let response = runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote attach viewer request");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Admitted);
+        assert_eq!(
+            runtime
+                .inspect_registered_remote_control_request(&request.request_id)
+                .expect("stored forwarded viewer request")
+                .state,
+            RemoteControlRequestLifecycleState::Admitted
         );
     }
 

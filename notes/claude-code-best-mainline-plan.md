@@ -726,12 +726,14 @@ cargo fmt --check
 - [x] 先落 contract / lifecycle / manager-side tests；在 transport 没稳定前，不新增 CLI live-control 命令，也不扩 protocol/schema-only 表层。当前已补 `core` envelope round-trip tests，以及 `runtime` manager-side admission skeleton tests，覆盖 controller cancel、viewer reject、pending approve、attached reconnect interrupt 四类 admission path；并继续把 manager-side request lifecycle foundation 提升成 `RemoteControlRequestRecord`，让 request/response/cancel 三件套第一次拥有稳定 record 语言。
 - [x] 补设计说明、更新本文 checklist，并补中文教程。当前 Phase 37 已有独立 foundation 设计文档、admission skeleton 教程和 request-record/lifecycle 教程；后续如果继续推进，应直接转向 manager registry / forwarding execution，而不是回头扩 CLI 表层。
 - [x] 先补 manager-side request registry foundation，而不是直接跳到 websocket/bridge forwarding。当前 runtime 已经有 `register_remote_control_request(...)`、`inspect_registered_remote_control_request(...)`、`apply_remote_control_cancel(...)` 三个最小入口，manager 终于可以持有 remote request lifecycle record，并把 disconnect/cancel 语义投影回同一条 record 线上。
+- [x] 在不引入 websocket/CLI 的前提下，先补 remote request forwarding execution skeleton，但只覆盖已经有稳定 execution kernel 的 kind：`cancel session`、`approve/deny pending approval`、`attached reconnect release/interrupt/deferred-cancel`。当前 `forward_remote_control_request(...)` 会先登记 request record，再复用 runtime command / same-process kernel 执行；`attach controller` / `attach viewer` / `reconnect controller` 暂时仍停在 admitted registry，不抢先冻结远端 attach response payload。
 
 完成标准：
 
 - `xagents` 有一份独立于 websocket/CLI 的 remote control-plane contract 草案和最小 manager 语义。
 - same-process handle 与 remote transport 之间的边界被明确写死，不再混用。
 - manager-side request lifecycle 已经不再依赖裸 `request + response` 临时拼装，而是有稳定 request record 语言和最小 registry。
+- 已有一条最小 forwarding execution skeleton，证明 manager 可以把 selected remote request 转发回现有 runtime kernel，而不是只停在 admission explain。
 - 本阶段默认不做完整 websocket server/client 实现，不做 viewer UI，不做 bridge shell。
 
 建议验证：
