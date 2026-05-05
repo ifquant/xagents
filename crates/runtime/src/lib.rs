@@ -7474,6 +7474,19 @@ impl AgentRuntime {
             };
             self.clear_running_tool_cancellation(&session_id);
             if tool_cancellation_handle.is_cancelled() {
+                let cancelled_error = ToolError {
+                    kind: ToolErrorKind::Cancelled,
+                    message: "tool execution cancelled".to_string(),
+                };
+                self.persist_tool_failure(
+                    &session_id,
+                    &mut events,
+                    planning_trace_id.clone(),
+                    current_task_step_id.clone(),
+                    &tool_call,
+                    &cancelled_error,
+                )
+                .await?;
                 self.unregister_live_session(&session_id, live_session_lease);
                 return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
             }
@@ -7596,6 +7609,16 @@ impl AgentRuntime {
                         .as_ref()
                         .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
                 {
+                    let error = tool_result.error.expect("checked cancelled tool error");
+                    self.persist_tool_failure(
+                        &session_id,
+                        &mut events,
+                        planning_trace_id.clone(),
+                        current_task_step_id.clone(),
+                        &tool_call,
+                        &error,
+                    )
+                    .await?;
                     self.unregister_live_session(&session_id, live_session_lease);
                     return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
                 }
@@ -7605,30 +7628,16 @@ impl AgentRuntime {
                         message: "tool failed without explicit error".to_string(),
                     });
                     failed_error_kind = Some(error.kind.clone());
-                    last_state = self
-                        .persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::ToolCallFailed {
-                                trace_id: planning_trace_id.clone(),
-                                task_step_id: current_task_step_id.clone(),
-                                call_id: tool_call.id.clone(),
-                                error: error.clone(),
-                            },
-                        )
-                        .await?;
-                    if let Some(task_step_id) = &current_task_step_id {
-                        self.persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::TaskStepFailed {
-                                trace_id: planning_trace_id.clone(),
-                                task_step_id: task_step_id.clone(),
-                                reason: error.message.clone(),
-                            },
-                        )
-                        .await?;
-                    }
+                    self.persist_tool_failure(
+                        &session_id,
+                        &mut events,
+                        planning_trace_id.clone(),
+                        current_task_step_id.clone(),
+                        &tool_call,
+                        &error,
+                    )
+                    .await?;
+                    last_state = ExecutionState::Failed;
                     Self::mark_active_queue_step_status(
                         &mut active_queue,
                         current_task_step_id.as_ref(),
@@ -7643,30 +7652,16 @@ impl AgentRuntime {
                         message: error.to_string(),
                     };
                     failed_error_kind = Some(error.kind.clone());
-                    last_state = self
-                        .persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::ToolCallFailed {
-                                trace_id: planning_trace_id.clone(),
-                                task_step_id: current_task_step_id.clone(),
-                                call_id: tool_call.id.clone(),
-                                error: error.clone(),
-                            },
-                        )
-                        .await?;
-                    if let Some(task_step_id) = &current_task_step_id {
-                        self.persist_event(
-                            &session_id,
-                            &mut events,
-                            ExecutionEvent::TaskStepFailed {
-                                trace_id: planning_trace_id.clone(),
-                                task_step_id: task_step_id.clone(),
-                                reason: error.message.clone(),
-                            },
-                        )
-                        .await?;
-                    }
+                    self.persist_tool_failure(
+                        &session_id,
+                        &mut events,
+                        planning_trace_id.clone(),
+                        current_task_step_id.clone(),
+                        &tool_call,
+                        &error,
+                    )
+                    .await?;
+                    last_state = ExecutionState::Failed;
                     Self::mark_active_queue_step_status(
                         &mut active_queue,
                         current_task_step_id.as_ref(),
@@ -11046,6 +11041,19 @@ impl AgentRuntime {
                 };
                 self.clear_running_tool_cancellation(&prepared.session_id);
                 if tool_cancellation_handle.is_cancelled() {
+                    let cancelled_error = ToolError {
+                        kind: ToolErrorKind::Cancelled,
+                        message: "tool execution cancelled".to_string(),
+                    };
+                    self.persist_tool_failure(
+                        &prepared.session_id,
+                        &mut prepared.events,
+                        trace_id.clone(),
+                        task_step_id.clone(),
+                        &call,
+                        &cancelled_error,
+                    )
+                    .await?;
                     return Ok(self
                         .cancelled_handle(prepared.session_id.clone(), prepared.task_id.clone()));
                 }
@@ -11113,6 +11121,16 @@ impl AgentRuntime {
                             .as_ref()
                             .is_some_and(|error| error.kind == ToolErrorKind::Cancelled) =>
                     {
+                        let error = tool_result.error.expect("checked cancelled tool error");
+                        self.persist_tool_failure(
+                            &prepared.session_id,
+                            &mut prepared.events,
+                            trace_id.clone(),
+                            task_step_id.clone(),
+                            &call,
+                            &error,
+                        )
+                        .await?;
                         return Ok(self.cancelled_handle(
                             prepared.session_id.clone(),
                             prepared.task_id.clone(),
@@ -11123,7 +11141,7 @@ impl AgentRuntime {
                             kind: ToolErrorKind::ExecutionFailed,
                             message: "tool failed without explicit error".to_string(),
                         });
-                        self.persist_tool_approval_failure(
+                        self.persist_tool_failure(
                             &prepared.session_id,
                             &mut prepared.events,
                             trace_id.clone(),
@@ -11143,7 +11161,7 @@ impl AgentRuntime {
                             kind: ToolErrorKind::ExecutionFailed,
                             message: error.to_string(),
                         };
-                        self.persist_tool_approval_failure(
+                        self.persist_tool_failure(
                             &prepared.session_id,
                             &mut prepared.events,
                             trace_id.clone(),
@@ -11303,7 +11321,7 @@ impl AgentRuntime {
         .await
     }
 
-    async fn persist_tool_approval_failure(
+    async fn persist_tool_failure(
         &self,
         session_id: &SessionId,
         events: &mut Vec<ExecutionEvent>,
@@ -14190,6 +14208,58 @@ mod tests {
         assert_eq!(approved.final_output.trim(), "approved from handle");
     }
 
+    fn assert_cancelled_tool_lineage(
+        events: &[ExecutionEvent],
+        expected_started_chunk: &str,
+        expected_reason: &str,
+    ) {
+        let started_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. }
+                        if chunk == expected_started_chunk
+                )
+            })
+            .expect("started stdout chunk");
+        let failed_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallFailed { error, .. }
+                        if error.kind == ToolErrorKind::Cancelled
+                )
+            })
+            .expect("cancelled tool failure");
+        let session_cancelled_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::SessionCancelled { reason }
+                        if reason == expected_reason
+                )
+            })
+            .expect("session cancelled event");
+
+        assert!(
+            started_index < failed_index,
+            "tool cancellation should be recorded after tool output starts"
+        );
+        assert!(
+            session_cancelled_index != failed_index,
+            "tool cancellation and session cancellation must both be preserved"
+        );
+        assert!(
+            !events[failed_index + 1..]
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. })),
+            "cancelled tool should not complete after the cancelled failure event"
+        );
+    }
+
     #[tokio::test]
     async fn cancel_session_interrupts_in_flight_approved_tool_call() {
         let dir = tempdir().expect("tempdir");
@@ -14276,6 +14346,7 @@ mod tests {
             event,
             ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "started\n"
         )));
+        assert_cancelled_tool_lineage(&resumed.events, "started\n", "user interrupt");
         assert!(
             !resumed
                 .events
@@ -14405,6 +14476,7 @@ mod tests {
             resumed.latest_snapshot.as_ref().expect("snapshot").state,
             ExecutionState::Cancelled
         );
+        assert_cancelled_tool_lineage(&resumed.events, "started\n", "user interrupt");
     }
 
     #[tokio::test]
@@ -14490,6 +14562,7 @@ mod tests {
             event,
             ExecutionEvent::ToolCallStdoutChunk { chunk, .. } if chunk == "continued-started\n"
         )));
+        assert_cancelled_tool_lineage(&resumed.events, "continued-started\n", "user interrupt");
         assert_eq!(
             resumed
                 .events
