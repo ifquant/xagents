@@ -595,6 +595,12 @@ pub enum RemoteControlResponseOutcome {
     Rejected,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteControlAttachmentPayload {
+    pub actor_role: RemoteControlActorRole,
+    pub lease: AttachedReconnectLeaseToken,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RemoteControlResponseEnvelope {
     pub request_id: RemoteControlRequestId,
@@ -606,6 +612,8 @@ pub struct RemoteControlResponseEnvelope {
     pub control_request: Option<ControlRequestRecord>,
     #[serde(default)]
     pub resolution_summary: Option<ControlRequestResolutionSummary>,
+    #[serde(default)]
+    pub attach_payload: Option<RemoteControlAttachmentPayload>,
     #[serde(default)]
     pub message: Option<String>,
 }
@@ -642,6 +650,8 @@ pub struct RemoteControlRequestRecord {
     pub control_request: Option<ControlRequestRecord>,
     #[serde(default)]
     pub resolution_summary: Option<ControlRequestResolutionSummary>,
+    #[serde(default)]
+    pub attach_payload: Option<RemoteControlAttachmentPayload>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
@@ -681,6 +691,7 @@ impl RemoteControlRequestRecord {
             boundary: response.boundary.clone(),
             control_request: response.control_request.clone(),
             resolution_summary: response.resolution_summary.clone(),
+            attach_payload: response.attach_payload.clone(),
             message: response.message.clone(),
             cancelled_by: None,
             cancel_reason: None,
@@ -3259,7 +3270,38 @@ mod tests {
                 ControlRequestResolutionSummary::Approved,
             )),
             resolution_summary: Some(ControlRequestResolutionSummary::Approved),
+            attach_payload: None,
             message: Some("approved".to_string()),
+        };
+
+        let json = serde_json::to_string(&response).expect("serialize");
+        let decoded: RemoteControlResponseEnvelope =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn remote_control_response_envelope_round_trips_attach_payload() {
+        let response = RemoteControlResponseEnvelope {
+            request_id: RemoteControlRequestId("remote-request-attach".to_string()),
+            session_id: SessionId("session-attach".to_string()),
+            outcome: RemoteControlResponseOutcome::Completed,
+            boundary: Some(RemoteControlBoundarySummary::Released {
+                task_id: TaskId("task-attach".to_string()),
+                generation: 11,
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: Some(RemoteControlAttachmentPayload {
+                actor_role: RemoteControlActorRole::ReconnectingController,
+                lease: AttachedReconnectLeaseToken {
+                    session_id: SessionId("session-attach".to_string()),
+                    task_id: TaskId("task-attach".to_string()),
+                    generation: 11,
+                    claim_id: 5,
+                },
+            }),
+            message: Some("attached".to_string()),
         };
 
         let json = serde_json::to_string(&response).expect("serialize");
@@ -3307,6 +3349,7 @@ mod tests {
             }),
             control_request: None,
             resolution_summary: None,
+            attach_payload: None,
             message: None,
         };
         let record = RemoteControlRequestRecord::from_response(&request, &response);
@@ -3345,6 +3388,7 @@ mod tests {
             }),
             control_request: None,
             resolution_summary: None,
+            attach_payload: None,
             message: None,
         };
         let record = RemoteControlRequestRecord::from_response(&request, &response);
@@ -3366,5 +3410,49 @@ mod tests {
             cancelled.cancel_reason,
             Some("controller disconnected".to_string())
         );
+    }
+
+    #[test]
+    fn remote_control_request_record_projects_attach_payload() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-record-attach".to_string()),
+            session_id: SessionId("session-attach".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::AttachController,
+            target: RemoteControlTarget::Session {
+                session_id: SessionId("session-attach".to_string()),
+                generation: Some(11),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        let attach_payload = RemoteControlAttachmentPayload {
+            actor_role: RemoteControlActorRole::Controller,
+            lease: AttachedReconnectLeaseToken {
+                session_id: SessionId("session-attach".to_string()),
+                task_id: TaskId("task-attach".to_string()),
+                generation: 11,
+                claim_id: 5,
+            },
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Completed,
+            boundary: Some(RemoteControlBoundarySummary::Released {
+                task_id: TaskId("task-attach".to_string()),
+                generation: 11,
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: Some(attach_payload.clone()),
+            message: Some("attached".to_string()),
+        };
+        let record = RemoteControlRequestRecord::from_response(&request, &response);
+
+        let json = serde_json::to_string(&record).expect("serialize");
+        let decoded: RemoteControlRequestRecord = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, record);
+        assert_eq!(decoded.attach_payload, Some(attach_payload));
+        assert_eq!(decoded.state, RemoteControlRequestLifecycleState::Completed);
     }
 }

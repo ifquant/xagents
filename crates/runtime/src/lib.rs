@@ -26,17 +26,17 @@ use xagents_core::{
     PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
     PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
     PlanningTraceId, QueueUpdateAction, RecoveryClass, RemoteControlActorRole,
-    RemoteControlBoundarySummary, RemoteControlCancelEnvelope, RemoteControlRequestEnvelope,
-    RemoteControlRequestId, RemoteControlRequestKind, RemoteControlRequestLifecycleState,
-    RemoteControlRequestPayload, RemoteControlRequestRecord, RemoteControlResponseEnvelope,
-    RemoteControlResponseOutcome, RemoteControlTarget, ResumeConfirmationPattern,
-    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
-    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
-    RuntimeCommand, RuntimeCommandId, RuntimeCommandKind, RuntimeCommandMetadata,
-    RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
-    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    RemoteControlAttachmentPayload, RemoteControlBoundarySummary, RemoteControlCancelEnvelope,
+    RemoteControlRequestEnvelope, RemoteControlRequestId, RemoteControlRequestKind,
+    RemoteControlRequestLifecycleState, RemoteControlRequestPayload, RemoteControlRequestRecord,
+    RemoteControlResponseEnvelope, RemoteControlResponseOutcome, RemoteControlTarget,
+    ResumeConfirmationPattern, ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry,
+    ResumeProvenance, ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState,
+    ReviewObservation, RuntimeCommand, RuntimeCommandId, RuntimeCommandKind,
+    RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope,
+    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId,
+    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
+    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -8509,6 +8509,7 @@ impl AgentRuntime {
                 boundary: None,
                 control_request: None,
                 resolution_summary: None,
+                attach_payload: None,
                 message: Some(
                     "request target session_id does not match envelope session_id".to_string(),
                 ),
@@ -8597,6 +8598,7 @@ impl AgentRuntime {
                         .as_ref()
                         .and_then(|record| record.summary.clone()),
                     control_request,
+                    attach_payload: None,
                     message: None,
                 })
             }
@@ -8794,6 +8796,22 @@ impl AgentRuntime {
             ));
         }
 
+        if matches!(
+            request.kind,
+            RemoteControlRequestKind::AttachController
+                | RemoteControlRequestKind::ReconnectController
+        ) {
+            let response = self
+                .forward_remote_attach_reconnect_request(request)
+                .await?;
+            let record = RemoteControlRequestRecord::from_response(request, &response);
+            self.remote_control_requests
+                .lock()
+                .expect("remote control request registry")
+                .insert(record.request_id.clone(), record);
+            return Ok(response);
+        }
+
         let Some(command) = Self::remote_control_runtime_command(request) else {
             return Ok(Self::remote_control_response_from_request_record(
                 &registered,
@@ -8830,6 +8848,55 @@ impl AgentRuntime {
             .expect("remote control request registry")
             .insert(record.request_id.clone(), record);
         Ok(response)
+    }
+
+    async fn forward_remote_attach_reconnect_request(
+        &self,
+        request: &RemoteControlRequestEnvelope,
+    ) -> Result<RemoteControlResponseEnvelope> {
+        let RemoteControlTarget::Session { session_id, .. } = &request.target else {
+            unreachable!("attach/reconnect forwarding must target a session");
+        };
+
+        match self.attach_reconnect_session(session_id).await? {
+            AttachReconnectAttemptResult::Attached(handle) => {
+                let control_request = self.inspect_control_request(&request.session_id).await?;
+                Ok(RemoteControlResponseEnvelope {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    outcome: RemoteControlResponseOutcome::Completed,
+                    boundary: Some(
+                        Self::remote_control_boundary_from_attached_reconnect_handle(
+                            &AttachedReconnectHandleInspection::CurrentOwner(handle.clone()),
+                        ),
+                    ),
+                    resolution_summary: control_request
+                        .as_ref()
+                        .and_then(|record| record.summary.clone()),
+                    control_request,
+                    attach_payload: Some(RemoteControlAttachmentPayload {
+                        actor_role: Self::remote_control_attachment_actor_role(&request.kind),
+                        lease: self.attached_reconnect_lease_token(&handle),
+                    }),
+                    message: None,
+                })
+            }
+            blocked => {
+                let inspection =
+                    Self::claim_aware_reconnect_admission_from_attach_reconnect_attempt(blocked);
+                Ok(Self::remote_control_response_from_session_availability(
+                    request,
+                    self.inspect_control_request(&request.session_id).await?,
+                    Some(
+                        Self::remote_control_boundary_from_claim_aware_reconnect_admission(
+                            &inspection,
+                        ),
+                    ),
+                    false,
+                    Self::remote_control_message_from_claim_aware_admission(&inspection),
+                ))
+            }
+        }
     }
 
     pub async fn attempt_same_process_control_action(
@@ -9742,6 +9809,7 @@ impl AgentRuntime {
                 .as_ref()
                 .and_then(|record| record.summary.clone()),
             control_request,
+            attach_payload: None,
             message: Some(message),
         }
     }
@@ -9771,6 +9839,7 @@ impl AgentRuntime {
             boundary: record.boundary.clone(),
             control_request: record.control_request.clone(),
             resolution_summary: record.resolution_summary.clone(),
+            attach_payload: record.attach_payload.clone(),
             message: record
                 .message
                 .clone()
@@ -9882,6 +9951,7 @@ impl AgentRuntime {
                         .as_ref()
                         .and_then(|record| record.summary.clone()),
                     control_request,
+                    attach_payload: None,
                     message: None,
                 })
             }
@@ -9898,6 +9968,7 @@ impl AgentRuntime {
                         .as_ref()
                         .and_then(|record| record.summary.clone()),
                     control_request,
+                    attach_payload: None,
                     message: None,
                 })
             }
@@ -9924,6 +9995,7 @@ impl AgentRuntime {
                 .as_ref()
                 .and_then(|record| record.summary.clone()),
             control_request,
+            attach_payload: None,
             message,
         }
     }
@@ -9950,6 +10022,7 @@ impl AgentRuntime {
                 .as_ref()
                 .and_then(|record| record.summary.clone()),
             control_request,
+            attach_payload: None,
             message,
         }
     }
@@ -9976,7 +10049,20 @@ impl AgentRuntime {
                 .as_ref()
                 .and_then(|record| record.summary.clone()),
             control_request: inspection.request.clone(),
+            attach_payload: None,
             message,
+        }
+    }
+
+    fn remote_control_attachment_actor_role(
+        kind: &RemoteControlRequestKind,
+    ) -> RemoteControlActorRole {
+        match kind {
+            RemoteControlRequestKind::AttachController => RemoteControlActorRole::Controller,
+            RemoteControlRequestKind::ReconnectController => {
+                RemoteControlActorRole::ReconnectingController
+            }
+            other => panic!("attach payload actor role requested for non-attach kind: {other:?}"),
         }
     }
 
@@ -23203,6 +23289,7 @@ mod tests {
             }),
             control_request: None,
             resolution_summary: None,
+            attach_payload: None,
             message: None,
         };
         let record = RemoteControlRequestRecord::from_response(&request, &response);
@@ -23415,6 +23502,194 @@ mod tests {
                 .state,
             RemoteControlRequestLifecycleState::Completed
         );
+    }
+
+    #[tokio::test]
+    async fn forward_remote_control_request_executes_attach_controller_and_returns_attach_payload()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-forward-attach-controller-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::AttachController,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+
+        let response = runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote attach controller request");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Completed);
+        match response.boundary {
+            Some(RemoteControlBoundarySummary::CurrentOwner {
+                task_id: seen_task_id,
+                generation,
+                ..
+            }) => {
+                assert_eq!(seen_task_id, task_id);
+                assert_eq!(generation, 1);
+            }
+            other => panic!("unexpected boundary: {other:?}"),
+        }
+        let attach_payload = response
+            .attach_payload
+            .expect("attach controller response attach payload");
+        assert_eq!(
+            attach_payload.actor_role,
+            RemoteControlActorRole::Controller
+        );
+        assert_eq!(attach_payload.lease.session_id, session_id);
+        assert_eq!(attach_payload.lease.task_id, task_id);
+        assert_eq!(attach_payload.lease.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn forward_remote_control_request_executes_reconnect_controller_and_returns_attach_payload()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-forward-reconnect-controller-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::ReconnectController,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+
+        let response = runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote reconnect controller request");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Completed);
+        let attach_payload = response
+            .attach_payload
+            .expect("reconnect controller response attach payload");
+        assert_eq!(
+            attach_payload.actor_role,
+            RemoteControlActorRole::ReconnectingController
+        );
+        assert_eq!(attach_payload.lease.session_id, session_id);
+        assert_eq!(attach_payload.lease.task_id, task_id);
+        assert_eq!(attach_payload.lease.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn forward_remote_control_request_stores_completed_attach_payload_after_success() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-forward-attach-record-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::AttachController,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+
+        let response = runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote attach request for record");
+        let stored = runtime
+            .inspect_registered_remote_control_request(&request.request_id)
+            .expect("stored forwarded attach request");
+
+        assert_eq!(stored.state, RemoteControlRequestLifecycleState::Completed);
+        assert_eq!(stored.attach_payload, response.attach_payload);
+        let attach_payload = stored
+            .attach_payload
+            .expect("stored attach payload after attach success");
+        assert_eq!(
+            attach_payload.actor_role,
+            RemoteControlActorRole::Controller
+        );
+        assert_eq!(attach_payload.lease.session_id, session_id);
+        assert_eq!(attach_payload.lease.task_id, task_id);
+        assert_eq!(attach_payload.lease.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn remote_attach_request_record_downgrades_from_admitted_to_blocked_without_payload() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-forward-attach-blocked-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::AttachController,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+
+        let admitted = runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register admitted attach request");
+        assert_eq!(admitted.state, RemoteControlRequestLifecycleState::Admitted);
+        assert_eq!(admitted.attach_payload, None);
+
+        let competing_owner = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("claim reconnect owner");
+        assert!(matches!(
+            competing_owner,
+            AttachReconnectAttemptResult::Attached(_)
+        ));
+
+        let response = runtime
+            .forward_remote_attach_reconnect_request(&request)
+            .await
+            .expect("forward blocked attach request");
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Blocked);
+        assert_eq!(response.attach_payload, None);
+
+        let blocked = RemoteControlRequestRecord::from_response(&request, &response);
+        runtime
+            .remote_control_requests
+            .lock()
+            .expect("remote control request registry")
+            .insert(blocked.request_id.clone(), blocked);
+
+        let stored = runtime
+            .inspect_registered_remote_control_request(&request.request_id)
+            .expect("stored blocked attach request");
+        assert_eq!(stored.state, RemoteControlRequestLifecycleState::Blocked);
+        assert_eq!(stored.attach_payload, None);
     }
 
     #[tokio::test]
