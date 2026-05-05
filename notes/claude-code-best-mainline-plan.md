@@ -772,7 +772,7 @@ cargo fmt --check
 ### Phase 39: Thin Adapters After Mainline Semantics Stabilize
 
 - [ ] 只有在 Phase 36-38 稳定后，才开始把 CLI / README / protocol/bridge adapter 对齐到新的 command family 和 control-plane contract。
-- [ ] CLI 继续保持 thin adapter：优先消费 runtime command family 和 transport-neutral control contract，不直接持有局部 helper 语义。
+- [ ] CLI 继续保持 thin adapter：优先消费 runtime command family 和 transport-neutral control contract，不直接持有局部 helper 语义。当前已先把 pending approval 的 `approve/deny` adapter 固定到 selector-based runtime command，并把 `request_id` 暴露为可选 CLI 参数，避免 CLI 自己退回 `session_id + call_id` helper 语义。
 - [ ] 如果要新增 live-control / remote-control 命令，先指向已经落地的 Phase 37 contract，而不是把临时 runtime API 暴露给用户。
 - [ ] 补 CLI targeted tests、文档更新和中文教程。
 

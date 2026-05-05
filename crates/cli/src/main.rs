@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use xagents_core::{
-    AgentProfile, ExecutionState, PlanControlKind, PlannedExecutionPath, PlanningTraceId,
-    ResumeProvenance, ResumeStopReason, RuntimeCommand, RuntimeCommandId, RuntimeCommandOutput,
+    AgentProfile, ExecutionState, PendingToolApprovalCommandSelector,
+    PendingToolApprovalCommandTarget, PendingToolApprovalId, PlanControlKind, PlannedExecutionPath,
+    PlanningTraceId, ResumeProvenance, ResumeStopReason, RuntimeCommand, RuntimeCommandOutput,
     RuntimeCommandResult, SessionId, ToolCallId,
 };
-use xagents_protocol::{SCHEMA_BUNDLE_CONTRACT, SchemaBundle, export_schema_bundle};
+use xagents_protocol::{SchemaBundle, export_schema_bundle};
 use xagents_runtime::{
     AgentRuntime, CapabilityRegistry, HistoryWindowCompactionHook, StaticPermissionGate,
 };
@@ -63,6 +64,8 @@ enum Commands {
     Approve {
         session_id: String,
         call_id: String,
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value = "coding-default")]
         profile: String,
     },
@@ -70,6 +73,8 @@ enum Commands {
     Deny {
         session_id: String,
         call_id: String,
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long)]
         reason: String,
         #[arg(long, default_value = "coding-default")]
@@ -521,15 +526,13 @@ async fn main() -> Result<()> {
         Commands::Approve {
             session_id,
             call_id,
+            request_id,
             profile,
         } => {
             let profile = load_profile(&cli.profiles_dir, &profile)?;
             let runtime = build_runtime_for_profile(&cli.state_dir, &profile)?;
-            let handle = runtime
-                .approve_pending_tool_call(SessionId(session_id), ToolCallId(call_id), profile)
-                .await?;
             for line in
-                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
+                approve_command_lines(&runtime, session_id, call_id, request_id, profile).await?
             {
                 println!("{line}");
             }
@@ -537,16 +540,15 @@ async fn main() -> Result<()> {
         Commands::Deny {
             session_id,
             call_id,
+            request_id,
             reason,
             profile,
         } => {
             let profile = load_profile(&cli.profiles_dir, &profile)?;
             let runtime = build_runtime_for_profile(&cli.state_dir, &profile)?;
-            let handle = runtime
-                .deny_pending_tool_call(SessionId(session_id), ToolCallId(call_id), reason, profile)
-                .await?;
             for line in
-                session_handle_lines(&handle.session_id, &handle.state, &handle.final_output)
+                deny_command_lines(&runtime, session_id, call_id, request_id, reason, profile)
+                    .await?
             {
                 println!("{line}");
             }
@@ -788,10 +790,59 @@ fn cancel_runtime_command(session_id: String, reason: String) -> RuntimeCommand 
     RuntimeCommand::cancel_session(SessionId(session_id), reason)
 }
 
+fn approve_runtime_command(
+    session_id: String,
+    call_id: String,
+    request_id: Option<String>,
+    profile: AgentProfile,
+) -> RuntimeCommand {
+    RuntimeCommand::approve_pending_tool_approval(
+        PendingToolApprovalCommandTarget {
+            session_id: SessionId(session_id),
+            selector: PendingToolApprovalCommandSelector {
+                call_id: ToolCallId(call_id),
+                request_id: request_id.map(PendingToolApprovalId),
+            },
+        },
+        profile,
+    )
+}
+
+fn deny_runtime_command(
+    session_id: String,
+    call_id: String,
+    request_id: Option<String>,
+    reason: String,
+    profile: AgentProfile,
+) -> RuntimeCommand {
+    RuntimeCommand::deny_pending_tool_approval(
+        PendingToolApprovalCommandTarget {
+            session_id: SessionId(session_id),
+            selector: PendingToolApprovalCommandSelector {
+                call_id: ToolCallId(call_id),
+                request_id: request_id.map(PendingToolApprovalId),
+            },
+        },
+        reason,
+        profile,
+    )
+}
+
 fn runtime_command_output_lines(result: RuntimeCommandResult) -> Vec<String> {
     match result.output {
         RuntimeCommandOutput::CancelSession(output) => {
             session_handle_lines(&output.session_id, &output.state, &output.final_output).to_vec()
+        }
+        RuntimeCommandOutput::ApprovePendingToolApproval(output)
+        | RuntimeCommandOutput::DenyPendingToolApproval(output) => {
+            session_handle_lines(&output.session_id, &output.state, &output.final_output).to_vec()
+        }
+        RuntimeCommandOutput::InterruptAttachedReconnect(output) => {
+            session_handle_lines(&output.session_id, &output.state, &output.final_output).to_vec()
+        }
+        RuntimeCommandOutput::ReleaseAttachedReconnect(_)
+        | RuntimeCommandOutput::DeferredCancelAttachedReconnect(_) => {
+            unreachable!("lease-only runtime command output does not map to session handle lines")
         }
     }
 }
@@ -803,6 +854,37 @@ async fn cancel_command_lines(
 ) -> Result<Vec<String>> {
     let result = runtime
         .dispatch_command(cancel_runtime_command(session_id, reason))
+        .await?;
+    Ok(runtime_command_output_lines(result))
+}
+
+async fn approve_command_lines(
+    runtime: &AgentRuntime,
+    session_id: String,
+    call_id: String,
+    request_id: Option<String>,
+    profile: AgentProfile,
+) -> Result<Vec<String>> {
+    let result = runtime
+        .dispatch_command(approve_runtime_command(
+            session_id, call_id, request_id, profile,
+        ))
+        .await?;
+    Ok(runtime_command_output_lines(result))
+}
+
+async fn deny_command_lines(
+    runtime: &AgentRuntime,
+    session_id: String,
+    call_id: String,
+    request_id: Option<String>,
+    reason: String,
+    profile: AgentProfile,
+) -> Result<Vec<String>> {
+    let result = runtime
+        .dispatch_command(deny_runtime_command(
+            session_id, call_id, request_id, reason, profile,
+        ))
         .await?;
     Ok(runtime_command_output_lines(result))
 }
@@ -892,6 +974,9 @@ fn resumed_session_lines(record: &SessionRecord, context: &ResumedContext) -> Ve
     if let Some(pending) = &context.pending_tool_approval {
         lines.push("pending_approval=true".to_string());
         lines.push(format!("pending_call_id={}", pending.call.id.0));
+        if let Some(request_id) = &pending.request_id {
+            lines.push(format!("pending_request_id={}", request_id.0));
+        }
         lines.push(format!("pending_tool_name={}", pending.call.tool_name));
         if let Some(turn_index) = pending.turn_index {
             lines.push(format!("pending_turn_index={turn_index}"));
@@ -1776,8 +1861,10 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use xagents_core::{
-        ExecutionEvent, ResumeConfirmationPattern, SessionCompaction, SessionSnapshot, TaskId,
+        ExecutionEvent, ResumeConfirmationPattern, RuntimeCommandId, SessionCompaction,
+        SessionSnapshot, TaskId,
     };
+    use xagents_protocol::SCHEMA_BUNDLE_CONTRACT;
     use xagents_session::PlanningTraceAggregateStats;
 
     fn empty_aggregate_stats() -> PlanningTraceAggregateStats {
@@ -1894,12 +1981,94 @@ mod tests {
         let command = cancel_runtime_command("session-1".to_string(), "user cancel".to_string());
 
         assert_eq!(command.id(), RuntimeCommandId::CancelSession);
-        match command {
-            RuntimeCommand::CancelSession(input) => {
-                assert_eq!(input.session_id, SessionId("session-1".to_string()));
-                assert_eq!(input.reason, "user cancel");
-            }
-        }
+        let RuntimeCommand::CancelSession(input) = command else {
+            panic!("expected cancel session command");
+        };
+        assert_eq!(input.session_id, SessionId("session-1".to_string()));
+        assert_eq!(input.reason, "user cancel");
+    }
+
+    #[test]
+    fn approve_subcommand_builds_runtime_approval_command() {
+        let command = approve_runtime_command(
+            "session-1".to_string(),
+            "call-1".to_string(),
+            None,
+            AgentProfile::coding_default(),
+        );
+
+        assert_eq!(command.id(), RuntimeCommandId::ApprovePendingToolApproval);
+        let RuntimeCommand::ApprovePendingToolApproval(input) = command else {
+            panic!("expected approve pending tool approval command");
+        };
+        assert_eq!(input.target.session_id, SessionId("session-1".to_string()));
+        assert_eq!(
+            input.target.selector.call_id,
+            ToolCallId("call-1".to_string())
+        );
+        assert_eq!(input.target.selector.request_id, None);
+        assert_eq!(input.profile, AgentProfile::coding_default());
+    }
+
+    #[test]
+    fn deny_subcommand_builds_runtime_approval_command() {
+        let command = deny_runtime_command(
+            "session-1".to_string(),
+            "call-1".to_string(),
+            None,
+            "denied by user".to_string(),
+            AgentProfile::coding_default(),
+        );
+
+        assert_eq!(command.id(), RuntimeCommandId::DenyPendingToolApproval);
+        let RuntimeCommand::DenyPendingToolApproval(input) = command else {
+            panic!("expected deny pending tool approval command");
+        };
+        assert_eq!(input.target.session_id, SessionId("session-1".to_string()));
+        assert_eq!(
+            input.target.selector.call_id,
+            ToolCallId("call-1".to_string())
+        );
+        assert_eq!(input.target.selector.request_id, None);
+        assert_eq!(input.reason, "denied by user");
+        assert_eq!(input.profile, AgentProfile::coding_default());
+    }
+
+    #[test]
+    fn approve_subcommand_keeps_optional_request_id_in_selector() {
+        let command = approve_runtime_command(
+            "session-1".to_string(),
+            "call-1".to_string(),
+            Some("request-1".to_string()),
+            AgentProfile::coding_default(),
+        );
+
+        let RuntimeCommand::ApprovePendingToolApproval(input) = command else {
+            panic!("expected approve pending tool approval command");
+        };
+        assert_eq!(
+            input.target.selector.request_id,
+            Some(PendingToolApprovalId("request-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn deny_subcommand_keeps_optional_request_id_in_selector() {
+        let command = deny_runtime_command(
+            "session-1".to_string(),
+            "call-1".to_string(),
+            Some("request-1".to_string()),
+            "denied by user".to_string(),
+            AgentProfile::coding_default(),
+        );
+
+        let RuntimeCommand::DenyPendingToolApproval(input) = command else {
+            panic!("expected deny pending tool approval command");
+        };
+        assert_eq!(
+            input.target.selector.request_id,
+            Some(PendingToolApprovalId("request-1".to_string()))
+        );
     }
 
     #[test]
@@ -1922,6 +2091,58 @@ mod tests {
                 &SessionId("session-1".to_string()),
                 &ExecutionState::Cancelled,
                 "session cancelled: user cancel",
+            )
+        );
+    }
+
+    #[test]
+    fn runtime_approve_command_output_keeps_session_handle_format() {
+        let result = RuntimeCommandResult {
+            metadata: xagents_core::RuntimeCommandMetadata::builtin(
+                RuntimeCommandId::ApprovePendingToolApproval,
+            ),
+            output: RuntimeCommandOutput::ApprovePendingToolApproval(
+                xagents_core::PendingToolApprovalCommandOutput {
+                    session_id: SessionId("session-1".to_string()),
+                    task_id: TaskId("task-1".to_string()),
+                    state: ExecutionState::Running,
+                    final_output: "approval recorded".to_string(),
+                },
+            ),
+        };
+
+        assert_eq!(
+            runtime_command_output_lines(result),
+            session_handle_lines(
+                &SessionId("session-1".to_string()),
+                &ExecutionState::Running,
+                "approval recorded",
+            )
+        );
+    }
+
+    #[test]
+    fn runtime_deny_command_output_keeps_session_handle_format() {
+        let result = RuntimeCommandResult {
+            metadata: xagents_core::RuntimeCommandMetadata::builtin(
+                RuntimeCommandId::DenyPendingToolApproval,
+            ),
+            output: RuntimeCommandOutput::DenyPendingToolApproval(
+                xagents_core::PendingToolApprovalCommandOutput {
+                    session_id: SessionId("session-1".to_string()),
+                    task_id: TaskId("task-1".to_string()),
+                    state: ExecutionState::Cancelled,
+                    final_output: "denial recorded".to_string(),
+                },
+            ),
+        };
+
+        assert_eq!(
+            runtime_command_output_lines(result),
+            session_handle_lines(
+                &SessionId("session-1".to_string()),
+                &ExecutionState::Cancelled,
+                "denial recorded",
             )
         );
     }
@@ -2302,7 +2523,7 @@ mod tests {
             active_window_start_seq: 1,
             active_events: Vec::new(),
             pending_tool_approval: Some(xagents_core::PendingToolApproval {
-                request_id: None,
+                request_id: Some(PendingToolApprovalId("request-1".to_string())),
                 trace_id: Some(PlanningTraceId("trace-1".to_string())),
                 task_step_id: Some(xagents_core::TaskStepId("step-1".to_string())),
                 turn_index: Some(2),
@@ -2333,6 +2554,7 @@ mod tests {
                 "context_active_events=0".to_string(),
                 "pending_approval=true".to_string(),
                 "pending_call_id=call-1".to_string(),
+                "pending_request_id=request-1".to_string(),
                 "pending_tool_name=shell".to_string(),
                 "pending_turn_index=2".to_string(),
                 "pending_trace_id=trace-1".to_string(),

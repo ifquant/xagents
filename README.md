@@ -283,12 +283,13 @@ cargo run -p xagents-cli -- resume <session-id>
 
 - `pending_approval=true`
 - `pending_call_id=...`
+- `pending_request_id=...`（如果当前 approval 已经有稳定 request identity）
 - `pending_tool_name=...`
 - `pending_turn_index=...`
 - `pending_trace_id=...`
 - `pending_task_step_id=...`
 
-这样就能直接拿 `pending_call_id` 驱动后续控制命令，而不用手动翻状态目录里的 JSONL。
+这样就能直接拿 `pending_call_id`，或者在更稳定的 request-id-first 路径上拿 `pending_request_id`，驱动后续控制命令，而不用手动翻状态目录里的 JSONL。
 
 查看某个 session 下的 planning traces：
 
@@ -339,13 +340,25 @@ cargo run -p xagents-cli -- cancel <session-id> --reason "user interrupt"
 cargo run -p xagents-cli -- approve <session-id> <call-id> --profile coding-default
 ```
 
+如果 `resume` 已经打印了 `pending_request_id=...`，也可以显式把它传回 CLI，让 adapter 直接走 request-id-first selector：
+
+```bash
+cargo run -p xagents-cli -- approve <session-id> <call-id> --request-id <request-id> --profile coding-default
+```
+
 或者显式拒绝这次 tool 调用：
 
 ```bash
 cargo run -p xagents-cli -- deny <session-id> <call-id> --reason "not approved" --profile coding-default
 ```
 
-`approve` / `deny` 仍然要求显式 profile，因为 runtime 会继续复用这份 profile 做 tool allowlist / permission policy 校验，而不是绕过现有执行边界。
+同样也支持可选的 `--request-id`：
+
+```bash
+cargo run -p xagents-cli -- deny <session-id> <call-id> --request-id <request-id> --reason "not approved" --profile coding-default
+```
+
+`approve` / `deny` 仍然要求显式 profile，因为 runtime 会继续复用这份 profile 做 tool allowlist / permission policy 校验，而不是绕过现有执行边界。CLI 本身仍然保持 thin adapter：它只是把 `<session-id> + <call-id> + optional request-id` 包成 runtime command selector，再交给既有 command family / dispatch 路径。
 
 把 schema bundle 以 pretty JSON 打印到 stdout：
 
