@@ -51,6 +51,8 @@ impl From<PendingToolApprovalId> for ControlRequestId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommandId {
     CancelSession,
+    ApprovePendingToolApproval,
+    DenyPendingToolApproval,
 }
 
 impl RuntimeCommandId {
@@ -58,6 +60,8 @@ impl RuntimeCommandId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CancelSession => "runtime.cancel-session",
+            Self::ApprovePendingToolApproval => "runtime.approve-pending-tool-approval",
+            Self::DenyPendingToolApproval => "runtime.deny-pending-tool-approval",
         }
     }
 
@@ -65,6 +69,8 @@ impl RuntimeCommandId {
     pub const fn cli_name(self) -> &'static str {
         match self {
             Self::CancelSession => "cancel",
+            Self::ApprovePendingToolApproval => "approve-pending-tool-approval",
+            Self::DenyPendingToolApproval => "deny-pending-tool-approval",
         }
     }
 }
@@ -72,12 +78,14 @@ impl RuntimeCommandId {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommandKind {
     SessionControl,
+    ControlRequest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommandScope {
     Runtime,
     Session,
+    PendingToolApproval,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -105,8 +113,30 @@ pub struct CancelSessionCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingToolApprovalCommandTarget {
+    pub session_id: SessionId,
+    pub task_id: Option<TaskId>,
+    pub pending_approval: PendingToolApproval,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovePendingToolApprovalCommand {
+    pub target: PendingToolApprovalCommandTarget,
+    pub profile: AgentProfile,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DenyPendingToolApprovalCommand {
+    pub target: PendingToolApprovalCommandTarget,
+    pub reason: String,
+    pub profile: AgentProfile,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommand {
     CancelSession(CancelSessionCommand),
+    ApprovePendingToolApproval(ApprovePendingToolApprovalCommand),
+    DenyPendingToolApproval(DenyPendingToolApprovalCommand),
 }
 
 impl RuntimeCommand {
@@ -119,9 +149,32 @@ impl RuntimeCommand {
     }
 
     #[must_use]
+    pub fn approve_pending_tool_approval(
+        target: PendingToolApprovalCommandTarget,
+        profile: AgentProfile,
+    ) -> Self {
+        Self::ApprovePendingToolApproval(ApprovePendingToolApprovalCommand { target, profile })
+    }
+
+    #[must_use]
+    pub fn deny_pending_tool_approval(
+        target: PendingToolApprovalCommandTarget,
+        reason: impl Into<String>,
+        profile: AgentProfile,
+    ) -> Self {
+        Self::DenyPendingToolApproval(DenyPendingToolApprovalCommand {
+            target,
+            reason: reason.into(),
+            profile,
+        })
+    }
+
+    #[must_use]
     pub const fn id(&self) -> RuntimeCommandId {
         match self {
             Self::CancelSession(_) => RuntimeCommandId::CancelSession,
+            Self::ApprovePendingToolApproval(_) => RuntimeCommandId::ApprovePendingToolApproval,
+            Self::DenyPendingToolApproval(_) => RuntimeCommandId::DenyPendingToolApproval,
         }
     }
 
@@ -1001,6 +1054,32 @@ impl RuntimeCommandMetadata {
                     supports_live_session: true,
                 },
             },
+            RuntimeCommandId::ApprovePendingToolApproval => Self {
+                id,
+                name: id.cli_name().to_string(),
+                kind: RuntimeCommandKind::ControlRequest,
+                immediate: true,
+                user_invocable: true,
+                availability: RuntimeCommandAvailability {
+                    scope: RuntimeCommandScope::PendingToolApproval,
+                    requires_session: true,
+                    supports_persisted_session: true,
+                    supports_live_session: false,
+                },
+            },
+            RuntimeCommandId::DenyPendingToolApproval => Self {
+                id,
+                name: id.cli_name().to_string(),
+                kind: RuntimeCommandKind::ControlRequest,
+                immediate: true,
+                user_invocable: true,
+                availability: RuntimeCommandAvailability {
+                    scope: RuntimeCommandScope::PendingToolApproval,
+                    requires_session: true,
+                    supports_persisted_session: true,
+                    supports_live_session: false,
+                },
+            },
         }
     }
 }
@@ -1014,8 +1093,18 @@ pub struct CancelSessionCommandOutput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingToolApprovalCommandOutput {
+    pub session_id: SessionId,
+    pub task_id: TaskId,
+    pub state: ExecutionState,
+    pub final_output: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommandOutput {
     CancelSession(CancelSessionCommandOutput),
+    ApprovePendingToolApproval(PendingToolApprovalCommandOutput),
+    DenyPendingToolApproval(PendingToolApprovalCommandOutput),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2505,6 +2594,68 @@ mod tests {
     }
 
     #[test]
+    fn runtime_pending_tool_approval_commands_use_control_request_metadata() {
+        let target = PendingToolApprovalCommandTarget {
+            session_id: SessionId("session-1".to_string()),
+            task_id: Some(TaskId("task-1".to_string())),
+            pending_approval: PendingToolApproval {
+                request_id: Some(PendingToolApprovalId("request-1".to_string())),
+                call: ToolCall {
+                    id: ToolCallId("call-1".to_string()),
+                    tool_name: "shell".to_string(),
+                    arguments: serde_json::json!({ "command": "printf hi" }),
+                    requested_by: AgentId("agent-1".to_string()),
+                },
+                trace_id: None,
+                task_step_id: None,
+                turn_index: Some(0),
+                worker_prompt: Some("worker prompt".to_string()),
+                worker_source_request: Some("source request".to_string()),
+            },
+        };
+        let approve = RuntimeCommand::approve_pending_tool_approval(
+            target.clone(),
+            AgentProfile::coding_default(),
+        );
+        let deny = RuntimeCommand::deny_pending_tool_approval(
+            target,
+            "deny".to_string(),
+            AgentProfile::coding_default(),
+        );
+
+        let approve_metadata = approve.metadata();
+        assert_eq!(approve.id(), RuntimeCommandId::ApprovePendingToolApproval);
+        assert_eq!(
+            approve_metadata.id,
+            RuntimeCommandId::ApprovePendingToolApproval
+        );
+        assert_eq!(approve_metadata.name, "approve-pending-tool-approval");
+        assert_eq!(approve_metadata.kind, RuntimeCommandKind::ControlRequest);
+        assert!(approve_metadata.immediate);
+        assert!(approve_metadata.user_invocable);
+        assert_eq!(
+            approve_metadata.availability.scope,
+            RuntimeCommandScope::PendingToolApproval
+        );
+        assert!(approve_metadata.availability.requires_session);
+        assert!(approve_metadata.availability.supports_persisted_session);
+        assert!(!approve_metadata.availability.supports_live_session);
+
+        let deny_metadata = deny.metadata();
+        assert_eq!(deny.id(), RuntimeCommandId::DenyPendingToolApproval);
+        assert_eq!(deny_metadata.id, RuntimeCommandId::DenyPendingToolApproval);
+        assert_eq!(deny_metadata.name, "deny-pending-tool-approval");
+        assert_eq!(deny_metadata.kind, RuntimeCommandKind::ControlRequest);
+        assert_eq!(
+            deny_metadata.availability.scope,
+            RuntimeCommandScope::PendingToolApproval
+        );
+        assert!(deny_metadata.availability.requires_session);
+        assert!(deny_metadata.availability.supports_persisted_session);
+        assert!(!deny_metadata.availability.supports_live_session);
+    }
+
+    #[test]
     fn runtime_command_result_round_trips() {
         let result = RuntimeCommandResult {
             metadata: RuntimeCommandMetadata::builtin(RuntimeCommandId::CancelSession),
@@ -2514,6 +2665,25 @@ mod tests {
                 state: ExecutionState::Cancelled,
                 final_output: "session cancelled: user cancel".to_string(),
             }),
+        };
+
+        let json = serde_json::to_string(&result).expect("serialize");
+        let decoded: RuntimeCommandResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn runtime_pending_tool_approval_command_result_round_trips() {
+        let result = RuntimeCommandResult {
+            metadata: RuntimeCommandMetadata::builtin(RuntimeCommandId::ApprovePendingToolApproval),
+            output: RuntimeCommandOutput::ApprovePendingToolApproval(
+                PendingToolApprovalCommandOutput {
+                    session_id: SessionId("session-1".to_string()),
+                    task_id: TaskId("task-1".to_string()),
+                    state: ExecutionState::Completed,
+                    final_output: "approved".to_string(),
+                },
+            ),
         };
 
         let json = serde_json::to_string(&result).expect("serialize");

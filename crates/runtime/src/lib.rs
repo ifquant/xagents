@@ -21,16 +21,18 @@ use xagents_core::{
     DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
     DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
     ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PendingToolApproval, PendingToolApprovalId, PermissionDeniedObservation, PlanControlKind,
+    PendingToolApproval, PendingToolApprovalCommandOutput, PendingToolApprovalCommandTarget,
+    PendingToolApprovalId, PermissionDeniedObservation, PlanControlKind,
     PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision, PlannedExecutionPath,
     PlannerContextPacket, PlannerObservation, PlanningArtifact, PlanningTraceId, QueueUpdateAction,
     RecoveryClass, ResumeConfirmationPattern, ResumeConfirmationSource,
     ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
     ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
-    RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult, SessionCompaction,
-    SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue,
-    TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId,
-    ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    RuntimeCommandKind, RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult,
+    RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -367,6 +369,29 @@ pub enum SameProcessControlActionAttemptResult {
     PendingToolApproval(PendingToolApprovalActionAttemptResult),
     AttachedReconnect(AttachedReconnectActionAttemptResult),
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuntimeCommandDispatchAvailabilityInspection {
+    SameProcessControl(SameProcessControlActionAvailabilityInspection),
+}
+
+#[derive(Debug)]
+pub struct RuntimeCommandDispatchBlockedError {
+    pub metadata: RuntimeCommandMetadata,
+    pub inspection: RuntimeCommandDispatchAvailabilityInspection,
+}
+
+impl std::fmt::Display for RuntimeCommandDispatchBlockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "runtime command `{}` is currently blocked",
+            self.metadata.id.as_str()
+        )
+    }
+}
+
+impl std::error::Error for RuntimeCommandDispatchBlockedError {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttachReconnectAttemptResult {
@@ -1330,9 +1355,11 @@ impl RuntimeCommandRegistry {
     #[must_use]
     pub fn with_builtins() -> Self {
         Self {
-            built_ins: vec![RuntimeCommandMetadata::builtin(
-                RuntimeCommandId::CancelSession,
-            )],
+            built_ins: vec![
+                RuntimeCommandMetadata::builtin(RuntimeCommandId::CancelSession),
+                RuntimeCommandMetadata::builtin(RuntimeCommandId::ApprovePendingToolApproval),
+                RuntimeCommandMetadata::builtin(RuntimeCommandId::DenyPendingToolApproval),
+            ],
         }
     }
 
@@ -1443,6 +1470,20 @@ impl AgentRuntime {
         self.dispatch_command_with_bookkeeping(command, None).await
     }
 
+    pub async fn inspect_runtime_command_dispatch_availability(
+        &self,
+        command: &RuntimeCommand,
+    ) -> Result<RuntimeCommandDispatchAvailabilityInspection> {
+        Ok(
+            RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+                self.inspect_same_process_control_action_availability(
+                    &self.runtime_command_same_process_target(command),
+                )
+                .await?,
+            ),
+        )
+    }
+
     async fn dispatch_command_with_bookkeeping(
         &self,
         command: RuntimeCommand,
@@ -1458,6 +1499,25 @@ impl AgentRuntime {
                     command.id().as_str()
                 )
             })?;
+        if !matches!(command, RuntimeCommand::CancelSession(_)) {
+            match self
+                .inspect_runtime_command_dispatch_availability(&command)
+                .await?
+            {
+                RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(inspection)
+                    if Self::same_process_command_inspection_is_blocked(&inspection) =>
+                {
+                    return Err(anyhow!(RuntimeCommandDispatchBlockedError {
+                        metadata,
+                        inspection:
+                            RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+                                inspection,
+                            ),
+                    }));
+                }
+                RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(_) => {}
+            }
+        }
         match command {
             RuntimeCommand::CancelSession(input) => {
                 let handle = self
@@ -1478,6 +1538,187 @@ impl AgentRuntime {
                     }),
                 })
             }
+            RuntimeCommand::ApprovePendingToolApproval(input) => {
+                let command = RuntimeCommand::ApprovePendingToolApproval(input.clone());
+                let result = self
+                    .attempt_same_process_control_action(
+                        self.runtime_command_same_process_target(&command),
+                    )
+                    .await?;
+                match result {
+                    SameProcessControlActionAttemptResult::PendingToolApproval(
+                        PendingToolApprovalActionAttemptResult::Approved(handle),
+                    ) => Ok(RuntimeCommandResult {
+                        metadata,
+                        output: RuntimeCommandOutput::ApprovePendingToolApproval(
+                            PendingToolApprovalCommandOutput {
+                                session_id: handle.session_id,
+                                task_id: handle.task_id,
+                                state: handle.state,
+                                final_output: handle.final_output,
+                            },
+                        ),
+                    }),
+                    SameProcessControlActionAttemptResult::PendingToolApproval(
+                        PendingToolApprovalActionAttemptResult::Blocked(_),
+                    ) => Err(anyhow!(RuntimeCommandDispatchBlockedError {
+                        metadata,
+                        inspection: self
+                            .inspect_runtime_command_dispatch_availability(&command)
+                            .await?,
+                    })),
+                    _ => Err(anyhow!(
+                        "approve pending tool approval command was admitted but did not resolve successfully"
+                    )),
+                }
+            }
+            RuntimeCommand::DenyPendingToolApproval(input) => {
+                let command = RuntimeCommand::DenyPendingToolApproval(input.clone());
+                let result = self
+                    .attempt_same_process_control_action(
+                        self.runtime_command_same_process_target(&command),
+                    )
+                    .await?;
+                match result {
+                    SameProcessControlActionAttemptResult::PendingToolApproval(
+                        PendingToolApprovalActionAttemptResult::Denied(handle),
+                    ) => Ok(RuntimeCommandResult {
+                        metadata,
+                        output: RuntimeCommandOutput::DenyPendingToolApproval(
+                            PendingToolApprovalCommandOutput {
+                                session_id: handle.session_id,
+                                task_id: handle.task_id,
+                                state: handle.state,
+                                final_output: handle.final_output,
+                            },
+                        ),
+                    }),
+                    SameProcessControlActionAttemptResult::PendingToolApproval(
+                        PendingToolApprovalActionAttemptResult::Blocked(_),
+                    ) => Err(anyhow!(RuntimeCommandDispatchBlockedError {
+                        metadata,
+                        inspection: self
+                            .inspect_runtime_command_dispatch_availability(&command)
+                            .await?,
+                    })),
+                    _ => Err(anyhow!(
+                        "deny pending tool approval command was admitted but did not resolve successfully"
+                    )),
+                }
+            }
+        }
+    }
+
+    fn runtime_command_same_process_target(
+        &self,
+        command: &RuntimeCommand,
+    ) -> SameProcessControlActionTarget {
+        match command {
+            RuntimeCommand::CancelSession(input) => SameProcessControlActionTarget::Session {
+                session_id: input.session_id.clone(),
+                action: SessionControlAction::CancelSession {
+                    reason: input.reason.clone(),
+                },
+            },
+            RuntimeCommand::ApprovePendingToolApproval(input) => {
+                SameProcessControlActionTarget::PendingToolApproval {
+                    handle: PendingToolApprovalHandle {
+                        session_id: input.target.session_id.clone(),
+                        task_id: input.target.task_id.clone(),
+                        pending_approval: input.target.pending_approval.clone(),
+                    },
+                    action: PendingToolApprovalAction::Approve {
+                        profile: input.profile.clone(),
+                    },
+                }
+            }
+            RuntimeCommand::DenyPendingToolApproval(input) => {
+                SameProcessControlActionTarget::PendingToolApproval {
+                    handle: PendingToolApprovalHandle {
+                        session_id: input.target.session_id.clone(),
+                        task_id: input.target.task_id.clone(),
+                        pending_approval: input.target.pending_approval.clone(),
+                    },
+                    action: PendingToolApprovalAction::Deny {
+                        reason: input.reason.clone(),
+                        profile: input.profile.clone(),
+                    },
+                }
+            }
+        }
+    }
+
+    fn session_handle_from_runtime_command_output(output: RuntimeCommandOutput) -> SessionHandle {
+        match output {
+            RuntimeCommandOutput::CancelSession(output) => SessionHandle {
+                session_id: output.session_id,
+                task_id: output.task_id,
+                final_output: output.final_output,
+                state: output.state,
+            },
+            RuntimeCommandOutput::ApprovePendingToolApproval(output) => SessionHandle {
+                session_id: output.session_id,
+                task_id: output.task_id,
+                final_output: output.final_output,
+                state: output.state,
+            },
+            RuntimeCommandOutput::DenyPendingToolApproval(output) => SessionHandle {
+                session_id: output.session_id,
+                task_id: output.task_id,
+                final_output: output.final_output,
+                state: output.state,
+            },
+        }
+    }
+
+    fn same_process_command_inspection_is_blocked(
+        inspection: &SameProcessControlActionAvailabilityInspection,
+    ) -> bool {
+        match inspection {
+            SameProcessControlActionAvailabilityInspection::Session { availability, .. }
+            | SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+                availability,
+                ..
+            }
+            | SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+                availability,
+                ..
+            } => !Self::same_process_command_availability_is_available(availability),
+        }
+    }
+
+    fn same_process_command_availability_is_available(
+        availability: &SameProcessControlActionAvailability,
+    ) -> bool {
+        match availability {
+            SameProcessControlActionAvailability::SessionCancel(
+                SessionCancelActionAvailability::Available,
+            ) => true,
+            SameProcessControlActionAvailability::SessionAttachReconnect(
+                ClaimAwareReconnectAdmissionInspection::Attachable(_),
+            ) => true,
+            SameProcessControlActionAvailability::PendingApprove(
+                PendingToolApprovalActionAvailability::Available,
+            ) => true,
+            SameProcessControlActionAvailability::PendingDeny(
+                PendingToolApprovalActionAvailability::Available,
+            ) => true,
+            SameProcessControlActionAvailability::AttachedReconnectInterrupt(
+                AttachedReconnectActionAvailability::Available,
+            ) => true,
+            SameProcessControlActionAvailability::AttachedReconnectDeferredCancel(
+                AttachedReconnectActionAvailability::Available,
+            ) => true,
+            SameProcessControlActionAvailability::AttachedReconnectRelease(
+                AttachedReconnectActionAvailability::Available,
+            ) => true,
+            SameProcessControlActionAvailability::SessionCancel(_)
+            | SameProcessControlActionAvailability::SessionAttachReconnect(_)
+            | SameProcessControlActionAvailability::PendingApprove(_)
+            | SameProcessControlActionAvailability::PendingDeny(_)
+            | SameProcessControlActionAvailability::AttachedReconnectInterrupt(_)
+            | SameProcessControlActionAvailability::AttachedReconnectDeferredCancel(_)
+            | SameProcessControlActionAvailability::AttachedReconnectRelease(_) => false,
         }
     }
 
@@ -2057,6 +2298,12 @@ impl AgentRuntime {
     fn post_turn_command_targets_session(command: &RuntimeCommand, session_id: &SessionId) -> bool {
         match command {
             RuntimeCommand::CancelSession(input) => &input.session_id == session_id,
+            RuntimeCommand::ApprovePendingToolApproval(input) => {
+                &input.target.session_id == session_id
+            }
+            RuntimeCommand::DenyPendingToolApproval(input) => {
+                &input.target.session_id == session_id
+            }
         }
     }
 
@@ -2148,23 +2395,18 @@ impl AgentRuntime {
         session_bookkeeping: SessionBookkeeping,
     ) -> ResolvedPostTurnOutcome {
         while let Some(command) = queued_commands.pop_front() {
-            match self
-                .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
-                .await
+            match Box::pin(
+                self.dispatch_command_with_bookkeeping(command, Some(session_bookkeeping)),
+            )
+            .await
             {
-                Ok(result) => match result.output {
-                    RuntimeCommandOutput::CancelSession(output) => {
-                        self.clear_live_session_command_queue(session_id, live_session_lease);
-                        *last_state = output.state.clone();
-                        *final_output = output.final_output.clone();
-                        return ResolvedPostTurnOutcome::Return(SessionHandle {
-                            session_id: output.session_id,
-                            task_id: output.task_id,
-                            final_output: output.final_output,
-                            state: output.state,
-                        });
-                    }
-                },
+                Ok(result) => {
+                    let handle = Self::session_handle_from_runtime_command_output(result.output);
+                    self.clear_live_session_command_queue(session_id, live_session_lease);
+                    *last_state = handle.state.clone();
+                    *final_output = handle.final_output.clone();
+                    return ResolvedPostTurnOutcome::Return(handle);
+                }
                 Err(error) => {
                     self.clear_live_session_command_queue(session_id, live_session_lease);
                     *last_state = ExecutionState::Failed;
@@ -2205,22 +2447,14 @@ impl AgentRuntime {
                     live_boundary_commands.push_back(command);
                     ResolvedPostTurnOutcome::Continue
                 } else {
-                    match self
-                        .dispatch_command_with_bookkeeping(command, Some(session_bookkeeping))
-                        .await
+                    match Box::pin(
+                        self.dispatch_command_with_bookkeeping(command, Some(session_bookkeeping)),
+                    )
+                    .await
                     {
-                        Ok(result) => match result.output {
-                            RuntimeCommandOutput::CancelSession(output) => {
-                                *last_state = output.state.clone();
-                                *final_output = output.final_output.clone();
-                                ResolvedPostTurnOutcome::Return(SessionHandle {
-                                    session_id: output.session_id,
-                                    task_id: output.task_id,
-                                    final_output: output.final_output,
-                                    state: output.state,
-                                })
-                            }
-                        },
+                        Ok(result) => ResolvedPostTurnOutcome::Return(
+                            Self::session_handle_from_runtime_command_output(result.output),
+                        ),
                         Err(error) => {
                             *last_state = ExecutionState::Failed;
                             Self::apply_post_turn_failure(
@@ -20394,11 +20628,38 @@ mod tests {
             .metadata(RuntimeCommandId::CancelSession)
             .expect("cancel command metadata");
 
-        assert_eq!(runtime.command_registry().built_ins().len(), 1);
+        assert_eq!(runtime.command_registry().built_ins().len(), 3);
         assert_eq!(metadata.id, RuntimeCommandId::CancelSession);
         assert_eq!(metadata.name, "cancel");
         assert!(metadata.immediate);
         assert!(metadata.user_invocable);
+    }
+
+    #[test]
+    fn runtime_command_registry_exposes_pending_tool_approval_commands() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let approve = runtime
+            .command_registry()
+            .metadata(RuntimeCommandId::ApprovePendingToolApproval)
+            .expect("approve metadata");
+        let deny = runtime
+            .command_registry()
+            .metadata(RuntimeCommandId::DenyPendingToolApproval)
+            .expect("deny metadata");
+
+        assert_eq!(approve.id, RuntimeCommandId::ApprovePendingToolApproval);
+        assert_eq!(approve.kind, RuntimeCommandKind::ControlRequest);
+        assert_eq!(
+            approve.availability.scope,
+            RuntimeCommandScope::PendingToolApproval
+        );
+        assert_eq!(deny.id, RuntimeCommandId::DenyPendingToolApproval);
+        assert_eq!(deny.kind, RuntimeCommandKind::ControlRequest);
+        assert_eq!(
+            deny.availability.scope,
+            RuntimeCommandScope::PendingToolApproval
+        );
     }
 
     #[tokio::test]
@@ -20430,7 +20691,275 @@ mod tests {
                 assert_eq!(output.state, ExecutionState::Cancelled);
                 assert!(output.final_output.contains("dispatch interrupt"));
             }
+            RuntimeCommandOutput::ApprovePendingToolApproval(_)
+            | RuntimeCommandOutput::DenyPendingToolApproval(_) => {
+                panic!("unexpected pending tool approval output")
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_cancel_command_remains_idempotent_for_cancelled_session() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let handle = runtime
+            .start_task(
+                "shell:printf 'before dispatch cancel idempotent\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+        let first = runtime
+            .dispatch_command(RuntimeCommand::cancel_session(
+                handle.session_id.clone(),
+                "first dispatch interrupt".to_string(),
+            ))
+            .await
+            .expect("first cancel command");
+        let second = runtime
+            .dispatch_command(RuntimeCommand::cancel_session(
+                handle.session_id.clone(),
+                "second dispatch interrupt".to_string(),
+            ))
+            .await
+            .expect("second cancel command");
+
+        let RuntimeCommandOutput::CancelSession(first_output) = first.output else {
+            panic!("expected cancel output");
+        };
+        let RuntimeCommandOutput::CancelSession(second_output) = second.output else {
+            panic!("expected cancel output");
+        };
+        assert_eq!(second_output.state, ExecutionState::Cancelled);
+        assert_eq!(second_output.final_output, first_output.final_output);
+    }
+
+    #[tokio::test]
+    async fn runtime_command_availability_matches_pending_approve_availability() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'command availability approve\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting pending approval");
+        };
+        let command = RuntimeCommand::approve_pending_tool_approval(
+            PendingToolApprovalCommandTarget {
+                session_id: handle.session_id.clone(),
+                task_id: handle.task_id.clone(),
+                pending_approval: handle.pending_approval.clone(),
+            },
+            profile,
+        );
+
+        let command_inspection = runtime
+            .inspect_runtime_command_dispatch_availability(&command)
+            .await
+            .expect("inspect runtime command availability");
+        let direct_inspection = runtime
+            .inspect_pending_tool_approval_action_availability(&handle)
+            .await
+            .expect("inspect direct pending availability");
+
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+                inspection: attempted,
+                availability,
+            },
+        ) = command_inspection
+        else {
+            panic!("expected pending same-process inspection");
+        };
+        assert_eq!(attempted, direct_inspection);
+        assert_eq!(
+            availability,
+            SameProcessControlActionAvailability::PendingApprove(direct_inspection.approve.clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_command_availability_matches_pending_deny_availability() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'command availability deny\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting pending approval");
+        };
+        let command = RuntimeCommand::deny_pending_tool_approval(
+            PendingToolApprovalCommandTarget {
+                session_id: handle.session_id.clone(),
+                task_id: handle.task_id.clone(),
+                pending_approval: handle.pending_approval.clone(),
+            },
+            "deny for parity".to_string(),
+            profile,
+        );
+
+        let command_inspection = runtime
+            .inspect_runtime_command_dispatch_availability(&command)
+            .await
+            .expect("inspect runtime command availability");
+        let direct_inspection = runtime
+            .inspect_pending_tool_approval_action_availability(&handle)
+            .await
+            .expect("inspect direct pending availability");
+
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+                inspection: attempted,
+                availability,
+            },
+        ) = command_inspection
+        else {
+            panic!("expected pending same-process inspection");
+        };
+        assert_eq!(attempted, direct_inspection);
+        assert_eq!(
+            availability,
+            SameProcessControlActionAvailability::PendingDeny(direct_inspection.deny.clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_executes_pending_tool_approval_approve() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'dispatch approve command\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting pending approval");
+        };
+        let result = runtime
+            .dispatch_command(RuntimeCommand::approve_pending_tool_approval(
+                PendingToolApprovalCommandTarget {
+                    session_id: handle.session_id.clone(),
+                    task_id: handle.task_id.clone(),
+                    pending_approval: handle.pending_approval.clone(),
+                },
+                profile,
+            ))
+            .await
+            .expect("dispatch approve command");
+
+        assert_eq!(
+            result.metadata.id,
+            RuntimeCommandId::ApprovePendingToolApproval
+        );
+        match result.output {
+            RuntimeCommandOutput::ApprovePendingToolApproval(output) => {
+                assert_eq!(output.session_id, pending.session_id);
+                assert_eq!(output.state, ExecutionState::Completed);
+                assert_eq!(output.final_output, "dispatch approve command");
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_returns_typed_blocked_error_for_pending_tool_approval() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf event-only command" }),
+            requested_by: AgentId::new(),
+        };
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+        let error = runtime
+            .dispatch_command(RuntimeCommand::approve_pending_tool_approval(
+                PendingToolApprovalCommandTarget {
+                    session_id: handle.session_id.clone(),
+                    task_id: handle.task_id.clone(),
+                    pending_approval: handle.pending_approval.clone(),
+                },
+                shell_auto_approved_profile(),
+            ))
+            .await
+            .expect_err("command should be blocked");
+        let blocked = error
+            .downcast_ref::<RuntimeCommandDispatchBlockedError>()
+            .expect("typed blocked dispatch error");
+
+        assert_eq!(
+            blocked.metadata.id,
+            RuntimeCommandId::ApprovePendingToolApproval
+        );
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+                availability,
+                ..
+            },
+        ) = &blocked.inspection
+        else {
+            panic!("expected pending same-process blocked inspection");
+        };
+        assert_eq!(
+            *availability,
+            SameProcessControlActionAvailability::PendingApprove(
+                PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+            )
+        );
     }
 
     #[tokio::test]
