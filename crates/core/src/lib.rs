@@ -500,6 +500,69 @@ pub enum RemoteControlTarget {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteControlBoundarySummary {
+    Attachable {
+        task_id: TaskId,
+        generation: u64,
+    },
+    OwnershipConflict {
+        task_id: TaskId,
+        generation: u64,
+    },
+    CurrentOwner {
+        task_id: TaskId,
+        generation: u64,
+        claim_id: u64,
+    },
+    Released {
+        task_id: TaskId,
+        generation: u64,
+    },
+    Reclaimed {
+        task_id: TaskId,
+        generation: u64,
+    },
+    StaleLiveGeneration {
+        task_id: TaskId,
+        generation: u64,
+    },
+    WaitingForApproval {
+        #[serde(default)]
+        task_id: Option<TaskId>,
+        call_id: ToolCallId,
+        #[serde(default)]
+        request_id: Option<PendingToolApprovalId>,
+    },
+    Terminalizing {
+        task_id: TaskId,
+        generation: u64,
+    },
+    Cancelled {
+        task_id: TaskId,
+        #[serde(default)]
+        live_generation: Option<u64>,
+        #[serde(default)]
+        final_output: Option<String>,
+    },
+    Completed {
+        task_id: TaskId,
+        #[serde(default)]
+        final_output: Option<String>,
+    },
+    Failed {
+        task_id: TaskId,
+        #[serde(default)]
+        final_output: Option<String>,
+    },
+    TimedOut {
+        task_id: TaskId,
+        #[serde(default)]
+        final_output: Option<String>,
+    },
+    Missing,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RemoteControlRequestPayload {
     None,
@@ -537,6 +600,8 @@ pub struct RemoteControlResponseEnvelope {
     pub request_id: RemoteControlRequestId,
     pub session_id: SessionId,
     pub outcome: RemoteControlResponseOutcome,
+    #[serde(default)]
+    pub boundary: Option<RemoteControlBoundarySummary>,
     #[serde(default)]
     pub control_request: Option<ControlRequestRecord>,
     #[serde(default)]
@@ -3098,6 +3163,11 @@ mod tests {
             request_id: RemoteControlRequestId("remote-request-1".to_string()),
             session_id: SessionId("session-1".to_string()),
             outcome: RemoteControlResponseOutcome::Completed,
+            boundary: Some(RemoteControlBoundarySummary::WaitingForApproval {
+                task_id: Some(TaskId("task-1".to_string())),
+                call_id: ToolCallId("call-1".to_string()),
+                request_id: Some(PendingToolApprovalId("pending-1".to_string())),
+            }),
             control_request: Some(ControlRequestRecord::resolved_tool_approval(
                 SessionId("session-1".to_string()),
                 Some(TaskId("task-1".to_string())),

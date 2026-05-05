@@ -25,14 +25,17 @@ use xagents_core::{
     PendingToolApprovalCommandSelector, PendingToolApprovalCommandTarget, PendingToolApprovalId,
     PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
     PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
-    PlanningTraceId, QueueUpdateAction, RecoveryClass, ResumeConfirmationPattern,
-    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
-    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
-    RuntimeCommand, RuntimeCommandId, RuntimeCommandKind, RuntimeCommandMetadata,
-    RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
-    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    PlanningTraceId, QueueUpdateAction, RecoveryClass, RemoteControlActorRole,
+    RemoteControlBoundarySummary, RemoteControlRequestEnvelope, RemoteControlRequestKind,
+    RemoteControlRequestPayload, RemoteControlResponseEnvelope, RemoteControlResponseOutcome,
+    RemoteControlTarget, ResumeConfirmationPattern, ResumeConfirmationSource,
+    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
+    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
+    RuntimeCommandKind, RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult,
+    RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -8490,6 +8493,242 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn inspect_remote_control_request_admission(
+        &self,
+        request: &RemoteControlRequestEnvelope,
+    ) -> Result<RemoteControlResponseEnvelope> {
+        if !Self::remote_control_target_matches_session(request) {
+            return Ok(RemoteControlResponseEnvelope {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+                outcome: RemoteControlResponseOutcome::Rejected,
+                boundary: None,
+                control_request: None,
+                resolution_summary: None,
+                message: Some(
+                    "request target session_id does not match envelope session_id".to_string(),
+                ),
+            });
+        }
+
+        if request.actor_role == RemoteControlActorRole::Viewer
+            && request.kind != RemoteControlRequestKind::AttachViewer
+        {
+            return Ok(Self::remote_control_rejected_response(
+                request,
+                self.remote_control_boundary_for_session(&request.session_id)
+                    .await?,
+                self.inspect_control_request(&request.session_id).await?,
+                "viewer role cannot issue mutating control requests".to_string(),
+            ));
+        }
+
+        match (&request.kind, &request.target, &request.payload) {
+            (
+                RemoteControlRequestKind::CancelSession,
+                RemoteControlTarget::Session { session_id, .. },
+                RemoteControlRequestPayload::SessionReason { .. },
+            ) => {
+                let inspection = self
+                    .inspect_session_control_action_availability(session_id)
+                    .await?;
+                Ok(Self::remote_control_response_from_session_availability(
+                    request,
+                    inspection.request,
+                    Some(Self::remote_control_boundary_from_session_boundary(
+                        &inspection.boundary,
+                    )),
+                    matches!(
+                        inspection.cancel_session,
+                        SessionCancelActionAvailability::Available
+                    ),
+                    Self::remote_control_message_from_session_cancel_availability(
+                        &inspection.cancel_session,
+                    ),
+                ))
+            }
+            (
+                RemoteControlRequestKind::AttachController
+                | RemoteControlRequestKind::ReconnectController,
+                RemoteControlTarget::Session { session_id, .. },
+                RemoteControlRequestPayload::None,
+            ) => {
+                let inspection = self
+                    .inspect_session_control_action_availability(session_id)
+                    .await?;
+                Ok(Self::remote_control_response_from_session_availability(
+                    request,
+                    inspection.request,
+                    Some(
+                        Self::remote_control_boundary_from_claim_aware_reconnect_admission(
+                            &inspection.attach_reconnect,
+                        ),
+                    ),
+                    matches!(
+                        inspection.attach_reconnect,
+                        ClaimAwareReconnectAdmissionInspection::Attachable(_)
+                    ),
+                    Self::remote_control_message_from_claim_aware_admission(
+                        &inspection.attach_reconnect,
+                    ),
+                ))
+            }
+            (
+                RemoteControlRequestKind::AttachViewer,
+                RemoteControlTarget::Session { session_id, .. },
+                RemoteControlRequestPayload::None,
+            ) => {
+                let control_request = self.inspect_control_request(session_id).await?;
+                let boundary = self.remote_control_boundary_for_session(session_id).await?;
+                Ok(RemoteControlResponseEnvelope {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    outcome: if matches!(boundary, Some(RemoteControlBoundarySummary::Missing)) {
+                        RemoteControlResponseOutcome::Blocked
+                    } else {
+                        RemoteControlResponseOutcome::Admitted
+                    },
+                    boundary,
+                    resolution_summary: control_request
+                        .as_ref()
+                        .and_then(|record| record.summary.clone()),
+                    control_request,
+                    message: None,
+                })
+            }
+            (
+                RemoteControlRequestKind::ApprovePendingToolApproval,
+                RemoteControlTarget::PendingApproval {
+                    session_id,
+                    call_id,
+                    request_id,
+                },
+                RemoteControlRequestPayload::PendingApprovalResolution { .. },
+            ) => {
+                let inspection = self
+                    .inspect_pending_tool_approval_command_target_action_availability(
+                        session_id,
+                        &PendingToolApprovalCommandSelector {
+                            call_id: call_id.clone(),
+                            request_id: request_id.clone(),
+                        },
+                    )
+                    .await?;
+                Ok(Self::remote_control_response_from_pending_availability(
+                    request,
+                    &inspection,
+                    matches!(
+                        inspection.approve,
+                        PendingToolApprovalActionAvailability::Available
+                    ),
+                    Self::remote_control_message_from_pending_availability(&inspection.approve),
+                ))
+            }
+            (
+                RemoteControlRequestKind::DenyPendingToolApproval,
+                RemoteControlTarget::PendingApproval {
+                    session_id,
+                    call_id,
+                    request_id,
+                },
+                RemoteControlRequestPayload::PendingApprovalResolution { .. },
+            ) => {
+                let inspection = self
+                    .inspect_pending_tool_approval_command_target_action_availability(
+                        session_id,
+                        &PendingToolApprovalCommandSelector {
+                            call_id: call_id.clone(),
+                            request_id: request_id.clone(),
+                        },
+                    )
+                    .await?;
+                Ok(Self::remote_control_response_from_pending_availability(
+                    request,
+                    &inspection,
+                    matches!(
+                        inspection.deny,
+                        PendingToolApprovalActionAvailability::Available
+                    ),
+                    Self::remote_control_message_from_pending_availability(&inspection.deny),
+                ))
+            }
+            (
+                RemoteControlRequestKind::ReleaseAttachedReconnect,
+                RemoteControlTarget::ReconnectLease { lease, .. },
+                RemoteControlRequestPayload::None,
+            ) => {
+                let inspection = self
+                    .inspect_attached_reconnect_lease_action_availability(lease)
+                    .await?;
+                Ok(
+                    Self::remote_control_response_from_attached_reconnect_availability(
+                        request,
+                        &inspection,
+                        matches!(
+                            inspection.release,
+                            AttachedReconnectActionAvailability::Available
+                        ),
+                        Self::remote_control_message_from_attached_reconnect_availability(
+                            &inspection.release,
+                        ),
+                    ),
+                )
+            }
+            (
+                RemoteControlRequestKind::InterruptAttachedReconnect,
+                RemoteControlTarget::ReconnectLease { lease, .. },
+                RemoteControlRequestPayload::SessionReason { .. },
+            ) => {
+                let inspection = self
+                    .inspect_attached_reconnect_lease_action_availability(lease)
+                    .await?;
+                Ok(
+                    Self::remote_control_response_from_attached_reconnect_availability(
+                        request,
+                        &inspection,
+                        matches!(
+                            inspection.interrupt,
+                            AttachedReconnectActionAvailability::Available
+                        ),
+                        Self::remote_control_message_from_attached_reconnect_availability(
+                            &inspection.interrupt,
+                        ),
+                    ),
+                )
+            }
+            (
+                RemoteControlRequestKind::DeferredCancelAttachedReconnect,
+                RemoteControlTarget::ReconnectLease { lease, .. },
+                RemoteControlRequestPayload::SessionReason { .. },
+            ) => {
+                let inspection = self
+                    .inspect_attached_reconnect_lease_action_availability(lease)
+                    .await?;
+                Ok(
+                    Self::remote_control_response_from_attached_reconnect_availability(
+                        request,
+                        &inspection,
+                        matches!(
+                            inspection.deferred_cancel,
+                            AttachedReconnectActionAvailability::Available
+                        ),
+                        Self::remote_control_message_from_attached_reconnect_availability(
+                            &inspection.deferred_cancel,
+                        ),
+                    ),
+                )
+            }
+            _ => Ok(Self::remote_control_rejected_response(
+                request,
+                self.remote_control_boundary_for_session(&request.session_id)
+                    .await?,
+                self.inspect_control_request(&request.session_id).await?,
+                "request kind, target, and payload do not form a supported admission tuple"
+                    .to_string(),
+            )),
+        }
+    }
+
     pub async fn attempt_same_process_control_action(
         &self,
         target: SameProcessControlActionTarget,
@@ -8581,6 +8820,15 @@ impl AgentRuntime {
     ) -> Result<AttachedReconnectHandleInspection> {
         let attached_handle = self.attached_reconnect_handle_from_lease(lease);
         self.inspect_attached_reconnect_handle(&attached_handle)
+            .await
+    }
+
+    pub async fn inspect_attached_reconnect_lease_action_availability(
+        &self,
+        lease: &AttachedReconnectLeaseToken,
+    ) -> Result<AttachedReconnectActionAvailabilityInspection> {
+        let attached_handle = self.attached_reconnect_handle_from_lease(lease);
+        self.inspect_attached_reconnect_action_availability(&attached_handle)
             .await
     }
 
@@ -9353,6 +9601,479 @@ impl AgentRuntime {
             }
             ClaimAwareReconnectAdmissionInspection::Missing => {
                 ControlRequestBoundaryMatrix::Missing
+            }
+        }
+    }
+
+    fn remote_control_target_matches_session(request: &RemoteControlRequestEnvelope) -> bool {
+        match &request.target {
+            RemoteControlTarget::Session { session_id, .. }
+            | RemoteControlTarget::PendingApproval { session_id, .. }
+            | RemoteControlTarget::ReconnectLease { session_id, .. } => {
+                session_id == &request.session_id
+            }
+        }
+    }
+
+    async fn remote_control_boundary_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<RemoteControlBoundarySummary>> {
+        Ok(Some(Self::remote_control_boundary_from_session_boundary(
+            &self.inspect_session_control_boundary(session_id).await?,
+        )))
+    }
+
+    fn remote_control_rejected_response(
+        request: &RemoteControlRequestEnvelope,
+        boundary: Option<RemoteControlBoundarySummary>,
+        control_request: Option<ControlRequestRecord>,
+        message: String,
+    ) -> RemoteControlResponseEnvelope {
+        RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Rejected,
+            boundary,
+            resolution_summary: control_request
+                .as_ref()
+                .and_then(|record| record.summary.clone()),
+            control_request,
+            message: Some(message),
+        }
+    }
+
+    fn remote_control_response_from_session_availability(
+        request: &RemoteControlRequestEnvelope,
+        control_request: Option<ControlRequestRecord>,
+        boundary: Option<RemoteControlBoundarySummary>,
+        admitted: bool,
+        message: Option<String>,
+    ) -> RemoteControlResponseEnvelope {
+        RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: if admitted {
+                RemoteControlResponseOutcome::Admitted
+            } else {
+                RemoteControlResponseOutcome::Blocked
+            },
+            boundary,
+            resolution_summary: control_request
+                .as_ref()
+                .and_then(|record| record.summary.clone()),
+            control_request,
+            message,
+        }
+    }
+
+    fn remote_control_response_from_pending_availability(
+        request: &RemoteControlRequestEnvelope,
+        inspection: &PendingToolApprovalActionAvailabilityInspection,
+        admitted: bool,
+        message: Option<String>,
+    ) -> RemoteControlResponseEnvelope {
+        let control_request = Self::remote_control_request_from_pending_matrix(&inspection.state);
+        RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: if admitted {
+                RemoteControlResponseOutcome::Admitted
+            } else {
+                RemoteControlResponseOutcome::Blocked
+            },
+            boundary: Some(Self::remote_control_boundary_from_pending_matrix(
+                &inspection.state,
+            )),
+            resolution_summary: control_request
+                .as_ref()
+                .and_then(|record| record.summary.clone()),
+            control_request,
+            message,
+        }
+    }
+
+    fn remote_control_response_from_attached_reconnect_availability(
+        request: &RemoteControlRequestEnvelope,
+        inspection: &AttachedReconnectActionAvailabilityInspection,
+        admitted: bool,
+        message: Option<String>,
+    ) -> RemoteControlResponseEnvelope {
+        RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: if admitted {
+                RemoteControlResponseOutcome::Admitted
+            } else {
+                RemoteControlResponseOutcome::Blocked
+            },
+            boundary: Some(
+                Self::remote_control_boundary_from_attached_reconnect_handle(&inspection.boundary),
+            ),
+            resolution_summary: inspection
+                .request
+                .as_ref()
+                .and_then(|record| record.summary.clone()),
+            control_request: inspection.request.clone(),
+            message,
+        }
+    }
+
+    fn remote_control_request_from_pending_matrix(
+        state: &PendingControlRequestHandleInspectionMatrix,
+    ) -> Option<ControlRequestRecord> {
+        match state {
+            PendingControlRequestHandleInspectionMatrix::Current { request, .. }
+            | PendingControlRequestHandleInspectionMatrix::MissingSnapshot { request, .. } => {
+                Some(request.clone())
+            }
+            PendingControlRequestHandleInspectionMatrix::StaleHandle {
+                current_request, ..
+            } => Some(current_request.clone()),
+            PendingControlRequestHandleInspectionMatrix::NotWaiting { request }
+            | PendingControlRequestHandleInspectionMatrix::Cancelled { request, .. } => {
+                request.clone()
+            }
+        }
+    }
+
+    fn remote_control_boundary_from_pending_matrix(
+        state: &PendingControlRequestHandleInspectionMatrix,
+    ) -> RemoteControlBoundarySummary {
+        match state {
+            PendingControlRequestHandleInspectionMatrix::Current { current_handle, .. }
+            | PendingControlRequestHandleInspectionMatrix::MissingSnapshot {
+                current_handle, ..
+            }
+            | PendingControlRequestHandleInspectionMatrix::StaleHandle { current_handle, .. } => {
+                RemoteControlBoundarySummary::WaitingForApproval {
+                    task_id: current_handle.task_id.clone(),
+                    call_id: current_handle.pending_approval.call.id.clone(),
+                    request_id: current_handle.pending_approval.request_id.clone(),
+                }
+            }
+            PendingControlRequestHandleInspectionMatrix::NotWaiting { request } => request
+                .as_ref()
+                .and_then(|request| {
+                    request.target.task_id.clone().map(|task_id| {
+                        Self::remote_control_terminal_summary_from_request(task_id, request)
+                    })
+                })
+                .unwrap_or(RemoteControlBoundarySummary::Missing),
+            PendingControlRequestHandleInspectionMatrix::Cancelled { request, task_id } => {
+                if let Some(request) = request {
+                    if let Some(ControlRequestResolutionSummary::Cancelled { reason }) =
+                        request.summary.clone()
+                    {
+                        return RemoteControlBoundarySummary::Cancelled {
+                            task_id: task_id.clone(),
+                            live_generation: request.target.live_generation,
+                            final_output: reason
+                                .map(|reason| format!("session cancelled: {reason}")),
+                        };
+                    }
+                }
+                RemoteControlBoundarySummary::Cancelled {
+                    task_id: task_id.clone(),
+                    live_generation: None,
+                    final_output: None,
+                }
+            }
+        }
+    }
+
+    fn remote_control_terminal_summary_from_request(
+        task_id: TaskId,
+        request: &ControlRequestRecord,
+    ) -> RemoteControlBoundarySummary {
+        match request.summary.clone() {
+            Some(ControlRequestResolutionSummary::Approved) => {
+                RemoteControlBoundarySummary::Completed {
+                    task_id,
+                    final_output: None,
+                }
+            }
+            Some(ControlRequestResolutionSummary::Denied { reason }) => {
+                RemoteControlBoundarySummary::Failed {
+                    task_id,
+                    final_output: Some(reason),
+                }
+            }
+            Some(ControlRequestResolutionSummary::Cancelled { reason }) => {
+                RemoteControlBoundarySummary::Cancelled {
+                    task_id,
+                    live_generation: request.target.live_generation,
+                    final_output: reason.map(|reason| format!("session cancelled: {reason}")),
+                }
+            }
+            None => RemoteControlBoundarySummary::Missing,
+        }
+    }
+
+    fn remote_control_boundary_from_session_boundary(
+        boundary: &SessionControlBoundaryInspection,
+    ) -> RemoteControlBoundarySummary {
+        match boundary {
+            SessionControlBoundaryInspection::Attached(handle) => {
+                RemoteControlBoundarySummary::Attachable {
+                    task_id: handle.task_id.clone(),
+                    generation: handle.generation,
+                }
+            }
+            SessionControlBoundaryInspection::WaitingForApproval(handle) => {
+                RemoteControlBoundarySummary::WaitingForApproval {
+                    task_id: handle.task_id.clone(),
+                    call_id: handle.pending_approval.call.id.clone(),
+                    request_id: handle.pending_approval.request_id.clone(),
+                }
+            }
+            SessionControlBoundaryInspection::Cancelled(boundary) => {
+                RemoteControlBoundarySummary::Cancelled {
+                    task_id: boundary.task_id.clone(),
+                    live_generation: boundary.live_generation,
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            SessionControlBoundaryInspection::Terminalizing(handle) => {
+                RemoteControlBoundarySummary::Terminalizing {
+                    task_id: handle.task_id.clone(),
+                    generation: handle.generation,
+                }
+            }
+            SessionControlBoundaryInspection::Completed(boundary) => {
+                RemoteControlBoundarySummary::Completed {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            SessionControlBoundaryInspection::Failed(boundary) => {
+                RemoteControlBoundarySummary::Failed {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            SessionControlBoundaryInspection::TimedOut(boundary) => {
+                RemoteControlBoundarySummary::TimedOut {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            SessionControlBoundaryInspection::Missing => RemoteControlBoundarySummary::Missing,
+        }
+    }
+
+    fn remote_control_boundary_from_claim_aware_reconnect_admission(
+        inspection: &ClaimAwareReconnectAdmissionInspection,
+    ) -> RemoteControlBoundarySummary {
+        match inspection {
+            ClaimAwareReconnectAdmissionInspection::Attachable(handle) => {
+                RemoteControlBoundarySummary::Attachable {
+                    task_id: handle.task_id.clone(),
+                    generation: handle.generation,
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::OwnershipConflict(conflict) => {
+                RemoteControlBoundarySummary::OwnershipConflict {
+                    task_id: conflict.task_id.clone(),
+                    generation: conflict.generation,
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(handle) => {
+                RemoteControlBoundarySummary::WaitingForApproval {
+                    task_id: handle.task_id.clone(),
+                    call_id: handle.pending_approval.call.id.clone(),
+                    request_id: handle.pending_approval.request_id.clone(),
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::BlockedByTerminalizing(handle) => {
+                RemoteControlBoundarySummary::Terminalizing {
+                    task_id: handle.task_id.clone(),
+                    generation: handle.generation,
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::Cancelled(boundary) => {
+                RemoteControlBoundarySummary::Cancelled {
+                    task_id: boundary.task_id.clone(),
+                    live_generation: boundary.live_generation,
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::Completed(boundary) => {
+                RemoteControlBoundarySummary::Completed {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::Failed(boundary) => {
+                RemoteControlBoundarySummary::Failed {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::TimedOut(boundary) => {
+                RemoteControlBoundarySummary::TimedOut {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            ClaimAwareReconnectAdmissionInspection::Missing => {
+                RemoteControlBoundarySummary::Missing
+            }
+        }
+    }
+
+    fn remote_control_boundary_from_attached_reconnect_handle(
+        inspection: &AttachedReconnectHandleInspection,
+    ) -> RemoteControlBoundarySummary {
+        match inspection {
+            AttachedReconnectHandleInspection::CurrentOwner(handle) => {
+                RemoteControlBoundarySummary::CurrentOwner {
+                    task_id: handle.live.task_id.clone(),
+                    generation: handle.live.generation,
+                    claim_id: handle.claim.claim_id,
+                }
+            }
+            AttachedReconnectHandleInspection::Released(handle) => {
+                RemoteControlBoundarySummary::Released {
+                    task_id: handle.task_id.clone(),
+                    generation: handle.generation,
+                }
+            }
+            AttachedReconnectHandleInspection::Reclaimed(conflict) => {
+                RemoteControlBoundarySummary::Reclaimed {
+                    task_id: conflict.task_id.clone(),
+                    generation: conflict.generation,
+                }
+            }
+            AttachedReconnectHandleInspection::StaleLiveGeneration(handle) => {
+                RemoteControlBoundarySummary::StaleLiveGeneration {
+                    task_id: handle.task_id.clone(),
+                    generation: handle.generation,
+                }
+            }
+            AttachedReconnectHandleInspection::WaitingForApproval(handle) => {
+                RemoteControlBoundarySummary::WaitingForApproval {
+                    task_id: handle.task_id.clone(),
+                    call_id: handle.pending_approval.call.id.clone(),
+                    request_id: handle.pending_approval.request_id.clone(),
+                }
+            }
+            AttachedReconnectHandleInspection::Terminalizing(handle) => {
+                RemoteControlBoundarySummary::Terminalizing {
+                    task_id: handle.task_id.clone(),
+                    generation: handle.generation,
+                }
+            }
+            AttachedReconnectHandleInspection::Cancelled(boundary) => {
+                RemoteControlBoundarySummary::Cancelled {
+                    task_id: boundary.task_id.clone(),
+                    live_generation: boundary.live_generation,
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            AttachedReconnectHandleInspection::Completed(boundary) => {
+                RemoteControlBoundarySummary::Completed {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            AttachedReconnectHandleInspection::Failed(boundary) => {
+                RemoteControlBoundarySummary::Failed {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            AttachedReconnectHandleInspection::TimedOut(boundary) => {
+                RemoteControlBoundarySummary::TimedOut {
+                    task_id: boundary.task_id.clone(),
+                    final_output: boundary.final_output.clone(),
+                }
+            }
+            AttachedReconnectHandleInspection::Missing => RemoteControlBoundarySummary::Missing,
+        }
+    }
+
+    fn remote_control_message_from_session_cancel_availability(
+        availability: &SessionCancelActionAvailability,
+    ) -> Option<String> {
+        match availability {
+            SessionCancelActionAvailability::Available => None,
+            SessionCancelActionAvailability::Cancelled(_) => {
+                Some("session is already cancelled".to_string())
+            }
+            SessionCancelActionAvailability::BlockedByTerminalizing(_) => {
+                Some("session is terminalizing".to_string())
+            }
+            SessionCancelActionAvailability::Completed(_) => {
+                Some("session is completed".to_string())
+            }
+            SessionCancelActionAvailability::Failed(_) => Some("session has failed".to_string()),
+            SessionCancelActionAvailability::TimedOut(_) => {
+                Some("session has timed out".to_string())
+            }
+            SessionCancelActionAvailability::Missing => Some("session is missing".to_string()),
+        }
+    }
+
+    fn remote_control_message_from_claim_aware_admission(
+        inspection: &ClaimAwareReconnectAdmissionInspection,
+    ) -> Option<String> {
+        match inspection {
+            ClaimAwareReconnectAdmissionInspection::Attachable(_) => None,
+            ClaimAwareReconnectAdmissionInspection::OwnershipConflict(_) => {
+                Some("controller ownership conflict".to_string())
+            }
+            ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(_) => {
+                Some("session is waiting for approval".to_string())
+            }
+            ClaimAwareReconnectAdmissionInspection::BlockedByTerminalizing(_) => {
+                Some("session is terminalizing".to_string())
+            }
+            ClaimAwareReconnectAdmissionInspection::Cancelled(_) => {
+                Some("session is cancelled".to_string())
+            }
+            ClaimAwareReconnectAdmissionInspection::Completed(_) => {
+                Some("session is completed".to_string())
+            }
+            ClaimAwareReconnectAdmissionInspection::Failed(_) => {
+                Some("session has failed".to_string())
+            }
+            ClaimAwareReconnectAdmissionInspection::TimedOut(_) => {
+                Some("session has timed out".to_string())
+            }
+            ClaimAwareReconnectAdmissionInspection::Missing => {
+                Some("session is missing".to_string())
+            }
+        }
+    }
+
+    fn remote_control_message_from_pending_availability(
+        availability: &PendingToolApprovalActionAvailability,
+    ) -> Option<String> {
+        match availability {
+            PendingToolApprovalActionAvailability::Available => None,
+            PendingToolApprovalActionAvailability::BlockedByMissingSnapshot => {
+                Some("pending approval is missing snapshot state".to_string())
+            }
+            PendingToolApprovalActionAvailability::BlockedByStaleHandle => {
+                Some("pending approval selector is stale".to_string())
+            }
+            PendingToolApprovalActionAvailability::BlockedByNotWaiting => {
+                Some("session is not waiting for this approval".to_string())
+            }
+            PendingToolApprovalActionAvailability::BlockedByCancelled => {
+                Some("session is cancelled".to_string())
+            }
+        }
+    }
+
+    fn remote_control_message_from_attached_reconnect_availability(
+        availability: &AttachedReconnectActionAvailability,
+    ) -> Option<String> {
+        match availability {
+            AttachedReconnectActionAvailability::Available => None,
+            AttachedReconnectActionAvailability::Blocked(_) => {
+                Some("attached reconnect action is blocked".to_string())
             }
         }
     }
@@ -10498,7 +11219,10 @@ mod tests {
     use xagents_core::{
         ControlRequestKind, ControlRequestRecord, ControlRequestResolutionSummary,
         ControlRequestState, ExecutionState, PlanControlKindHistoryEntry, PlanControlMetadata,
-        ResumedAppendState, ToolPermissionLevel, ToolSpec,
+        RemoteControlActorRole, RemoteControlBoundarySummary, RemoteControlRequestEnvelope,
+        RemoteControlRequestId, RemoteControlRequestKind, RemoteControlRequestPayload,
+        RemoteControlResponseOutcome, RemoteControlTarget, ResumedAppendState, ToolPermissionLevel,
+        ToolSpec,
     };
     use xagents_session::FileSessionStore;
     use xagents_tools::{BasicToolExecutor, ToolOutputStream};
@@ -20317,7 +21041,7 @@ mod tests {
         let deferred_action_started = runtime
             .start_task_live_with_session_id(
                 deferred_action_session_id.clone(),
-                "shell:printf 'action initial\\n'; sleep 1".to_string(),
+                "shell:printf 'action initial\\n'; sleep 3".to_string(),
                 shell_auto_approved_profile(),
             )
             .await
@@ -20334,7 +21058,7 @@ mod tests {
         let deferred_wrapper_started = runtime
             .start_task_live_with_session_id(
                 deferred_wrapper_session_id.clone(),
-                "shell:printf 'wrapper initial\\n'; sleep 1".to_string(),
+                "shell:printf 'wrapper initial\\n'; sleep 3".to_string(),
                 shell_auto_approved_profile(),
             )
             .await
@@ -21937,6 +22661,184 @@ mod tests {
                 session_id,
                 task_id,
                 final_output: Some("completed command availability".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_control_cancel_admission_is_admitted_for_live_controller_request() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let response = runtime
+            .inspect_remote_control_request_admission(&RemoteControlRequestEnvelope {
+                request_id: RemoteControlRequestId("remote-cancel-1".to_string()),
+                session_id: session_id.clone(),
+                actor_role: RemoteControlActorRole::Controller,
+                kind: RemoteControlRequestKind::CancelSession,
+                target: RemoteControlTarget::Session {
+                    session_id: session_id.clone(),
+                    generation: None,
+                },
+                payload: RemoteControlRequestPayload::SessionReason {
+                    reason: "remote cancel".to_string(),
+                },
+            })
+            .await
+            .expect("inspect remote cancel admission");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Admitted);
+        assert_eq!(
+            response.boundary,
+            Some(RemoteControlBoundarySummary::Attachable {
+                task_id,
+                generation: 1,
+            })
+        );
+        assert!(response.control_request.is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_control_viewer_cancel_request_is_rejected() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let response = runtime
+            .inspect_remote_control_request_admission(&RemoteControlRequestEnvelope {
+                request_id: RemoteControlRequestId("remote-cancel-2".to_string()),
+                session_id: session_id.clone(),
+                actor_role: RemoteControlActorRole::Viewer,
+                kind: RemoteControlRequestKind::CancelSession,
+                target: RemoteControlTarget::Session {
+                    session_id: session_id.clone(),
+                    generation: None,
+                },
+                payload: RemoteControlRequestPayload::SessionReason {
+                    reason: "viewer cancel".to_string(),
+                },
+            })
+            .await
+            .expect("inspect remote viewer cancel");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Rejected);
+        assert_eq!(
+            response.boundary,
+            Some(RemoteControlBoundarySummary::Attachable {
+                task_id,
+                generation: 1,
+            })
+        );
+        assert_eq!(
+            response.message.as_deref(),
+            Some("viewer role cannot issue mutating control requests")
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_control_pending_approve_admission_projects_waiting_request() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'remote pending approve admission\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start pending session");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected pending approval handle");
+        };
+
+        let response = runtime
+            .inspect_remote_control_request_admission(&RemoteControlRequestEnvelope {
+                request_id: RemoteControlRequestId("remote-pending-approve-1".to_string()),
+                session_id: handle.session_id.clone(),
+                actor_role: RemoteControlActorRole::Controller,
+                kind: RemoteControlRequestKind::ApprovePendingToolApproval,
+                target: RemoteControlTarget::PendingApproval {
+                    session_id: handle.session_id.clone(),
+                    call_id: handle.pending_approval.call.id.clone(),
+                    request_id: handle.pending_approval.request_id.clone(),
+                },
+                payload: RemoteControlRequestPayload::PendingApprovalResolution {
+                    reason: None,
+                    profile: shell_auto_approved_profile(),
+                },
+            })
+            .await
+            .expect("inspect remote pending approve admission");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Admitted);
+        assert_eq!(
+            response.boundary,
+            Some(RemoteControlBoundarySummary::WaitingForApproval {
+                task_id: handle.task_id.clone(),
+                call_id: handle.pending_approval.call.id.clone(),
+                request_id: handle.pending_approval.request_id.clone(),
+            })
+        );
+        assert_eq!(
+            response
+                .control_request
+                .as_ref()
+                .map(|request| request.kind.clone()),
+            Some(ControlRequestKind::ToolApproval)
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_control_attached_interrupt_admission_projects_current_owner() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let lease = runtime.attached_reconnect_lease_token(&handle);
+
+        let response = runtime
+            .inspect_remote_control_request_admission(&RemoteControlRequestEnvelope {
+                request_id: RemoteControlRequestId("remote-attached-interrupt-1".to_string()),
+                session_id: session_id.clone(),
+                actor_role: RemoteControlActorRole::Controller,
+                kind: RemoteControlRequestKind::InterruptAttachedReconnect,
+                target: RemoteControlTarget::ReconnectLease {
+                    session_id: session_id.clone(),
+                    lease,
+                },
+                payload: RemoteControlRequestPayload::SessionReason {
+                    reason: "interrupt attached".to_string(),
+                },
+            })
+            .await
+            .expect("inspect remote attached interrupt admission");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Admitted);
+        assert_eq!(
+            response.boundary,
+            Some(RemoteControlBoundarySummary::CurrentOwner {
+                task_id,
+                generation: 1,
+                claim_id: handle.claim.claim_id,
             })
         );
     }
