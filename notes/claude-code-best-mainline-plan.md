@@ -643,6 +643,7 @@ cargo fmt --check
 - [x] 沿同样思路，把更高层 control-request 线重新接回 `PendingToolApprovalHandle`：新增 unified pending-tool-approval action availability inspection。调用方现在可以对一个 pending handle 一次性看到当前 request/current-handle state，以及 `Approve / Deny` 两个 control-request action 当前是否可用，而不必 fan-out 到多个 inspection。实现继续复用 `inspect_pending_tool_approval_handle_matrix(...)` 的单次 observation discipline，不改 approve/deny API 本身。
 - [x] 在 pending-tool-approval action availability 之上，新增统一的 typed action attempt surface，当前覆盖 `Approve` 和 `Deny`。调用方现在可以直接对 `PendingToolApprovalHandle` 发起一个 runtime-only action attempt，并拿到 typed success / blocked 结果，而不必手动拼 availability inspection + `approve_pending_tool_approval_handle(...)` / `deny_pending_tool_approval_handle(...)`。实现继续复用同一条 single-observation availability 语义和既有 approve/deny 执行路径，direct API 保持不变。
 - [x] 开始统一更高层 same-process control-request 语言：在不替换现有 session / pending 两条 typed attempt API 的前提下，新增一个 top-level enum-based family wrapper，让调用方可以通过同一个 runtime-only 入口分派 `SessionControlAction` 或 `PendingToolApprovalAction`，并拿到保留原有 typed result 的顶层结果。当前只做薄分派层，不改底层 blocked semantics、transport surface 或 protocol。
+- [x] 在 top-level same-process control action family 之上，补统一的 availability/inspection wrapper。调用方现在可以直接对一个 `SameProcessControlActionTarget` 做 inspection，并拿到顶层 typed availability 结果，而不需要先判断是 session scope 还是 pending-tool-approval scope 再分支调用底层 inspection。实现继续复用现有 session / pending availability surface，本轮不改底层 inspection shape，也不碰 transport 语义。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：

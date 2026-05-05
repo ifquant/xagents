@@ -330,6 +330,26 @@ pub enum SameProcessControlActionTarget {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum SameProcessControlActionAvailability {
+    SessionCancel(SessionCancelActionAvailability),
+    SessionAttachReconnect(ClaimAwareReconnectAdmissionInspection),
+    PendingApprove(PendingToolApprovalActionAvailability),
+    PendingDeny(PendingToolApprovalActionAvailability),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SameProcessControlActionAvailabilityInspection {
+    Session {
+        inspection: SessionControlActionAvailabilityInspection,
+        availability: SameProcessControlActionAvailability,
+    },
+    PendingToolApproval {
+        inspection: PendingToolApprovalActionAvailabilityInspection,
+        availability: SameProcessControlActionAvailability,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub enum SameProcessControlActionAttemptResult {
     Session(SessionControlActionAttemptResult),
@@ -7837,6 +7857,56 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn inspect_same_process_control_action_availability(
+        &self,
+        target: &SameProcessControlActionTarget,
+    ) -> Result<SameProcessControlActionAvailabilityInspection> {
+        match target {
+            SameProcessControlActionTarget::Session { session_id, action } => {
+                let inspection = self
+                    .inspect_session_control_action_availability(session_id)
+                    .await?;
+                let availability = match action {
+                    SessionControlAction::CancelSession { .. } => {
+                        SameProcessControlActionAvailability::SessionCancel(
+                            inspection.cancel_session.clone(),
+                        )
+                    }
+                    SessionControlAction::AttachReconnect => {
+                        SameProcessControlActionAvailability::SessionAttachReconnect(
+                            inspection.attach_reconnect.clone(),
+                        )
+                    }
+                };
+                Ok(SameProcessControlActionAvailabilityInspection::Session {
+                    inspection,
+                    availability,
+                })
+            }
+            SameProcessControlActionTarget::PendingToolApproval { handle, action } => {
+                let inspection = self
+                    .inspect_pending_tool_approval_action_availability(handle)
+                    .await?;
+                let availability = match action {
+                    PendingToolApprovalAction::Approve { .. } => {
+                        SameProcessControlActionAvailability::PendingApprove(
+                            inspection.approve.clone(),
+                        )
+                    }
+                    PendingToolApprovalAction::Deny { .. } => {
+                        SameProcessControlActionAvailability::PendingDeny(inspection.deny.clone())
+                    }
+                };
+                Ok(
+                    SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+                        inspection,
+                        availability,
+                    },
+                )
+            }
+        }
+    }
+
     pub async fn attempt_same_process_control_action(
         &self,
         target: SameProcessControlActionTarget,
@@ -14179,6 +14249,289 @@ mod tests {
         assert_eq!(attempted, direct);
         assert_eq!(
             attempted,
+            PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+        );
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_availability_matches_session_cancel_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'session inspect cancel\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start pending task");
+        let attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::Session {
+                    session_id: pending.session_id.clone(),
+                    action: SessionControlAction::CancelSession {
+                        reason: "unused reason".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect same-process session cancel");
+        let SameProcessControlActionAvailabilityInspection::Session {
+            inspection: attempted_inspection,
+            availability: SameProcessControlActionAvailability::SessionCancel(attempted),
+        } = attempted
+        else {
+            panic!("expected session cancel inspection");
+        };
+        let direct = runtime
+            .inspect_session_control_action_availability(&pending.session_id)
+            .await
+            .expect("direct session availability");
+
+        assert_eq!(attempted_inspection, direct);
+        assert_eq!(attempted, direct.cancel_session);
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_availability_matches_session_attach_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let lease = runtime.register_live_session(&session_id, &task_id);
+
+        let attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::Session {
+                    session_id: session_id.clone(),
+                    action: SessionControlAction::AttachReconnect,
+                },
+            )
+            .await
+            .expect("inspect same-process session attach");
+        let SameProcessControlActionAvailabilityInspection::Session {
+            inspection: attempted_inspection,
+            availability: SameProcessControlActionAvailability::SessionAttachReconnect(attempted),
+        } = attempted
+        else {
+            panic!("expected session attach inspection");
+        };
+        let direct = runtime
+            .inspect_session_control_action_availability(&session_id)
+            .await
+            .expect("direct session availability");
+
+        assert_eq!(attempted_inspection, direct);
+        assert_eq!(
+            attempted,
+            ClaimAwareReconnectAdmissionInspection::Attachable(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: lease.generation,
+            })
+        );
+        assert_eq!(attempted, direct.attach_reconnect);
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_availability_matches_pending_approve_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'pending inspect approve\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start pending task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting handle");
+        };
+
+        let attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::PendingToolApproval {
+                    handle: handle.clone(),
+                    action: PendingToolApprovalAction::Approve {
+                        profile: shell_auto_approved_profile(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect same-process pending approve");
+        let SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+            inspection: attempted_inspection,
+            availability: SameProcessControlActionAvailability::PendingApprove(attempted),
+        } = attempted
+        else {
+            panic!("expected pending approve inspection");
+        };
+        let direct = runtime
+            .inspect_pending_tool_approval_action_availability(&handle)
+            .await
+            .expect("direct pending availability");
+
+        assert_eq!(attempted_inspection, direct);
+        assert_eq!(attempted, direct.approve);
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_availability_matches_pending_deny_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'pending inspect deny\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start pending task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting handle");
+        };
+
+        let attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::PendingToolApproval {
+                    handle: handle.clone(),
+                    action: PendingToolApprovalAction::Deny {
+                        reason: "unused deny reason".to_string(),
+                        profile: shell_auto_approved_profile(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect same-process pending deny");
+        let SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+            inspection: attempted_inspection,
+            availability: SameProcessControlActionAvailability::PendingDeny(attempted),
+        } = attempted
+        else {
+            panic!("expected pending deny inspection");
+        };
+        let direct = runtime
+            .inspect_pending_tool_approval_action_availability(&handle)
+            .await
+            .expect("direct pending availability");
+
+        assert_eq!(attempted_inspection, direct);
+        assert_eq!(attempted, direct.deny);
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_availability_matches_blocked_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut pending_profile = shell_auto_approved_profile();
+        pending_profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'blocked session attach inspect\\n'".to_string(),
+                pending_profile,
+            )
+            .await
+            .expect("start pending task");
+        let attempted_session = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::Session {
+                    session_id: pending.session_id.clone(),
+                    action: SessionControlAction::AttachReconnect,
+                },
+            )
+            .await
+            .expect("inspect same-process blocked session attach");
+        let SameProcessControlActionAvailabilityInspection::Session {
+            inspection: attempted_session_inspection,
+            availability:
+                SameProcessControlActionAvailability::SessionAttachReconnect(attempted_session),
+        } = attempted_session
+        else {
+            panic!("expected blocked session attach inspection");
+        };
+        let direct_session = runtime
+            .inspect_session_control_action_availability(&pending.session_id)
+            .await
+            .expect("direct blocked session availability");
+
+        assert_eq!(attempted_session_inspection, direct_session);
+        assert_eq!(attempted_session, direct_session.attach_reconnect);
+        assert!(matches!(
+            attempted_session,
+            ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(_)
+        ));
+
+        let session_id = SessionId::new();
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf blocked pending approve inspect" }),
+            requested_by: AgentId::new(),
+        };
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        let pending_inspection = runtime
+            .inspect_pending_tool_approval(&session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = pending_inspection else {
+            panic!("expected event-only waiting handle");
+        };
+
+        let attempted_pending = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::PendingToolApproval {
+                    handle: handle.clone(),
+                    action: PendingToolApprovalAction::Approve {
+                        profile: shell_auto_approved_profile(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect same-process blocked pending approve");
+        let SameProcessControlActionAvailabilityInspection::PendingToolApproval {
+            inspection: attempted_pending_inspection,
+            availability: SameProcessControlActionAvailability::PendingApprove(attempted_pending),
+        } = attempted_pending
+        else {
+            panic!("expected blocked pending approve inspection");
+        };
+        let direct_pending = runtime
+            .inspect_pending_tool_approval_action_availability(&handle)
+            .await
+            .expect("direct blocked pending availability");
+
+        assert_eq!(attempted_pending_inspection, direct_pending);
+        assert_eq!(attempted_pending, direct_pending.approve);
+        assert_eq!(
+            attempted_pending,
             PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
         );
     }
