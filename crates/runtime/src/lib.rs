@@ -26,16 +26,17 @@ use xagents_core::{
     PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
     PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
     PlanningTraceId, QueueUpdateAction, RecoveryClass, RemoteControlActorRole,
-    RemoteControlBoundarySummary, RemoteControlRequestEnvelope, RemoteControlRequestKind,
-    RemoteControlRequestPayload, RemoteControlRequestRecord, RemoteControlResponseEnvelope,
-    RemoteControlResponseOutcome, RemoteControlTarget, ResumeConfirmationPattern,
-    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
-    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
-    RuntimeCommand, RuntimeCommandId, RuntimeCommandKind, RuntimeCommandMetadata,
-    RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope, SessionCompaction, SessionId,
-    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
-    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
-    ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    RemoteControlBoundarySummary, RemoteControlCancelEnvelope, RemoteControlRequestEnvelope,
+    RemoteControlRequestId, RemoteControlRequestKind, RemoteControlRequestPayload,
+    RemoteControlRequestRecord, RemoteControlResponseEnvelope, RemoteControlResponseOutcome,
+    RemoteControlTarget, ResumeConfirmationPattern, ResumeConfirmationSource,
+    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
+    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
+    RuntimeCommandKind, RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult,
+    RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -1284,6 +1285,8 @@ pub struct AgentRuntime {
     session_cancel_resolution_locks: Arc<Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     live_sessions: Arc<Mutex<HashMap<SessionId, LiveSessionState>>>,
     reconnect_ownership: Arc<Mutex<HashMap<SessionId, ReconnectOwnershipState>>>,
+    remote_control_requests:
+        Arc<Mutex<HashMap<RemoteControlRequestId, RemoteControlRequestRecord>>>,
     session_command_queues: Arc<Mutex<HashMap<SessionCommandQueueKey, VecDeque<RuntimeCommand>>>>,
     pending_deferred_live_cancels: Arc<Mutex<HashSet<SessionCommandQueueKey>>>,
     command_registry: RuntimeCommandRegistry,
@@ -1438,6 +1441,7 @@ impl AgentRuntime {
             session_cancel_resolution_locks: Arc::new(Mutex::new(HashMap::new())),
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             reconnect_ownership: Arc::new(Mutex::new(HashMap::new())),
+            remote_control_requests: Arc::new(Mutex::new(HashMap::new())),
             session_command_queues: Arc::new(Mutex::new(HashMap::new())),
             pending_deferred_live_cancels: Arc::new(Mutex::new(HashSet::new())),
             command_registry: RuntimeCommandRegistry::with_builtins(),
@@ -8739,6 +8743,44 @@ impl AgentRuntime {
         Ok(RemoteControlRequestRecord::from_response(
             request, &response,
         ))
+    }
+
+    pub async fn register_remote_control_request(
+        &self,
+        request: &RemoteControlRequestEnvelope,
+    ) -> Result<RemoteControlRequestRecord> {
+        let record = self.inspect_remote_control_request_record(request).await?;
+        self.remote_control_requests
+            .lock()
+            .expect("remote control request registry")
+            .insert(record.request_id.clone(), record.clone());
+        Ok(record)
+    }
+
+    #[must_use]
+    pub fn inspect_registered_remote_control_request(
+        &self,
+        request_id: &RemoteControlRequestId,
+    ) -> Option<RemoteControlRequestRecord> {
+        self.remote_control_requests
+            .lock()
+            .expect("remote control request registry")
+            .get(request_id)
+            .cloned()
+    }
+
+    pub fn apply_remote_control_cancel(
+        &self,
+        cancel: &RemoteControlCancelEnvelope,
+    ) -> Option<RemoteControlRequestRecord> {
+        let mut registry = self
+            .remote_control_requests
+            .lock()
+            .expect("remote control request registry");
+        let existing = registry.get(&cancel.cancelled_request_id)?.clone();
+        let cancelled = existing.apply_cancel(cancel)?;
+        registry.insert(cancelled.request_id.clone(), cancelled.clone());
+        Some(cancelled)
     }
 
     pub async fn attempt_same_process_control_action(
@@ -22970,6 +23012,103 @@ mod tests {
             RemoteControlRequestLifecycleState::Cancelled
         );
         assert_eq!(cancelled.cancel_reason, Some("connection lost".to_string()));
+    }
+
+    #[tokio::test]
+    async fn register_remote_control_request_stores_admission_record() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-registry-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "registry cancel".to_string(),
+            },
+        };
+
+        let record = runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register remote control request");
+        let stored = runtime
+            .inspect_registered_remote_control_request(&request.request_id)
+            .expect("stored remote request record");
+
+        assert_eq!(stored, record);
+        assert_eq!(stored.state, RemoteControlRequestLifecycleState::Admitted);
+    }
+
+    #[tokio::test]
+    async fn apply_remote_control_cancel_updates_registered_record() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-registry-2".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "registry cancel update".to_string(),
+            },
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register request before cancel");
+
+        let cancelled = runtime
+            .apply_remote_control_cancel(&RemoteControlCancelEnvelope {
+                request_id: RemoteControlRequestId("remote-registry-cancel-2".to_string()),
+                cancelled_request_id: request.request_id.clone(),
+                reason: "disconnect".to_string(),
+            })
+            .expect("apply remote control cancel");
+
+        assert_eq!(
+            cancelled.state,
+            RemoteControlRequestLifecycleState::Cancelled
+        );
+        assert_eq!(cancelled.cancel_reason, Some("disconnect".to_string()));
+        assert_eq!(
+            runtime
+                .inspect_registered_remote_control_request(&request.request_id)
+                .expect("updated stored record"),
+            cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_remote_control_cancel_ignores_unknown_request_id() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        assert!(
+            runtime
+                .apply_remote_control_cancel(&RemoteControlCancelEnvelope {
+                    request_id: RemoteControlRequestId("remote-registry-cancel-3".to_string()),
+                    cancelled_request_id: RemoteControlRequestId("missing-request".to_string()),
+                    reason: "disconnect".to_string(),
+                })
+                .is_none()
+        );
     }
 
     #[tokio::test]
