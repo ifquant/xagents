@@ -8220,6 +8220,19 @@ impl AgentRuntime {
                         current_task_step_id.as_ref(),
                         TaskStepStatus::Failed,
                     );
+                    let timeout_error = ToolError {
+                        kind: ToolErrorKind::Timeout,
+                        message: "tool execution timed out".to_string(),
+                    };
+                    self.persist_tool_failure(
+                        &session_id,
+                        &mut events,
+                        planning_trace_id.clone(),
+                        current_task_step_id.clone(),
+                        &tool_call,
+                        &timeout_error,
+                    )
+                    .await?;
                     last_state = self
                         .persist_event(&session_id, &mut events, ExecutionEvent::SessionTimedOut)
                         .await?;
@@ -11720,6 +11733,19 @@ impl AgentRuntime {
                         )
                     }
                     Err(_) => {
+                        let error = ToolError {
+                            kind: ToolErrorKind::Timeout,
+                            message: "tool execution timed out".to_string(),
+                        };
+                        self.persist_tool_failure(
+                            &prepared.session_id,
+                            &mut prepared.events,
+                            trace_id.clone(),
+                            task_step_id.clone(),
+                            &call,
+                            &error,
+                        )
+                        .await?;
                         self.persist_event(
                             &prepared.session_id,
                             &mut prepared.events,
@@ -14318,6 +14344,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serial_tool_batch_still_allows_search_follow_up_replanning() {
+        let dir = tempdir().expect("tempdir");
+        let content_dir = dir.path().join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("create content dir");
+        let file = content_dir.join("sample.txt");
+        tokio::fs::write(&file, "needle value")
+            .await
+            .expect("write");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task(
+                runtime_serial_tool_batch_prompt(&[
+                    "search:needle:content",
+                    "shell:printf 'side channel\\n'",
+                ]),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Completed);
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, next_actor, .. }
+                if *next_actor == AgentRole::Worker && instruction.starts_with("fs:read:")
+        )));
+    }
+
+    #[tokio::test]
+    async fn serial_tool_batch_still_triggers_worker_tool_post_turn_hook_policy() {
+        let dir = tempdir().expect("tempdir");
+        let content_dir = dir.path().join("content");
+        tokio::fs::create_dir_all(&content_dir)
+            .await
+            .expect("create content dir");
+        let file = content_dir.join("sample.txt");
+        tokio::fs::write(&file, "needle value")
+            .await
+            .expect("write");
+        let hook = Arc::new(RecordingPostTurnHook::new(true));
+        let runtime = runtime_for(&dir).with_post_turn_hook(hook.clone());
+
+        let handle = runtime
+            .start_task(
+                runtime_serial_tool_batch_prompt(&[
+                    "search:needle:content",
+                    "shell:printf 'side channel\\n'",
+                ]),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Completed);
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Policy),
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::CoordinatorPlanned { instruction, .. }
+                if instruction.starts_with("fs:read:")
+        )));
+        let contexts = hook.snapshot();
+        assert!(contexts.iter().any(|context| {
+            context.actor == AgentRole::Worker
+                && context.outcome == "completed"
+                && context
+                    .tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.tool_name == "shell")
+        }));
+    }
+
+    #[tokio::test]
     async fn permission_denial_fails_the_task() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -15033,6 +15153,48 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. })),
             "cancelled tool should not complete after the cancelled failure event"
+        );
+    }
+
+    fn assert_timed_out_tool_lineage(events: &[ExecutionEvent], expected_started_chunk: &str) {
+        let started_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallStdoutChunk { chunk, .. }
+                        if chunk == expected_started_chunk
+                )
+            })
+            .expect("started stdout chunk");
+        let failed_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolCallFailed { error, .. }
+                        if error.kind == ToolErrorKind::Timeout
+                )
+            })
+            .expect("timed-out tool failure");
+        let session_timed_out_index = events
+            .iter()
+            .position(|event| matches!(event, ExecutionEvent::SessionTimedOut))
+            .expect("session timed out event");
+
+        assert!(
+            started_index < failed_index,
+            "tool timeout should be recorded after tool output starts"
+        );
+        assert!(
+            failed_index < session_timed_out_index,
+            "tool timeout lineage should be persisted before the session timeout boundary"
+        );
+        assert!(
+            !events[failed_index + 1..]
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. })),
+            "timed-out tool should not complete after the timeout failure event"
         );
     }
 
@@ -25582,8 +25744,7 @@ mod tests {
 
         let handle = runtime
             .start_task(
-                "shell:printf started > timeout-marker; sleep 2; printf finished >> timeout-marker"
-                    .to_string(),
+                "shell:printf started; sleep 2; printf finished > timeout-marker".to_string(),
                 profile,
             )
             .await
@@ -25595,6 +25756,78 @@ mod tests {
         assert!(
             !marker_content.contains("finished"),
             "timed-out runtime shell command should not continue after the task future is dropped"
+        );
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert_timed_out_tool_lineage(&resumed.events, "started");
+        assert!(
+            !resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. })),
+            "timed-out tool should not emit a completed event"
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_pending_tool_timeout_preserves_tool_failure_lineage() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("pending-timeout-marker");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+        profile.timeout_secs = 1;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf started; sleep 2; printf finished > pending-timeout-marker"
+                    .to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        assert_eq!(pending.state, ExecutionState::WaitingForApproval);
+
+        let pending_call = runtime
+            .resume_context(&pending.session_id)
+            .await
+            .expect("resume context")
+            .pending_tool_approval
+            .expect("pending approval");
+
+        let approved = runtime
+            .approve_pending_tool_call(pending.session_id.clone(), pending_call.call.id, profile)
+            .await
+            .expect("approve pending tool");
+        assert_eq!(approved.state, ExecutionState::TimedOut);
+
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let marker_content = tokio::fs::read_to_string(&marker).await.unwrap_or_default();
+        assert!(
+            !marker_content.contains("finished"),
+            "timed-out approved shell command should not continue after the task future is dropped"
+        );
+
+        let resumed = runtime
+            .resume_session(&pending.session_id)
+            .await
+            .expect("resume");
+        assert!(
+            resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::ToolCallApproved { .. }))
+        );
+        assert_timed_out_tool_lineage(&resumed.events, "started");
+        assert!(
+            !resumed
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::ToolCallCompleted { .. })),
+            "timed-out approved tool should not emit a completed event"
         );
     }
 

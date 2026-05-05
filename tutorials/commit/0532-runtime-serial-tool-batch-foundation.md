@@ -59,6 +59,13 @@ shell:printf 'second batch call\n'
 
 成功时，这个 worker turn 只在 batch 全部跑完后再合并一次 `MessageMerged` / `TaskStepCompleted`，避免中间某个 call 成功就提前把整个 step 标成完成。
 
+这一刀还顺手把 timeout tool lineage 补平：
+
+- runtime main path 在 `SessionTimedOut` 之前显式落 `ToolCallFailed { kind = Timeout }`
+- approved-pending path 也一样
+
+这样现在 timeout replay 不会只剩 session 级终态。
+
 ### `notes/claude-code-best-mainline-plan.md`
 
 把 Phase 38 的这条子项写实：
@@ -113,12 +120,26 @@ shell:printf 'second batch call\n'
 
 先把这些既有边界用好，再考虑要不要新增 batch-level event，会更稳。
 
+### 3. batch turn 仍然要吃到既有 post-turn / replanning 语义
+
+review 里实际抓到了两个回归风险，这次也一起收掉了：
+
+- batch turn 不能把 `PostTurnHookContext.tool` 置空，否则现有 stop/cancel hook 会失效
+- batch 成功后不能只把最后一个 tool result 喂给 coordinator，否则前面 call 的 follow-up 机会会丢
+
+现在两条都已经修正：
+
+- batch turn 仍然会带 worker tool metadata 进入 post-turn hook
+- batch 成功后会把每个成功 tool result 都按既有 `ToolSuccess` 语义送回 coordinator/planner
+
 ## 验证
 
 跑过：
 
 ```bash
 cargo test -p xagents-runtime --lib serial_tool_batch -- --nocapture
+cargo test -p xagents-runtime --lib timed_out_shell_process_does_not_keep_running -- --nocapture
+cargo test -p xagents-runtime --lib approved_pending_tool_timeout_preserves_tool_failure_lineage -- --nocapture
 cargo test -p xagents-runtime --lib
 cargo fmt --all --check
 git diff --check
