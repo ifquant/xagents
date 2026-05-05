@@ -644,6 +644,7 @@ cargo fmt --check
 - [x] 在 pending-tool-approval action availability 之上，新增统一的 typed action attempt surface，当前覆盖 `Approve` 和 `Deny`。调用方现在可以直接对 `PendingToolApprovalHandle` 发起一个 runtime-only action attempt，并拿到 typed success / blocked 结果，而不必手动拼 availability inspection + `approve_pending_tool_approval_handle(...)` / `deny_pending_tool_approval_handle(...)`。实现继续复用同一条 single-observation availability 语义和既有 approve/deny 执行路径，direct API 保持不变。
 - [x] 开始统一更高层 same-process control-request 语言：在不替换现有 session / pending 两条 typed attempt API 的前提下，新增一个 top-level enum-based family wrapper，让调用方可以通过同一个 runtime-only 入口分派 `SessionControlAction` 或 `PendingToolApprovalAction`，并拿到保留原有 typed result 的顶层结果。当前只做薄分派层，不改底层 blocked semantics、transport surface 或 protocol。
 - [x] 在 top-level same-process control action family 之上，补统一的 availability/inspection wrapper。调用方现在可以直接对一个 `SameProcessControlActionTarget` 做 inspection，并拿到顶层 typed availability 结果，而不需要先判断是 session scope 还是 pending-tool-approval scope 再分支调用底层 inspection。实现继续复用现有 session / pending availability surface，本轮不改底层 inspection shape，也不碰 transport 语义。
+- [x] 继续扩展同一条 top-level same-process control action family，把已经成熟的 attached reconnect branch 并进来：`SameProcessControlActionTarget` 现在也能承载 `AttachedReconnectHandle + AttachedReconnectAction`，并通过同一组顶层 availability / attempt result wrapper 暴露 interrupt / deferred-cancel / release 三类动作。实现继续只做薄分派层，复用现有 attached inspection / attempt surface，不改底层语义或 claim/queue 行为。
 - [x] 同步本文 checklist 和中文教程；README 留待后续更完整的 orchestration 面收口时统一更新。
 
 完成标准：
