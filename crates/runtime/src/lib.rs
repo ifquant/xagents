@@ -37,7 +37,7 @@ use xagents_core::{
     RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
     StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
     TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, WorkerSpawnStrategy,
+    ToolResult, TurnStopDriver, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -1303,6 +1303,10 @@ enum RecordedPostTurnOutcome {
 }
 
 struct RecordedTurnCompleted {
+    turn_index: u32,
+    actor: AgentRole,
+    outcome_label: String,
+    continue_to_next: bool,
     outcome: RecordedPostTurnOutcome,
     live_boundary_commands: VecDeque<RuntimeCommand>,
 }
@@ -2389,7 +2393,6 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
         live_session_lease: Option<LiveSessionLease>,
-        events: &mut Vec<ExecutionEvent>,
         context: PostTurnHookContext,
     ) -> Result<RecordedTurnCompleted> {
         let recorded_outcome = match self.post_turn_hook.after_turn(&context).await {
@@ -2428,18 +2431,11 @@ impl AgentRuntime {
         let continue_to_next = context.continue_to_next
             && matches!(recorded_outcome, RecordedPostTurnOutcome::Continue)
             && live_boundary_commands.is_empty();
-        self.persist_event(
-            session_id,
-            events,
-            ExecutionEvent::TurnCompleted {
-                turn_index: context.turn_index,
-                actor: context.actor.clone(),
-                outcome: context.outcome.clone(),
-                continue_to_next,
-            },
-        )
-        .await?;
         Ok(RecordedTurnCompleted {
+            turn_index: context.turn_index,
+            actor: context.actor,
+            outcome_label: context.outcome,
+            continue_to_next,
             outcome: recorded_outcome,
             live_boundary_commands,
         })
@@ -2584,16 +2580,30 @@ impl AgentRuntime {
         &self,
         session_id: &SessionId,
         live_session_lease: Option<LiveSessionLease>,
+        events: &mut Vec<ExecutionEvent>,
         recorded_turn: RecordedTurnCompleted,
         last_state: &mut ExecutionState,
         final_output: &mut String,
         session_bookkeeping: SessionBookkeeping,
-    ) -> ResolvedPostTurnOutcome {
+    ) -> Result<ResolvedPostTurnOutcome> {
         let RecordedTurnCompleted {
+            turn_index,
+            actor,
+            outcome_label,
+            continue_to_next,
             outcome: recorded_outcome,
             mut live_boundary_commands,
         } = recorded_turn;
-        let resolved = match recorded_outcome {
+        let requested_command_stop = match &recorded_outcome {
+            RecordedPostTurnOutcome::Continue => !live_boundary_commands.is_empty(),
+            RecordedPostTurnOutcome::DispatchCommand(_) => true,
+            RecordedPostTurnOutcome::StopAfterTurn | RecordedPostTurnOutcome::HookFailed { .. } => {
+                false
+            }
+        };
+        let requested_policy_stop =
+            matches!(recorded_outcome, RecordedPostTurnOutcome::StopAfterTurn);
+        let mut resolved = match recorded_outcome {
             RecordedPostTurnOutcome::Continue => ResolvedPostTurnOutcome::Continue,
             RecordedPostTurnOutcome::StopAfterTurn => ResolvedPostTurnOutcome::Break,
             RecordedPostTurnOutcome::HookFailed { message } => {
@@ -2626,11 +2636,10 @@ impl AgentRuntime {
                 }
             }
         };
-        match resolved {
-            ResolvedPostTurnOutcome::Continue if live_session_lease.is_some() => {
-                if live_boundary_commands.is_empty() {
-                    return ResolvedPostTurnOutcome::Continue;
-                }
+        if matches!(resolved, ResolvedPostTurnOutcome::Continue) && live_session_lease.is_some() {
+            resolved = if live_boundary_commands.is_empty() {
+                ResolvedPostTurnOutcome::Continue
+            } else {
                 self.drain_session_command_queue(
                     session_id,
                     live_session_lease.expect("checked above"),
@@ -2640,9 +2649,31 @@ impl AgentRuntime {
                     session_bookkeeping,
                 )
                 .await
-            }
-            other => other,
+            };
         }
+        let stop_driver = match &resolved {
+            ResolvedPostTurnOutcome::Continue => None,
+            ResolvedPostTurnOutcome::Return(_) if requested_command_stop => {
+                Some(TurnStopDriver::Command)
+            }
+            ResolvedPostTurnOutcome::Break if requested_policy_stop => Some(TurnStopDriver::Policy),
+            ResolvedPostTurnOutcome::Return(_) | ResolvedPostTurnOutcome::Break => {
+                Some(TurnStopDriver::Failure)
+            }
+        };
+        self.persist_event(
+            session_id,
+            events,
+            ExecutionEvent::TurnCompleted {
+                turn_index,
+                actor,
+                outcome: outcome_label,
+                continue_to_next,
+                stop_driver,
+            },
+        )
+        .await?;
+        Ok(resolved)
     }
 
     fn planner_observation_from_coordinator(
@@ -6333,7 +6364,6 @@ impl AgentRuntime {
                         .record_turn_completed(
                             &session_id,
                             Some(live_session_lease),
-                            &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
                                 actor: AgentRole::Coordinator,
@@ -6360,6 +6390,7 @@ impl AgentRuntime {
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
                             Some(live_session_lease),
+                            &mut events,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -6368,7 +6399,7 @@ impl AgentRuntime {
                                 last_compaction_seq,
                             },
                         )
-                        .await
+                        .await?
                     {
                         ResolvedPostTurnOutcome::Continue => {}
                         ResolvedPostTurnOutcome::Break => break,
@@ -6424,7 +6455,6 @@ impl AgentRuntime {
                         .record_turn_completed(
                             &session_id,
                             Some(live_session_lease),
-                            &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
                                 actor: AgentRole::Coordinator,
@@ -6451,6 +6481,7 @@ impl AgentRuntime {
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
                             Some(live_session_lease),
+                            &mut events,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -6459,7 +6490,7 @@ impl AgentRuntime {
                                 last_compaction_seq,
                             },
                         )
-                        .await
+                        .await?
                     {
                         ResolvedPostTurnOutcome::Continue => {}
                         ResolvedPostTurnOutcome::Break => break,
@@ -6532,7 +6563,6 @@ impl AgentRuntime {
                         .record_turn_completed(
                             &session_id,
                             Some(live_session_lease),
-                            &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
                                 actor: AgentRole::Critic,
@@ -6567,6 +6597,7 @@ impl AgentRuntime {
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
                             Some(live_session_lease),
+                            &mut events,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -6575,7 +6606,7 @@ impl AgentRuntime {
                                 last_compaction_seq,
                             },
                         )
-                        .await
+                        .await?
                     {
                         ResolvedPostTurnOutcome::Continue => {}
                         ResolvedPostTurnOutcome::Break => break,
@@ -6709,7 +6740,6 @@ impl AgentRuntime {
                     .record_turn_completed(
                         &session_id,
                         Some(live_session_lease),
-                        &mut events,
                         PostTurnHookContext {
                             session_id: session_id.clone(),
                             actor: AgentRole::Worker,
@@ -6736,6 +6766,7 @@ impl AgentRuntime {
                     .resolve_recorded_post_turn_outcome(
                         &session_id,
                         Some(live_session_lease),
+                        &mut events,
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
@@ -6744,7 +6775,7 @@ impl AgentRuntime {
                             last_compaction_seq,
                         },
                     )
-                    .await
+                    .await?
                 {
                     ResolvedPostTurnOutcome::Continue => {}
                     ResolvedPostTurnOutcome::Break => break,
@@ -7183,7 +7214,6 @@ impl AgentRuntime {
                     .record_turn_completed(
                         &session_id,
                         Some(live_session_lease),
-                        &mut events,
                         PostTurnHookContext {
                             session_id: session_id.clone(),
                             actor: AgentRole::Worker,
@@ -7214,6 +7244,7 @@ impl AgentRuntime {
                     .resolve_recorded_post_turn_outcome(
                         &session_id,
                         Some(live_session_lease),
+                        &mut events,
                         post_turn_decision,
                         &mut last_state,
                         &mut final_output,
@@ -7222,7 +7253,7 @@ impl AgentRuntime {
                             last_compaction_seq,
                         },
                     )
-                    .await
+                    .await?
                 {
                     ResolvedPostTurnOutcome::Continue => {}
                     ResolvedPostTurnOutcome::Break => break,
@@ -7315,7 +7346,6 @@ impl AgentRuntime {
                         .record_turn_completed(
                             &session_id,
                             Some(live_session_lease),
-                            &mut events,
                             PostTurnHookContext {
                                 session_id: session_id.clone(),
                                 actor: AgentRole::Worker,
@@ -7342,6 +7372,7 @@ impl AgentRuntime {
                         .resolve_recorded_post_turn_outcome(
                             &session_id,
                             Some(live_session_lease),
+                            &mut events,
                             post_turn_decision,
                             &mut last_state,
                             &mut final_output,
@@ -7350,7 +7381,7 @@ impl AgentRuntime {
                                 last_compaction_seq,
                             },
                         )
-                        .await
+                        .await?
                     {
                         ResolvedPostTurnOutcome::Continue => {}
                         ResolvedPostTurnOutcome::Break => break,
@@ -7741,7 +7772,6 @@ impl AgentRuntime {
                 .record_turn_completed(
                     &session_id,
                     Some(live_session_lease),
-                    &mut events,
                     PostTurnHookContext {
                         session_id: session_id.clone(),
                         actor: AgentRole::Worker,
@@ -7773,6 +7803,7 @@ impl AgentRuntime {
                 .resolve_recorded_post_turn_outcome(
                     &session_id,
                     Some(live_session_lease),
+                    &mut events,
                     post_turn_decision,
                     &mut last_state,
                     &mut final_output,
@@ -7781,7 +7812,7 @@ impl AgentRuntime {
                         last_compaction_seq,
                     },
                 )
-                .await
+                .await?
             {
                 ResolvedPostTurnOutcome::Continue => {}
                 ResolvedPostTurnOutcome::Break => break,
@@ -10887,7 +10918,6 @@ impl AgentRuntime {
             .record_turn_completed(
                 &prepared.session_id,
                 None,
-                &mut prepared.events,
                 PostTurnHookContext {
                     session_id: prepared.session_id.clone(),
                     actor: AgentRole::Worker,
@@ -10905,6 +10935,7 @@ impl AgentRuntime {
             .resolve_recorded_post_turn_outcome(
                 &prepared.session_id,
                 None,
+                &mut prepared.events,
                 post_turn_outcome,
                 &mut final_state,
                 &mut final_output,
@@ -10913,7 +10944,7 @@ impl AgentRuntime {
                     last_compaction_seq: prepared.last_compaction_seq,
                 },
             )
-            .await
+            .await?
         {
             ResolvedPostTurnOutcome::Return(handle) => return Ok(handle),
             ResolvedPostTurnOutcome::Continue | ResolvedPostTurnOutcome::Break => {}
@@ -11643,6 +11674,7 @@ mod tests {
     struct FailingStreamingChunksToolExecutor;
     struct BufferedToolExecutor;
     struct FailingPostTurnHook;
+    struct DispatchingFailingSessionCommandPostTurnHook;
     struct DispatchingCancelSessionPostTurnHook {
         contexts: Mutex<Vec<PostTurnHookContext>>,
         reason: String,
@@ -11673,6 +11705,27 @@ mod tests {
 
         fn snapshot(&self) -> Vec<PostTurnHookContext> {
             self.contexts.lock().expect("hook contexts").clone()
+        }
+    }
+
+    #[async_trait]
+    impl PostTurnHook for DispatchingFailingSessionCommandPostTurnHook {
+        async fn after_turn(&self, context: &PostTurnHookContext) -> Result<PostTurnHookDecision> {
+            if context.actor == AgentRole::Worker
+                && context.continue_to_next
+                && context.tool.is_some()
+            {
+                Ok(PostTurnHookDecision::DispatchCommand(
+                    RuntimeCommand::release_attached_reconnect(AttachedReconnectLeaseToken {
+                        session_id: context.session_id.clone(),
+                        task_id: TaskId("missing-post-turn-lease-task".to_string()),
+                        generation: 99,
+                        claim_id: 1,
+                    }),
+                ))
+            } else {
+                Ok(PostTurnHookDecision::Continue)
+            }
         }
     }
 
@@ -28624,6 +28677,7 @@ mod tests {
                 actor: AgentRole::Worker,
                 outcome,
                 continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Policy),
                 ..
             } if outcome == "completed"
         )));
@@ -28669,6 +28723,16 @@ mod tests {
             .resume_session(&handle.session_id)
             .await
             .expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: true,
+                stop_driver: None,
+                ..
+            } if outcome == "completed"
+        )));
         assert!(resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::ToolCallRequested { call, .. } if call.tool_name == "shell"
@@ -28760,6 +28824,7 @@ mod tests {
                 actor: AgentRole::Worker,
                 outcome,
                 continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Command),
                 ..
             } if outcome == "completed"
         )));
@@ -28907,6 +28972,7 @@ mod tests {
                 actor: AgentRole::Worker,
                 outcome,
                 continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Command),
                 ..
             } if outcome == "completed"
         )));
@@ -29455,6 +29521,7 @@ mod tests {
                 actor: AgentRole::Worker,
                 outcome,
                 continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Command),
                 ..
             } if outcome == "completed"
         )));
@@ -29963,6 +30030,7 @@ mod tests {
                 actor: AgentRole::Worker,
                 outcome,
                 continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Failure),
                 ..
             } if outcome == "completed"
         )));
@@ -29979,6 +30047,45 @@ mod tests {
             event,
             ExecutionEvent::SessionCompleted { final_output }
                 if final_output.contains("post-turn hook failed: test post-turn hook failure")
+        )));
+    }
+
+    #[tokio::test]
+    async fn post_turn_dispatched_command_failure_records_failure_stop_driver() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(
+            runtime_for(&dir)
+                .with_planner_router(Arc::new(PostTurnToolStopRouter))
+                .with_post_turn_hook(Arc::new(DispatchingFailingSessionCommandPostTurnHook)),
+        );
+
+        let started = runtime
+            .start_task_live(
+                "shell:printf 'initial tool\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        let session_id = started.live.session_id.clone();
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Failed);
+        assert!(
+            finished
+                .final_output
+                .contains("post-turn command dispatch failed")
+        );
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Failure),
+                ..
+            } if outcome == "completed"
         )));
     }
 

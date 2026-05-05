@@ -266,6 +266,14 @@ pub enum AgentRole {
     Critic,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TurnStopDriver {
+    Command,
+    Policy,
+    Recovery,
+    Failure,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ToolPermissionLevel {
     ReadOnly,
@@ -1528,6 +1536,8 @@ pub enum ExecutionEvent {
         actor: AgentRole,
         outcome: String,
         continue_to_next: bool,
+        #[serde(default)]
+        stop_driver: Option<TurnStopDriver>,
     },
     CoordinatorObservationRecorded {
         trace_id: Option<PlanningTraceId>,
@@ -1806,6 +1816,13 @@ mod tests {
     #[test]
     fn execution_event_round_trips() {
         for event in [
+            ExecutionEvent::TurnCompleted {
+                turn_index: 2,
+                actor: AgentRole::Worker,
+                outcome: "stop requested".to_string(),
+                continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Command),
+            },
             ExecutionEvent::StatusAnswerRecorded {
                 trace_id: Some(PlanningTraceId::new()),
                 task_step_id: Some(TaskStepId::new()),
@@ -1820,6 +1837,30 @@ mod tests {
             let decoded: ExecutionEvent = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(decoded, event);
         }
+    }
+
+    #[test]
+    fn legacy_turn_completed_defaults_stop_driver_to_none() {
+        let json = r#"{
+          "TurnCompleted": {
+            "turn_index": 4,
+            "actor": "Coordinator",
+            "outcome": "legacy completion",
+            "continue_to_next": true
+          }
+        }"#;
+
+        let decoded: ExecutionEvent = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(
+            decoded,
+            ExecutionEvent::TurnCompleted {
+                turn_index: 4,
+                actor: AgentRole::Coordinator,
+                outcome: "legacy completion".to_string(),
+                continue_to_next: true,
+                stop_driver: None,
+            }
+        );
     }
 
     #[test]
