@@ -53,6 +53,7 @@ pub enum RuntimeCommandId {
     CancelSession,
     ApprovePendingToolApproval,
     DenyPendingToolApproval,
+    ReleaseAttachedReconnect,
 }
 
 impl RuntimeCommandId {
@@ -62,6 +63,7 @@ impl RuntimeCommandId {
             Self::CancelSession => "runtime.cancel-session",
             Self::ApprovePendingToolApproval => "runtime.approve-pending-tool-approval",
             Self::DenyPendingToolApproval => "runtime.deny-pending-tool-approval",
+            Self::ReleaseAttachedReconnect => "runtime.release-attached-reconnect",
         }
     }
 
@@ -71,6 +73,7 @@ impl RuntimeCommandId {
             Self::CancelSession => "cancel",
             Self::ApprovePendingToolApproval => "approve-pending-tool-approval",
             Self::DenyPendingToolApproval => "deny-pending-tool-approval",
+            Self::ReleaseAttachedReconnect => "release-attached-reconnect",
         }
     }
 }
@@ -146,10 +149,16 @@ pub struct DenyPendingToolApprovalCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReleaseAttachedReconnectCommand {
+    pub lease: AttachedReconnectLeaseToken,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommand {
     CancelSession(CancelSessionCommand),
     ApprovePendingToolApproval(ApprovePendingToolApprovalCommand),
     DenyPendingToolApproval(DenyPendingToolApprovalCommand),
+    ReleaseAttachedReconnect(ReleaseAttachedReconnectCommand),
 }
 
 impl RuntimeCommand {
@@ -183,11 +192,17 @@ impl RuntimeCommand {
     }
 
     #[must_use]
+    pub fn release_attached_reconnect(lease: AttachedReconnectLeaseToken) -> Self {
+        Self::ReleaseAttachedReconnect(ReleaseAttachedReconnectCommand { lease })
+    }
+
+    #[must_use]
     pub const fn id(&self) -> RuntimeCommandId {
         match self {
             Self::CancelSession(_) => RuntimeCommandId::CancelSession,
             Self::ApprovePendingToolApproval(_) => RuntimeCommandId::ApprovePendingToolApproval,
             Self::DenyPendingToolApproval(_) => RuntimeCommandId::DenyPendingToolApproval,
+            Self::ReleaseAttachedReconnect(_) => RuntimeCommandId::ReleaseAttachedReconnect,
         }
     }
 
@@ -1093,6 +1108,19 @@ impl RuntimeCommandMetadata {
                     supports_live_session: false,
                 },
             },
+            RuntimeCommandId::ReleaseAttachedReconnect => Self {
+                id,
+                name: id.cli_name().to_string(),
+                kind: RuntimeCommandKind::SessionControl,
+                immediate: true,
+                user_invocable: true,
+                availability: RuntimeCommandAvailability {
+                    scope: RuntimeCommandScope::Session,
+                    requires_session: true,
+                    supports_persisted_session: false,
+                    supports_live_session: true,
+                },
+            },
         }
     }
 }
@@ -1114,10 +1142,16 @@ pub struct PendingToolApprovalCommandOutput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttachedReconnectCommandOutput {
+    pub lease: AttachedReconnectLeaseToken,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommandOutput {
     CancelSession(CancelSessionCommandOutput),
     ApprovePendingToolApproval(PendingToolApprovalCommandOutput),
     DenyPendingToolApproval(PendingToolApprovalCommandOutput),
+    ReleaseAttachedReconnect(AttachedReconnectCommandOutput),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2624,6 +2658,12 @@ mod tests {
             "deny".to_string(),
             AgentProfile::coding_default(),
         );
+        let release = RuntimeCommand::release_attached_reconnect(AttachedReconnectLeaseToken {
+            session_id: SessionId("session-2".to_string()),
+            task_id: TaskId("task-2".to_string()),
+            generation: 2,
+            claim_id: 9,
+        });
 
         let approve_metadata = approve.metadata();
         assert_eq!(approve.id(), RuntimeCommandId::ApprovePendingToolApproval);
@@ -2655,6 +2695,22 @@ mod tests {
         assert!(deny_metadata.availability.requires_session);
         assert!(deny_metadata.availability.supports_persisted_session);
         assert!(!deny_metadata.availability.supports_live_session);
+
+        let release_metadata = release.metadata();
+        assert_eq!(release.id(), RuntimeCommandId::ReleaseAttachedReconnect);
+        assert_eq!(
+            release_metadata.id,
+            RuntimeCommandId::ReleaseAttachedReconnect
+        );
+        assert_eq!(release_metadata.name, "release-attached-reconnect");
+        assert_eq!(release_metadata.kind, RuntimeCommandKind::SessionControl);
+        assert_eq!(
+            release_metadata.availability.scope,
+            RuntimeCommandScope::Session
+        );
+        assert!(release_metadata.availability.requires_session);
+        assert!(!release_metadata.availability.supports_persisted_session);
+        assert!(release_metadata.availability.supports_live_session);
     }
 
     #[test]
@@ -2684,6 +2740,27 @@ mod tests {
                     task_id: TaskId("task-1".to_string()),
                     state: ExecutionState::Completed,
                     final_output: "approved".to_string(),
+                },
+            ),
+        };
+
+        let json = serde_json::to_string(&result).expect("serialize");
+        let decoded: RuntimeCommandResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn runtime_attached_reconnect_command_result_round_trips() {
+        let result = RuntimeCommandResult {
+            metadata: RuntimeCommandMetadata::builtin(RuntimeCommandId::ReleaseAttachedReconnect),
+            output: RuntimeCommandOutput::ReleaseAttachedReconnect(
+                AttachedReconnectCommandOutput {
+                    lease: AttachedReconnectLeaseToken {
+                        session_id: SessionId("session-1".to_string()),
+                        task_id: TaskId("task-1".to_string()),
+                        generation: 3,
+                        claim_id: 11,
+                    },
                 },
             ),
         };

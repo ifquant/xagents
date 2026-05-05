@@ -696,6 +696,7 @@ Phase 33-35 已经把三条基础层补齐：
 - [x] 至少为一条 pending approval action 和一条 attached/session control action 落 command-runtime 竖切片，证明 `approve/deny/attach/cancel/release` 这类动作可以作为 runtime command consumer，而不是只停在 direct API。当前 pending half 由 `approve/deny pending tool approval` 完成，session half 继续由既有 `cancel-session` slice 覆盖。
 - [x] 为 command family 增加统一 availability / dispatch admission，避免 CLI 或后续 TUI/bridge 自己手拼“先 inspect、再 attempt”的胶水。本轮新增 command-level availability inspection 和 typed blocked dispatch error，并继续复用 same-process control inspection/admission 语义。
 - [x] 把 pending approval command input 从嵌入式 pending payload 收紧为 selector-based contract：`session_id + { request_id?, call_id }`。runtime command dispatch 现在直接走 request-id-first / call-id-fallback 的现有 resolution path，不再把整块 `PendingToolApproval` 序列化进 command target。
+- [x] 把 attached reconnect 的 `release` 动作接进 runtime command family，但不外泄本地 `AttachedReconnectHandle`。当前 command contract 通过 opaque lease token 承载 owner identity，runtime 继续复用既有 attached reconnect availability / attempt 语义。
 - [x] 保持现有 direct runtime API 和现有 clap subcommands 可用；本阶段不追 slash command 数量，也不做 plugin/skills loader。本轮没有改 CLI，也没有改 direct approve/deny/cancel APIs。
 - [x] 补 `core` / `runtime` targeted tests、更新本文 checklist，并补中文教程。后续 hardening 已补 `deny` dispatch success 和 `cancel-session` command availability parity，避免 command-family 覆盖只停在 `approve` 分支。
 

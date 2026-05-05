@@ -14,17 +14,17 @@ use xagents_brains::{
     ModelResponseKind,
 };
 use xagents_core::{
-    AgentId, AgentProfile, AgentRole, ApprovalDecision, AttachedReconnectLeaseToken,
-    CancelSessionCommandOutput, CompactionArtifactV2, ControlPlaneBudgetSnapshot, ControlRequestId,
-    ControlRequestKind, ControlRequestRecord, ControlRequestResolutionSummary, CriticReviewMode,
-    CriticReviewObservation, DelegationMemoryEntry, DelegationMergeDirective,
-    DelegationObservation, DelegationRequest, DelegationResult, DelegationResultContract,
-    DelegationResultKind, DelegationResultPayload, DelegationStatus, ExecutionEvent,
-    ExecutionState, ExternalObservationRequest, Message, MessageRole, ModelFollowUpDirective,
-    PendingToolApproval, PendingToolApprovalCommandOutput, PendingToolApprovalCommandSelector,
-    PendingToolApprovalCommandTarget, PendingToolApprovalId, PermissionDeniedObservation,
-    PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata, PlanDecision,
-    PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
+    AgentId, AgentProfile, AgentRole, ApprovalDecision, AttachedReconnectCommandOutput,
+    AttachedReconnectLeaseToken, CancelSessionCommandOutput, CompactionArtifactV2,
+    ControlPlaneBudgetSnapshot, ControlRequestId, ControlRequestKind, ControlRequestRecord,
+    ControlRequestResolutionSummary, CriticReviewMode, CriticReviewObservation,
+    DelegationMemoryEntry, DelegationMergeDirective, DelegationObservation, DelegationRequest,
+    DelegationResult, DelegationResultContract, DelegationResultKind, DelegationResultPayload,
+    DelegationStatus, ExecutionEvent, ExecutionState, ExternalObservationRequest, Message,
+    MessageRole, ModelFollowUpDirective, PendingToolApproval, PendingToolApprovalCommandOutput,
+    PendingToolApprovalCommandSelector, PendingToolApprovalCommandTarget, PendingToolApprovalId,
+    PermissionDeniedObservation, PlanControlKind, PlanControlKindHistoryEntry, PlanControlMetadata,
+    PlanDecision, PlannedExecutionPath, PlannerContextPacket, PlannerObservation, PlanningArtifact,
     PlanningTraceId, QueueUpdateAction, RecoveryClass, ResumeConfirmationPattern,
     ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
     ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
@@ -323,6 +323,12 @@ pub enum PendingToolApprovalControlTarget {
 }
 
 #[derive(Clone, Debug)]
+pub enum AttachedReconnectControlTarget {
+    Handle(AttachedReconnectHandle),
+    Lease(AttachedReconnectLeaseToken),
+}
+
+#[derive(Clone, Debug)]
 pub enum PendingToolApprovalActionAttemptResult {
     Approved(SessionHandle),
     Denied(SessionHandle),
@@ -340,7 +346,7 @@ pub enum SameProcessControlActionTarget {
         action: PendingToolApprovalAction,
     },
     AttachedReconnect {
-        handle: AttachedReconnectHandle,
+        target: AttachedReconnectControlTarget,
         action: AttachedReconnectAction,
     },
 }
@@ -1368,6 +1374,7 @@ impl RuntimeCommandRegistry {
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::CancelSession),
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::ApprovePendingToolApproval),
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::DenyPendingToolApproval),
+                RuntimeCommandMetadata::builtin(RuntimeCommandId::ReleaseAttachedReconnect),
             ],
         }
     }
@@ -1615,6 +1622,35 @@ impl AgentRuntime {
                     )),
                 }
             }
+            RuntimeCommand::ReleaseAttachedReconnect(input) => {
+                let command = RuntimeCommand::ReleaseAttachedReconnect(input.clone());
+                let result = self
+                    .attempt_same_process_control_action(
+                        self.runtime_command_same_process_target(&command),
+                    )
+                    .await?;
+                match result {
+                    SameProcessControlActionAttemptResult::AttachedReconnect(
+                        AttachedReconnectActionAttemptResult::Released,
+                    ) => Ok(RuntimeCommandResult {
+                        metadata,
+                        output: RuntimeCommandOutput::ReleaseAttachedReconnect(
+                            AttachedReconnectCommandOutput { lease: input.lease },
+                        ),
+                    }),
+                    SameProcessControlActionAttemptResult::AttachedReconnect(
+                        AttachedReconnectActionAttemptResult::Blocked(_),
+                    ) => Err(anyhow!(RuntimeCommandDispatchBlockedError {
+                        metadata,
+                        inspection: self
+                            .inspect_runtime_command_dispatch_availability(&command)
+                            .await?,
+                    })),
+                    _ => Err(anyhow!(
+                        "release attached reconnect command was admitted but did not resolve successfully"
+                    )),
+                }
+            }
         }
     }
 
@@ -1652,6 +1688,12 @@ impl AgentRuntime {
                     },
                 }
             }
+            RuntimeCommand::ReleaseAttachedReconnect(input) => {
+                SameProcessControlActionTarget::AttachedReconnect {
+                    target: AttachedReconnectControlTarget::Lease(input.lease.clone()),
+                    action: AttachedReconnectAction::Release,
+                }
+            }
         }
     }
 
@@ -1675,6 +1717,9 @@ impl AgentRuntime {
                 final_output: output.final_output,
                 state: output.state,
             },
+            RuntimeCommandOutput::ReleaseAttachedReconnect(_) => {
+                unreachable!("release attached reconnect does not produce a session handle")
+            }
         }
     }
 
@@ -2310,6 +2355,9 @@ impl AgentRuntime {
             }
             RuntimeCommand::DenyPendingToolApproval(input) => {
                 &input.target.session_id == session_id
+            }
+            RuntimeCommand::ReleaseAttachedReconnect(input) => {
+                &input.lease.session_id == session_id
             }
         }
     }
@@ -8307,10 +8355,18 @@ impl AgentRuntime {
                     },
                 )
             }
-            SameProcessControlActionTarget::AttachedReconnect { handle, action } => {
-                let inspection = self
-                    .inspect_attached_reconnect_action_availability(handle)
-                    .await?;
+            SameProcessControlActionTarget::AttachedReconnect { target, action } => {
+                let inspection = match target {
+                    AttachedReconnectControlTarget::Handle(handle) => {
+                        self.inspect_attached_reconnect_action_availability(handle)
+                            .await?
+                    }
+                    AttachedReconnectControlTarget::Lease(lease) => {
+                        let handle = self.attached_reconnect_handle_from_lease(lease);
+                        self.inspect_attached_reconnect_action_availability(&handle)
+                            .await?
+                    }
+                };
                 let availability = match action {
                     AttachedReconnectAction::Interrupt { .. } => {
                         SameProcessControlActionAvailability::AttachedReconnectInterrupt(
@@ -8366,10 +8422,16 @@ impl AgentRuntime {
                         .map(SameProcessControlActionAttemptResult::PendingToolApproval),
                 }
             }
-            SameProcessControlActionTarget::AttachedReconnect { handle, action } => self
-                .attempt_attached_reconnect_action(&handle, action)
-                .await
-                .map(SameProcessControlActionAttemptResult::AttachedReconnect),
+            SameProcessControlActionTarget::AttachedReconnect { target, action } => match target {
+                AttachedReconnectControlTarget::Handle(handle) => self
+                    .attempt_attached_reconnect_action(&handle, action)
+                    .await
+                    .map(SameProcessControlActionAttemptResult::AttachedReconnect),
+                AttachedReconnectControlTarget::Lease(lease) => self
+                    .attempt_attached_reconnect_lease_action(&lease, action)
+                    .await
+                    .map(SameProcessControlActionAttemptResult::AttachedReconnect),
+            },
         }
     }
 
@@ -15117,7 +15179,7 @@ mod tests {
         let interrupt_attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: handle.clone(),
+                    target: AttachedReconnectControlTarget::Handle(handle.clone()),
                     action: AttachedReconnectAction::Interrupt {
                         reason: "unused interrupt".to_string(),
                     },
@@ -15147,7 +15209,7 @@ mod tests {
         let deferred_attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: handle.clone(),
+                    target: AttachedReconnectControlTarget::Handle(handle.clone()),
                     action: AttachedReconnectAction::DeferredCancel {
                         reason: "unused deferred cancel".to_string(),
                     },
@@ -15175,7 +15237,7 @@ mod tests {
         let release_attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: handle.clone(),
+                    target: AttachedReconnectControlTarget::Handle(handle.clone()),
                     action: AttachedReconnectAction::Release,
                 },
             )
@@ -15223,7 +15285,7 @@ mod tests {
         let attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: first_handle.clone(),
+                    target: AttachedReconnectControlTarget::Handle(first_handle.clone()),
                     action: AttachedReconnectAction::Interrupt {
                         reason: "unused blocked interrupt".to_string(),
                     },
@@ -15260,7 +15322,7 @@ mod tests {
         let deferred_attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: first_handle.clone(),
+                    target: AttachedReconnectControlTarget::Handle(first_handle.clone()),
                     action: AttachedReconnectAction::DeferredCancel {
                         reason: "unused blocked deferred cancel".to_string(),
                     },
@@ -15284,7 +15346,7 @@ mod tests {
         let release_attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: first_handle,
+                    target: AttachedReconnectControlTarget::Handle(first_handle),
                     action: AttachedReconnectAction::Release,
                 },
             )
@@ -15321,7 +15383,7 @@ mod tests {
         let attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: attached.clone(),
+                    target: AttachedReconnectControlTarget::Handle(attached.clone()),
                     action: AttachedReconnectAction::Interrupt {
                         reason: "unused interrupt reason".to_string(),
                     },
@@ -15366,7 +15428,7 @@ mod tests {
         let attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: attached.clone(),
+                    target: AttachedReconnectControlTarget::Handle(attached.clone()),
                     action: AttachedReconnectAction::DeferredCancel {
                         reason: "unused deferred reason".to_string(),
                     },
@@ -15410,7 +15472,7 @@ mod tests {
         let attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: attached.clone(),
+                    target: AttachedReconnectControlTarget::Handle(attached.clone()),
                     action: AttachedReconnectAction::Release,
                 },
             )
@@ -15456,7 +15518,7 @@ mod tests {
         let attempted = runtime
             .inspect_same_process_control_action_availability(
                 &SameProcessControlActionTarget::AttachedReconnect {
-                    handle: released_handle.clone(),
+                    target: AttachedReconnectControlTarget::Handle(released_handle.clone()),
                     action: AttachedReconnectAction::Interrupt {
                         reason: "unused blocked reason".to_string(),
                     },
@@ -16756,7 +16818,7 @@ mod tests {
         let attempted_result = runtime
             .attempt_same_process_control_action(
                 SameProcessControlActionTarget::AttachedReconnect {
-                    handle: attempted_attached,
+                    target: AttachedReconnectControlTarget::Handle(attempted_attached),
                     action: AttachedReconnectAction::Interrupt {
                         reason: "same-process attached interrupt".to_string(),
                     },
@@ -16825,7 +16887,7 @@ mod tests {
         let attempted_result = runtime
             .attempt_same_process_control_action(
                 SameProcessControlActionTarget::AttachedReconnect {
-                    handle: attempted_attached,
+                    target: AttachedReconnectControlTarget::Handle(attempted_attached),
                     action: AttachedReconnectAction::DeferredCancel {
                         reason: "same-process attached deferred".to_string(),
                     },
@@ -16882,7 +16944,7 @@ mod tests {
         let attempted_result = runtime
             .attempt_same_process_control_action(
                 SameProcessControlActionTarget::AttachedReconnect {
-                    handle: attempted_attached,
+                    target: AttachedReconnectControlTarget::Handle(attempted_attached),
                     action: AttachedReconnectAction::Release,
                 },
             )
@@ -16938,7 +17000,7 @@ mod tests {
         let attempted = runtime
             .attempt_same_process_control_action(
                 SameProcessControlActionTarget::AttachedReconnect {
-                    handle: released_handle.clone(),
+                    target: AttachedReconnectControlTarget::Handle(released_handle.clone()),
                     action: AttachedReconnectAction::Release,
                 },
             )
@@ -20988,7 +21050,7 @@ mod tests {
             .metadata(RuntimeCommandId::CancelSession)
             .expect("cancel command metadata");
 
-        assert_eq!(runtime.command_registry().built_ins().len(), 3);
+        assert_eq!(runtime.command_registry().built_ins().len(), 4);
         assert_eq!(metadata.id, RuntimeCommandId::CancelSession);
         assert_eq!(metadata.name, "cancel");
         assert!(metadata.immediate);
@@ -21007,6 +21069,10 @@ mod tests {
             .command_registry()
             .metadata(RuntimeCommandId::DenyPendingToolApproval)
             .expect("deny metadata");
+        let release = runtime
+            .command_registry()
+            .metadata(RuntimeCommandId::ReleaseAttachedReconnect)
+            .expect("release metadata");
 
         assert_eq!(approve.id, RuntimeCommandId::ApprovePendingToolApproval);
         assert_eq!(approve.kind, RuntimeCommandKind::ControlRequest);
@@ -21020,6 +21086,9 @@ mod tests {
             deny.availability.scope,
             RuntimeCommandScope::PendingToolApproval
         );
+        assert_eq!(release.id, RuntimeCommandId::ReleaseAttachedReconnect);
+        assert_eq!(release.kind, RuntimeCommandKind::SessionControl);
+        assert_eq!(release.availability.scope, RuntimeCommandScope::Session);
     }
 
     #[tokio::test]
@@ -21052,10 +21121,55 @@ mod tests {
                 assert!(output.final_output.contains("dispatch interrupt"));
             }
             RuntimeCommandOutput::ApprovePendingToolApproval(_)
-            | RuntimeCommandOutput::DenyPendingToolApproval(_) => {
-                panic!("unexpected pending tool approval output")
+            | RuntimeCommandOutput::DenyPendingToolApproval(_)
+            | RuntimeCommandOutput::ReleaseAttachedReconnect(_) => {
+                panic!("unexpected non-cancel output")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_command_availability_matches_attached_release_availability() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let lease = runtime.attached_reconnect_lease_token(&handle);
+        let command = RuntimeCommand::release_attached_reconnect(lease);
+
+        let command_inspection = runtime
+            .inspect_runtime_command_dispatch_availability(&command)
+            .await
+            .expect("inspect runtime command availability");
+        let direct_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&handle)
+            .await
+            .expect("inspect direct attached reconnect availability");
+
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+                inspection: attempted,
+                availability,
+            },
+        ) = command_inspection
+        else {
+            panic!("expected attached reconnect inspection");
+        };
+        assert_eq!(attempted, direct_inspection);
+        assert_eq!(
+            availability,
+            SameProcessControlActionAvailability::AttachedReconnectRelease(
+                direct_inspection.release.clone()
+            )
+        );
     }
 
     #[tokio::test]
@@ -21354,6 +21468,50 @@ mod tests {
             }
             other => panic!("unexpected output: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_executes_attached_reconnect_release() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        let live_lease = runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let lease = runtime.attached_reconnect_lease_token(&handle);
+
+        let result = runtime
+            .dispatch_command(RuntimeCommand::release_attached_reconnect(lease.clone()))
+            .await
+            .expect("dispatch release attached reconnect command");
+
+        assert_eq!(
+            result.metadata.id,
+            RuntimeCommandId::ReleaseAttachedReconnect
+        );
+        match result.output {
+            RuntimeCommandOutput::ReleaseAttachedReconnect(output) => {
+                assert_eq!(output.lease, lease);
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+        assert_eq!(
+            runtime
+                .inspect_attached_reconnect_lease(&lease)
+                .await
+                .expect("inspect released attached reconnect lease"),
+            AttachedReconnectHandleInspection::Released(LiveSessionHandle {
+                session_id,
+                task_id,
+                generation: live_lease.generation,
+            })
+        );
     }
 
     #[tokio::test]
