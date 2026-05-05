@@ -43,6 +43,8 @@ Phase 1-6 已经完成第一轮 `claude-code-best` runtime 主线收口：
 - streaming tool execution 已经行为化：`ToolSpec.streaming` 会驱动 runtime 写入增量 `ToolCallStdoutChunk`，不再只是 schema 声明。
 - query recovery 已经有 typed failure class：tool execution、timeout、model failure、planner exhaustion、budget exhaustion 不再只能靠 outcome 字符串区分。
 - same-process runtime control visibility 已经进一步收口：除了 live attach admission 和 pending approval inspection 之外，现在还可以按 `session_id` 一次性拿到当前 control boundary 的统一 typed inspection；但这仍然不是 CLI attach/reconnect 或 bridge protocol。
+- Phase 33-35 的基础层已经基本闭环：runtime command 首条竖切片、transport-neutral control request foundation、post-turn hook / generation-scoped command queue，以及 top-level same-process control family 都已经落地。
+- same-process reconnect / pending approval / session control 的 runtime-only typed surface 现在视为“已收口基础设施”，后续不再按局部 helper 惯性继续扩；只有当更高层 command runtime、transport control plane 或 richer orchestration 需要时，才继续往上接。
 
 下一阶段不再沿 `protocol/schema` 惯性推进；只有当新的 runtime/session/tool 主线行为需要 first-class contract 或用户可见入口时，才进入被动配套层。
 
@@ -516,12 +518,10 @@ cargo fmt --check
 - reconnect mutator 不再允许裸 live handle 绕过 reconnect ownership fence。
 - 这一步仍然只覆盖同进程 runtime control mutation，不提前承诺 CLI reconnect、bridge protocol 或跨进程 ownership 恢复。
 
-后续 deferred：
+后续说明：
 
-- [ ] 设计真正的 attach / reconnect control plane，明确跨调用方重新拿回 live ownership 时的 admission、冲突、claim release、claim-aware mutator 与可见性边界。
-- [ ] 只有在 attach / reconnect 语义固定后，才设计新的 CLI live control 命令或桥接协议；不要让 CLI 直接持有临时 runtime 句柄语义。
-- [ ] 如果需要跨进程或远端控制，再单独定义 live bridge protocol，而不是把本地 in-process handle 直接外泄成协议承诺。
-- [ ] 补对应的控制面测试与教程。
+- Phase 29-32 这条 same-process reconnect 线已经在 Phase 35 的统一 control family 中收口完成。
+- attach / reconnect 的跨进程 / 远端 control plane，不再作为本组局部 follow-up，改由后文 Phase 37 统一处理。
 
 ### Phase 32: Claim-Aware Reconnect Admission Inspection
 
@@ -594,10 +594,10 @@ cargo fmt --check
 - [x] 第五执行切片：保持现有 `cancel_session(...)` / `interrupt_live_session(...)` / `interrupt_attached_reconnect_session(...)` public API 不变，但在 `runtime` 内把 session cancel resolution path 收口到共享 workflow，统一 prepare / run / finalize bookkeeping，并保持 stale live handle / stale reconnect claim 先失败、且不会污染当前 control-request observation。
 - [x] Review fix：补并发 cancel resolution 回归覆盖，锁住同一 session 上双 `cancel_session(...)` 与 `cancel_session(...)` / `interrupt_live_session(...)` 竞态只会收敛为一条 cancel resolution，不会重复写 `SessionCancelled` / `SessionSnapshotted`，也不会投影出自相矛盾的 control request。
 - [x] Review fix follow-up：让 per-session cancel lock registry 在成功和报错路径结束后都能自清理，避免伪造 `session_id` 无限堆积；同时把并发 cancel 测试 hook 改成按 `session_id` 隔离，避免并行测试互相覆盖。
-- [ ] 后续切片：继续把更高层 stop / interrupt orchestration 从 helper / handle / boundary enum 收口到统一 control request lifecycle / runtime hook，而不是把 same-process control surface 永远散落在各处。
+- [x] Phase 34 的 runtime-only foundation 已经收口完成；更高层 stop / interrupt orchestration 继续推进时，改由后文 Phase 36 / Phase 38 承接，而不再把开放 TODO 留在本 phase 内。
 - [x] 第四执行切片：扩展 control request inspection，新增 runtime-only matrix projection，把当前 `ControlRequestRecord` 与 stale-handle / ownership conflict / boundary rejection 放进同一 typed family；保持既有 inspect / attach / resolve public API 语义不变。
 - [x] Review fix：matrix inspection 改为基于单次共享 observation 投影 request 与 boundary / handle state，避免跨多次 await 拼出自相矛盾的组合；并补回归测试覆盖“先观察、后 cancel / claim”的旧竞态窗口。
-- [ ] 保持现有 same-process API 可用；本阶段不承诺 websocket/bridge/remote transport。
+- [x] 现有 same-process API 继续保持可用；websocket / bridge / remote transport 改由后文 Phase 37 单独开题。
 
 完成标准：
 
@@ -658,6 +658,122 @@ cargo fmt --check
 
 ```bash
 cargo test -p xagents-runtime --lib
+cargo fmt --check
+```
+
+## 重新对齐后的下一阶段
+
+Phase 33-35 已经把三条基础层补齐：
+
+- command runtime 有了第一条真实竖切片；
+- control request 有了 transport-neutral typed lifecycle；
+- stop / orchestration 有了统一 runtime hook 和 per-session queue；
+- same-process control family 也已经统一包住 `session`、`pending approval`、`attached reconnect` 三支。
+
+下一阶段不再继续按“哪个 helper 还没统一”来选题，而是直接围绕 `claude-code-best-gap-list.md` 的三条大缺口推进：
+
+1. command system 仍然缺真正的 runtime-level command family 与 consumer。
+2. control plane 仍然缺跨进程 / 远端 transport contract 与 session-manager 语义。
+3. richer orchestration 仍然缺 stop lifecycle、tool batch concurrency 和更高层 command consumer。
+
+并行规则重排为：
+
+- `Package D`: Runtime Command Family Expansion
+- `Package E`: Transport / Remote Control Plane
+- `Package F`: Richer Stop + Tool Orchestration
+- `Package G`: Thin Adapters Only After D/E/F
+
+执行约束：
+
+- `Package D` 可以先做，并且应优先复用已经落地的 same-process control family，避免再造第二套 command semantics。
+- `Package E` 先做 contract / lifecycle / manager semantics，再决定 CLI 或 bridge 的表层命令。
+- `Package F` 可以并发做 stop lifecycle / tool orchestration audit 与最小实现，但不要绕开 `post_turn` / command queue / control request 这条已落地边界。
+- `Package G` 只在 `Package D/E/F` 的语义稳定后开始；CLI / README / protocol 都是被动配套层，不再反过来驱动主线设计。
+
+### Phase 36: Runtime Command Family Expansion
+
+- [ ] 把当前只覆盖 `cancel-session` 的 runtime command abstraction 扩成真正的 command family，优先接入已经成熟的 same-process control action family，而不是继续新增独立 helper。
+- [ ] 至少为一条 pending approval action 和一条 attached/session control action 落 command-runtime 竖切片，证明 `approve/deny/attach/cancel/release` 这类动作可以作为 runtime command consumer，而不是只停在 direct API。
+- [ ] 为 command family 增加统一 availability / dispatch admission，避免 CLI 或后续 TUI/bridge 自己手拼“先 inspect、再 attempt”的胶水。
+- [ ] 保持现有 direct runtime API 和现有 clap subcommands 可用；本阶段不追 slash command 数量，也不做 plugin/skills loader。
+- [ ] 补 `core` / `runtime` targeted tests、更新本文 checklist，并补中文教程。
+
+完成标准：
+
+- runtime command 不再只有一条 `cancel-session` 竖切片，而是能承接至少一组真实 control actions。
+- command dispatch 开始成为 higher-level runtime entry，而不是单纯 process CLI adapter。
+- 本阶段不引入 remote command filtering、不引入交互式 launcher、不引入动态 plugin command surface。
+
+建议验证：
+
+```bash
+cargo test -p xagents-core --lib
+cargo test -p xagents-runtime --lib
+cargo fmt --check
+```
+
+### Phase 37: Transport / Remote Control Plane Foundation
+
+- [ ] 先把 current same-process control family 与 `ControlRequestRecord` 重新抽象成 transport-neutral control-plane contract：request envelope、response envelope、controller/viewer role、reconnect intent、cancel/approval resolution lineage。
+- [ ] 明确哪些语义属于 runtime-internal handle，哪些可以安全升格为 transport contract；禁止直接把 `LiveSessionHandle`、`AttachedReconnectHandle` 这类本地句柄外泄成协议承诺。
+- [ ] 为 remote session manager 定义最小职责边界：session lookup、controller attach、viewer attach、ownership conflict、request forwarding、disconnect/reconnect 恢复。
+- [ ] 先落 contract / lifecycle / manager-side tests；在 transport 没稳定前，不新增 CLI live-control 命令，也不扩 protocol/schema-only 表层。
+- [ ] 补设计说明、更新本文 checklist，并补中文教程。
+
+完成标准：
+
+- `xagents` 有一份独立于 websocket/CLI 的 remote control-plane contract 草案和最小 manager 语义。
+- same-process handle 与 remote transport 之间的边界被明确写死，不再混用。
+- 本阶段默认不做完整 websocket server/client 实现，不做 viewer UI，不做 bridge shell。
+
+建议验证：
+
+```bash
+cargo test -p xagents-core --lib
+cargo test -p xagents-runtime --lib
+cargo test -p xagents-session --lib
+cargo fmt --check
+```
+
+### Phase 38: Richer Stop Lifecycle And Tool Orchestration
+
+- [ ] 在现有 `post_turn` hook、generation-scoped queue 和 control request foundation 之上，补更明确的 stop lifecycle：哪些 stop 是 command-driven、哪些是 policy-driven、哪些是 tool/recovery-driven。
+- [ ] 审计并补最小 tool orchestration concurrency layer，至少明确单 turn 内多 tool call / tool batch 的调度、stdout/event ordering、cancel lineage 和 replay 语义。
+- [ ] 让 richer stop / tool orchestration 继续复用现有 runtime hook insertion point，而不是再长出第二套 helper-only orchestration path。
+- [ ] 至少补一个“command/runtime hook/control request/tool orchestration”同时贯通的竖切片，证明 richer orchestration 已经开始吃到前面三条基础层。
+- [ ] 补 runtime / session / tools targeted tests、更新本文 checklist，并补中文教程。
+
+完成标准：
+
+- richer orchestration 不再只是 `post_turn` seam 本身，而是出现第一条真实 consumer 主链。
+- tool orchestration 的并发/顺序/cancel 边界有明确 typed 语义，而不是继续停在串行 happy path。
+- 本阶段不做完整后台自动化框架，不做 UI app state，不做 analytics/ops 外围能力。
+
+建议验证：
+
+```bash
+cargo test -p xagents-runtime --lib
+cargo test -p xagents-session --lib
+cargo test -p xagents-tools --lib
+cargo fmt --check
+```
+
+### Phase 39: Thin Adapters After Mainline Semantics Stabilize
+
+- [ ] 只有在 Phase 36-38 稳定后，才开始把 CLI / README / protocol/bridge adapter 对齐到新的 command family 和 control-plane contract。
+- [ ] CLI 继续保持 thin adapter：优先消费 runtime command family 和 transport-neutral control contract，不直接持有局部 helper 语义。
+- [ ] 如果要新增 live-control / remote-control 命令，先指向已经落地的 Phase 37 contract，而不是把临时 runtime API 暴露给用户。
+- [ ] 补 CLI targeted tests、文档更新和中文教程。
+
+完成标准：
+
+- 表层适配不再反向驱动主线设计。
+- CLI / docs / protocol 只暴露已经稳定的 runtime semantics。
+
+建议验证：
+
+```bash
+cargo test -p xagents-cli --bin xagents-cli
 cargo fmt --check
 ```
 
