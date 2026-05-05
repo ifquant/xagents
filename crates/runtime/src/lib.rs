@@ -318,6 +318,24 @@ pub enum PendingToolApprovalActionAttemptResult {
     Blocked(PendingToolApprovalActionBlocked),
 }
 
+#[derive(Clone, Debug)]
+pub enum SameProcessControlActionTarget {
+    Session {
+        session_id: SessionId,
+        action: SessionControlAction,
+    },
+    PendingToolApproval {
+        handle: PendingToolApprovalHandle,
+        action: PendingToolApprovalAction,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum SameProcessControlActionAttemptResult {
+    Session(SessionControlActionAttemptResult),
+    PendingToolApproval(PendingToolApprovalActionAttemptResult),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttachReconnectAttemptResult {
     Attached(AttachedReconnectHandle),
@@ -7819,6 +7837,22 @@ impl AgentRuntime {
         }
     }
 
+    pub async fn attempt_same_process_control_action(
+        &self,
+        target: SameProcessControlActionTarget,
+    ) -> Result<SameProcessControlActionAttemptResult> {
+        match target {
+            SameProcessControlActionTarget::Session { session_id, action } => self
+                .attempt_session_control_action(&session_id, action)
+                .await
+                .map(SameProcessControlActionAttemptResult::Session),
+            SameProcessControlActionTarget::PendingToolApproval { handle, action } => self
+                .attempt_pending_tool_approval_action(&handle, action)
+                .await
+                .map(SameProcessControlActionAttemptResult::PendingToolApproval),
+        }
+    }
+
     pub async fn inspect_attach_reconnect_admission(
         &self,
         session_id: &SessionId,
@@ -13914,6 +13948,242 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_process_control_action_attempt_matches_pending_approve_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut attempted_profile = shell_auto_approved_profile();
+        attempted_profile.permission_policy.auto_allow = false;
+
+        let attempted_pending = runtime
+            .start_task(
+                "shell:printf 'same-process attempt approve\\n'".to_string(),
+                attempted_profile.clone(),
+            )
+            .await
+            .expect("start attempted task");
+        let attempted_inspection = runtime
+            .inspect_pending_tool_approval(&attempted_pending.session_id)
+            .await
+            .expect("inspect attempted pending approval");
+        let PendingToolApprovalInspection::Waiting(attempted_handle) = attempted_inspection else {
+            panic!("expected waiting attempted handle");
+        };
+        let attempted_result = runtime
+            .attempt_same_process_control_action(
+                SameProcessControlActionTarget::PendingToolApproval {
+                    handle: attempted_handle,
+                    action: PendingToolApprovalAction::Approve {
+                        profile: attempted_profile,
+                    },
+                },
+            )
+            .await
+            .expect("attempt same-process approve");
+        let SameProcessControlActionAttemptResult::PendingToolApproval(
+            PendingToolApprovalActionAttemptResult::Approved(attempted_approved),
+        ) = attempted_result
+        else {
+            panic!("expected same-process pending approve success");
+        };
+
+        let mut direct_profile = shell_auto_approved_profile();
+        direct_profile.permission_policy.auto_allow = false;
+        let direct_pending = runtime
+            .start_task(
+                "shell:printf 'direct approve parity\\n'".to_string(),
+                direct_profile.clone(),
+            )
+            .await
+            .expect("start direct task");
+        let direct_inspection = runtime
+            .inspect_pending_tool_approval(&direct_pending.session_id)
+            .await
+            .expect("inspect direct pending approval");
+        let PendingToolApprovalInspection::Waiting(direct_handle) = direct_inspection else {
+            panic!("expected waiting direct handle");
+        };
+        let direct_result = runtime
+            .attempt_pending_tool_approval_action(
+                &direct_handle,
+                PendingToolApprovalAction::Approve {
+                    profile: direct_profile,
+                },
+            )
+            .await
+            .expect("direct pending approve attempt");
+        let PendingToolApprovalActionAttemptResult::Approved(direct_approved) = direct_result
+        else {
+            panic!("expected direct pending approve success");
+        };
+
+        assert_eq!(attempted_approved.state, ExecutionState::Completed);
+        assert_eq!(direct_approved.state, ExecutionState::Completed);
+        assert_eq!(
+            attempted_approved.final_output,
+            "same-process attempt approve"
+        );
+        assert_eq!(direct_approved.final_output, "direct approve parity");
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_attempt_matches_pending_deny_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut attempted_profile = shell_auto_approved_profile();
+        attempted_profile.permission_policy.auto_allow = false;
+
+        let attempted_pending = runtime
+            .start_task(
+                "shell:printf 'same-process attempt deny\\n'".to_string(),
+                attempted_profile.clone(),
+            )
+            .await
+            .expect("start attempted task");
+        let attempted_inspection = runtime
+            .inspect_pending_tool_approval(&attempted_pending.session_id)
+            .await
+            .expect("inspect attempted pending approval");
+        let PendingToolApprovalInspection::Waiting(attempted_handle) = attempted_inspection else {
+            panic!("expected waiting attempted handle");
+        };
+        let attempted_result = runtime
+            .attempt_same_process_control_action(
+                SameProcessControlActionTarget::PendingToolApproval {
+                    handle: attempted_handle,
+                    action: PendingToolApprovalAction::Deny {
+                        reason: "same-process deny reason".to_string(),
+                        profile: attempted_profile,
+                    },
+                },
+            )
+            .await
+            .expect("attempt same-process deny");
+        let SameProcessControlActionAttemptResult::PendingToolApproval(
+            PendingToolApprovalActionAttemptResult::Denied(attempted_denied),
+        ) = attempted_result
+        else {
+            panic!("expected same-process pending deny success");
+        };
+
+        let mut direct_profile = shell_auto_approved_profile();
+        direct_profile.permission_policy.auto_allow = false;
+        let direct_pending = runtime
+            .start_task(
+                "shell:printf 'direct deny parity\\n'".to_string(),
+                direct_profile.clone(),
+            )
+            .await
+            .expect("start direct task");
+        let direct_inspection = runtime
+            .inspect_pending_tool_approval(&direct_pending.session_id)
+            .await
+            .expect("inspect direct pending approval");
+        let PendingToolApprovalInspection::Waiting(direct_handle) = direct_inspection else {
+            panic!("expected waiting direct handle");
+        };
+        let direct_result = runtime
+            .attempt_pending_tool_approval_action(
+                &direct_handle,
+                PendingToolApprovalAction::Deny {
+                    reason: "direct deny parity reason".to_string(),
+                    profile: direct_profile,
+                },
+            )
+            .await
+            .expect("direct pending deny attempt");
+        let PendingToolApprovalActionAttemptResult::Denied(direct_denied) = direct_result else {
+            panic!("expected direct pending deny success");
+        };
+
+        assert_eq!(attempted_denied.state, ExecutionState::Failed);
+        assert_eq!(direct_denied.state, ExecutionState::Failed);
+        assert!(
+            attempted_denied
+                .final_output
+                .contains("same-process deny reason")
+        );
+        assert!(
+            direct_denied
+                .final_output
+                .contains("direct deny parity reason")
+        );
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_attempt_matches_pending_blocked_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            tool_name: "shell".to_string(),
+            arguments: serde_json::json!({ "command": "printf event-only wrapper" }),
+            requested_by: AgentId::new(),
+        };
+
+        runtime
+            .session_store
+            .append(
+                &session_id,
+                &ExecutionEvent::ToolCallRequested {
+                    trace_id: None,
+                    task_step_id: None,
+                    call: call.clone(),
+                },
+            )
+            .await
+            .expect("append request");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(pending_handle) = inspection else {
+            panic!("expected waiting inspection");
+        };
+
+        let attempted = runtime
+            .attempt_same_process_control_action(
+                SameProcessControlActionTarget::PendingToolApproval {
+                    handle: pending_handle.clone(),
+                    action: PendingToolApprovalAction::Approve {
+                        profile: shell_auto_approved_profile(),
+                    },
+                },
+            )
+            .await
+            .expect("attempt same-process approve");
+        let SameProcessControlActionAttemptResult::PendingToolApproval(
+            PendingToolApprovalActionAttemptResult::Blocked(
+                PendingToolApprovalActionBlocked::Approve(attempted),
+            ),
+        ) = attempted
+        else {
+            panic!("expected same-process blocked approve");
+        };
+        let direct = runtime
+            .attempt_pending_tool_approval_action(
+                &pending_handle,
+                PendingToolApprovalAction::Approve {
+                    profile: shell_auto_approved_profile(),
+                },
+            )
+            .await
+            .expect("direct approve attempt");
+        let PendingToolApprovalActionAttemptResult::Blocked(
+            PendingToolApprovalActionBlocked::Approve(direct),
+        ) = direct
+        else {
+            panic!("expected direct blocked approve");
+        };
+
+        assert_eq!(attempted, direct);
+        assert_eq!(
+            attempted,
+            PendingToolApprovalActionAvailability::BlockedByMissingSnapshot
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_session_control_boundary_reports_missing_for_unknown_session() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -15005,6 +15275,163 @@ mod tests {
                 final_output: Some("completed session action".to_string()),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_attempt_matches_session_cancel_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let attempted = runtime
+            .start_task(
+                "shell:printf 'before same-process cancel\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start attempted task");
+        let attempted_result = runtime
+            .attempt_same_process_control_action(SameProcessControlActionTarget::Session {
+                session_id: attempted.session_id.clone(),
+                action: SessionControlAction::CancelSession {
+                    reason: "same-process session cancel".to_string(),
+                },
+            })
+            .await
+            .expect("attempt same-process session cancel");
+        let SameProcessControlActionAttemptResult::Session(
+            SessionControlActionAttemptResult::Cancelled(attempted_cancelled),
+        ) = attempted_result
+        else {
+            panic!("expected same-process session cancel success");
+        };
+
+        let direct = runtime
+            .start_task(
+                "shell:printf 'before direct session cancel\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start direct task");
+        let direct_result = runtime
+            .attempt_session_control_action(
+                &direct.session_id,
+                SessionControlAction::CancelSession {
+                    reason: "direct session cancel".to_string(),
+                },
+            )
+            .await
+            .expect("direct session cancel attempt");
+        let SessionControlActionAttemptResult::Cancelled(direct_cancelled) = direct_result else {
+            panic!("expected direct session cancel success");
+        };
+
+        assert_eq!(attempted_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(direct_cancelled.state, ExecutionState::Cancelled);
+        assert_eq!(
+            attempted_cancelled.final_output,
+            "session cancelled: same-process session cancel"
+        );
+        assert_eq!(
+            direct_cancelled.final_output,
+            "session cancelled: direct session cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_attempt_matches_session_attach_success_path() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let attempted_session_id = SessionId::new();
+        let attempted_task_id = TaskId::new();
+        let attempted_lease =
+            runtime.register_live_session(&attempted_session_id, &attempted_task_id);
+        let attempted_result = runtime
+            .attempt_same_process_control_action(SameProcessControlActionTarget::Session {
+                session_id: attempted_session_id.clone(),
+                action: SessionControlAction::AttachReconnect,
+            })
+            .await
+            .expect("attempt same-process attach reconnect");
+        let SameProcessControlActionAttemptResult::Session(
+            SessionControlActionAttemptResult::Attached(attempted_handle),
+        ) = attempted_result
+        else {
+            panic!("expected same-process attach reconnect success");
+        };
+
+        let direct_session_id = SessionId::new();
+        let direct_task_id = TaskId::new();
+        let direct_lease = runtime.register_live_session(&direct_session_id, &direct_task_id);
+        let direct_result = runtime
+            .attempt_session_control_action(
+                &direct_session_id,
+                SessionControlAction::AttachReconnect,
+            )
+            .await
+            .expect("direct attach reconnect attempt");
+        let SessionControlActionAttemptResult::Attached(direct_handle) = direct_result else {
+            panic!("expected direct attach reconnect success");
+        };
+
+        assert_eq!(attempted_handle.live.session_id, attempted_session_id);
+        assert_eq!(attempted_handle.live.task_id, attempted_task_id);
+        assert_eq!(attempted_handle.live.generation, attempted_lease.generation);
+        assert_eq!(direct_handle.live.session_id, direct_session_id);
+        assert_eq!(direct_handle.live.task_id, direct_task_id);
+        assert_eq!(direct_handle.live.generation, direct_lease.generation);
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_attempt_matches_session_blocked_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut pending_profile = shell_auto_approved_profile();
+        pending_profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'same-process blocked attach\\n'".to_string(),
+                pending_profile,
+            )
+            .await
+            .expect("start pending task");
+        let attempted = runtime
+            .attempt_same_process_control_action(SameProcessControlActionTarget::Session {
+                session_id: pending.session_id.clone(),
+                action: SessionControlAction::AttachReconnect,
+            })
+            .await
+            .expect("attempt same-process blocked attach");
+        let SameProcessControlActionAttemptResult::Session(
+            SessionControlActionAttemptResult::Blocked(
+                SessionControlActionBlocked::AttachReconnect(attempted),
+            ),
+        ) = attempted
+        else {
+            panic!("expected same-process blocked attach");
+        };
+        let direct = runtime
+            .attempt_session_control_action(
+                &pending.session_id,
+                SessionControlAction::AttachReconnect,
+            )
+            .await
+            .expect("direct blocked attach");
+        let SessionControlActionAttemptResult::Blocked(
+            SessionControlActionBlocked::AttachReconnect(direct),
+        ) = direct
+        else {
+            panic!("expected direct blocked attach");
+        };
+
+        assert_eq!(attempted, direct);
+        assert!(matches!(
+            attempted,
+            ClaimAwareReconnectAdmissionInspection::BlockedByWaitingForApproval(_)
+        ));
     }
 
     #[tokio::test]
