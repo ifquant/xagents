@@ -587,6 +587,7 @@ enum PlannedTurn {
 
 enum WorkerExecution {
     Tool(ToolCall),
+    ToolBatch(SerialToolBatch),
     Model,
     Knowledge {
         query: String,
@@ -597,6 +598,13 @@ enum WorkerExecution {
     },
     PlaceholderTool(ToolCall),
 }
+
+#[derive(Clone, Debug)]
+struct SerialToolBatch {
+    calls: Vec<ToolCall>,
+}
+
+const PRIVATE_SERIAL_TOOL_BATCH_PREFIX: &str = "__runtime_serial_tool_batch__";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WeakStatusResumeShortcutPolicy {
@@ -5322,6 +5330,48 @@ impl AgentRuntime {
         }
     }
 
+    fn parse_serial_tool_batch(
+        &self,
+        input: &str,
+        worker_id: AgentId,
+    ) -> Result<Option<SerialToolBatch>> {
+        let Some(rest) = input.strip_prefix(PRIVATE_SERIAL_TOOL_BATCH_PREFIX) else {
+            return Ok(None);
+        };
+        let calls = rest
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                if line.starts_with(PRIVATE_SERIAL_TOOL_BATCH_PREFIX) {
+                    bail!("nested runtime serial tool batches are not supported");
+                }
+                self.parse_tool_call(line, worker_id.clone()).ok_or_else(|| {
+                    anyhow!(
+                        "runtime serial tool batch only supports tool-call lines; unsupported entry `{line}`"
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if calls.is_empty() {
+            bail!("runtime serial tool batch requires at least one tool call");
+        }
+        Ok(Some(SerialToolBatch { calls }))
+    }
+
+    fn parse_worker_tool_execution(
+        &self,
+        input: &str,
+        worker_id: AgentId,
+    ) -> Result<Option<WorkerExecution>> {
+        if let Some(batch) = self.parse_serial_tool_batch(input, worker_id.clone())? {
+            return Ok(Some(WorkerExecution::ToolBatch(batch)));
+        }
+        Ok(self
+            .parse_tool_call(input, worker_id)
+            .map(WorkerExecution::Tool))
+    }
+
     fn parse_action_payload(raw: &str) -> serde_json::Value {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -5390,8 +5440,10 @@ impl AgentRuntime {
         resumed_active_event_count: Option<usize>,
         brains: Option<&BrainProviders>,
     ) -> Result<WorkerExecution> {
-        if let Some(tool_call) = self.parse_tool_call(worker_prompt, worker_id.clone()) {
-            return Ok(WorkerExecution::Tool(tool_call));
+        if let Some(tool_execution) =
+            self.parse_worker_tool_execution(worker_prompt, worker_id.clone())?
+        {
+            return Ok(tool_execution);
         }
 
         if let Some(query) = worker_prompt.strip_prefix("knowledge:") {
@@ -5490,7 +5542,9 @@ impl AgentRuntime {
                 let response = provider.invoke(name, payload.clone(), profile).await?;
                 Ok(Self::brain_call_output_from_action_response(response)?)
             }
-            WorkerExecution::Tool(_) | WorkerExecution::PlaceholderTool(_) => Err(anyhow!(
+            WorkerExecution::Tool(_)
+            | WorkerExecution::ToolBatch(_)
+            | WorkerExecution::PlaceholderTool(_) => Err(anyhow!(
                 "brain execution requested for non-brain worker path"
             )),
         }
@@ -6786,20 +6840,25 @@ impl AgentRuntime {
                 }
                 continue;
             }
-            let parsed_tool_call = self.parse_tool_call(&worker_prompt, worker_id.clone());
-            let resolved_brains = if parsed_tool_call.is_none() {
+            let parsed_tool_execution =
+                self.parse_worker_tool_execution(&worker_prompt, worker_id.clone())?;
+            let resolved_brains = if parsed_tool_execution.is_none() {
                 Some(self.resolve_brains_for_profile(&profile)?)
             } else {
                 None
             };
-            let worker_execution = self.resolve_worker_execution(
-                &profile,
-                &worker_prompt,
-                worker_id.clone(),
-                resumed_planner_prompt,
-                resumed_active_event_count,
-                resolved_brains.as_ref(),
-            )?;
+            let worker_execution = if let Some(worker_execution) = parsed_tool_execution {
+                worker_execution
+            } else {
+                self.resolve_worker_execution(
+                    &profile,
+                    &worker_prompt,
+                    worker_id.clone(),
+                    resumed_planner_prompt,
+                    resumed_active_event_count,
+                    resolved_brains.as_ref(),
+                )?
+            };
             if matches!(
                 worker_execution,
                 WorkerExecution::Model
@@ -6924,7 +6983,9 @@ impl AgentRuntime {
                             WorkerExecution::Knowledge { .. } => "knowledge",
                             WorkerExecution::Action { .. } => "action",
                             WorkerExecution::Model => "model",
-                            WorkerExecution::Tool(_) | WorkerExecution::PlaceholderTool(_) => {
+                            WorkerExecution::Tool(_)
+                            | WorkerExecution::ToolBatch(_)
+                            | WorkerExecution::PlaceholderTool(_) => {
                                 unreachable!()
                             }
                         };
@@ -7268,10 +7329,492 @@ impl AgentRuntime {
                 }
                 continue;
             }
+            if let WorkerExecution::ToolBatch(serial_batch) = &worker_execution {
+                let tool_calls = serial_batch.calls.clone();
+                let mut should_continue = false;
+                let mut failed = false;
+                let mut failed_error_kind: Option<ToolErrorKind> = None;
+                let mut failed_tool_name: Option<String> = None;
+                let post_turn_tool = tool_calls.last().map(Self::post_turn_tool_identity);
+                let mut merged_outputs = Vec::with_capacity(tool_calls.len());
+                let mut successful_tools = Vec::with_capacity(tool_calls.len());
+
+                for (index, tool_call) in tool_calls.iter().enumerate() {
+                    match self.permission_gate.evaluate(tool_call, &profile).await {
+                        ApprovalDecision::Allow => {}
+                        ApprovalDecision::Deny { reason }
+                        | ApprovalDecision::Pending { reason } => {
+                            failed = true;
+                            failed_error_kind = Some(ToolErrorKind::ExecutionFailed);
+                            failed_tool_name = Some(tool_call.tool_name.clone());
+                            last_state = ExecutionState::Failed;
+                            Self::mark_active_queue_step_status(
+                                &mut active_queue,
+                                current_task_step_id.as_ref(),
+                                TaskStepStatus::Failed,
+                            );
+                            final_output = format!(
+                                "runtime serial tool batch requires auto-approved items; item {} `{}` was not auto-approved: {reason}",
+                                index + 1,
+                                tool_call.tool_name
+                            );
+                            break;
+                        }
+                    }
+                }
+
+                if !failed {
+                    for tool_call in &tool_calls {
+                        last_state = self
+                            .persist_event(
+                                &session_id,
+                                &mut events,
+                                ExecutionEvent::ToolCallRequested {
+                                    trace_id: planning_trace_id.clone(),
+                                    task_step_id: current_task_step_id.clone(),
+                                    call: tool_call.clone(),
+                                },
+                            )
+                            .await?;
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallApproved {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
+                                call_id: tool_call.id.clone(),
+                            },
+                        )
+                        .await?;
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::ToolCallStarted {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
+                                call_id: tool_call.id.clone(),
+                                tool_name: tool_call.tool_name.clone(),
+                            },
+                        )
+                        .await?;
+
+                        let (tool_cancellation_handle, tool_cancellation) =
+                            self.register_running_tool_cancellation(&session_id);
+                        let tool_context = ToolContext::new(self.working_dir.clone())
+                            .with_cancellation(tool_cancellation);
+                        let streaming_tool = self.tool_supports_streaming(&tool_call.tool_name);
+                        let tool_executor = Arc::clone(&self.tool_executor);
+                        let execution_result = if streaming_tool {
+                            let mut output_stream = RuntimeToolOutputStream {
+                                runtime: self,
+                                session_id: &session_id,
+                                events: &mut events,
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
+                                call_id: tool_call.id.clone(),
+                            };
+                            timeout(
+                                Duration::from_secs(profile.timeout_secs),
+                                tool_executor.execute_streaming(
+                                    tool_call,
+                                    &tool_context,
+                                    &mut output_stream,
+                                ),
+                            )
+                            .await
+                        } else {
+                            timeout(
+                                Duration::from_secs(profile.timeout_secs),
+                                tool_executor.execute(tool_call, &tool_context),
+                            )
+                            .await
+                        };
+                        self.clear_running_tool_cancellation(&session_id);
+                        if tool_cancellation_handle.is_cancelled() {
+                            let cancelled_error = ToolError {
+                                kind: ToolErrorKind::Cancelled,
+                                message: "tool execution cancelled".to_string(),
+                            };
+                            self.persist_tool_failure(
+                                &session_id,
+                                &mut events,
+                                planning_trace_id.clone(),
+                                current_task_step_id.clone(),
+                                tool_call,
+                                &cancelled_error,
+                            )
+                            .await?;
+                            self.unregister_live_session(&session_id, live_session_lease);
+                            return Ok(self.cancelled_handle(session_id.clone(), task_id.clone()));
+                        }
+                        tool_calls_used += 1;
+
+                        match execution_result {
+                            Ok(Ok(tool_result)) if tool_result.success => {
+                                if !streaming_tool
+                                    && let Some(stdout) = tool_result
+                                        .output
+                                        .get("stdout")
+                                        .and_then(|value| value.as_str())
+                                    && !stdout.trim().is_empty()
+                                {
+                                    self.persist_event(
+                                        &session_id,
+                                        &mut events,
+                                        ExecutionEvent::ToolCallStdoutChunk {
+                                            trace_id: planning_trace_id.clone(),
+                                            task_step_id: current_task_step_id.clone(),
+                                            call_id: tool_call.id.clone(),
+                                            chunk: stdout.to_string(),
+                                        },
+                                    )
+                                    .await?;
+                                }
+                                self.persist_event(
+                                    &session_id,
+                                    &mut events,
+                                    ExecutionEvent::ToolCallCompleted {
+                                        trace_id: planning_trace_id.clone(),
+                                        task_step_id: current_task_step_id.clone(),
+                                        call_id: tool_call.id.clone(),
+                                        result: tool_result.clone(),
+                                    },
+                                )
+                                .await?;
+                                merged_outputs
+                                    .push(merge_result(&tool_call.tool_name, &tool_result));
+                                successful_tools.push((tool_call.clone(), tool_result.clone()));
+                            }
+                            Ok(Ok(tool_result))
+                                if tool_result.error.as_ref().is_some_and(|error| {
+                                    error.kind == ToolErrorKind::Cancelled
+                                }) =>
+                            {
+                                let error =
+                                    tool_result.error.expect("checked cancelled tool error");
+                                self.persist_tool_failure(
+                                    &session_id,
+                                    &mut events,
+                                    planning_trace_id.clone(),
+                                    current_task_step_id.clone(),
+                                    tool_call,
+                                    &error,
+                                )
+                                .await?;
+                                self.unregister_live_session(&session_id, live_session_lease);
+                                return Ok(
+                                    self.cancelled_handle(session_id.clone(), task_id.clone())
+                                );
+                            }
+                            Ok(Ok(tool_result)) => {
+                                let error = tool_result.error.unwrap_or(ToolError {
+                                    kind: ToolErrorKind::ExecutionFailed,
+                                    message: "tool failed without explicit error".to_string(),
+                                });
+                                failed = true;
+                                failed_error_kind = Some(error.kind.clone());
+                                failed_tool_name = Some(tool_call.tool_name.clone());
+                                self.persist_tool_failure(
+                                    &session_id,
+                                    &mut events,
+                                    planning_trace_id.clone(),
+                                    current_task_step_id.clone(),
+                                    tool_call,
+                                    &error,
+                                )
+                                .await?;
+                                last_state = ExecutionState::Failed;
+                                Self::mark_active_queue_step_status(
+                                    &mut active_queue,
+                                    current_task_step_id.as_ref(),
+                                    TaskStepStatus::Failed,
+                                );
+                                final_output = format!("tool execution failed: {}", error.message);
+                                break;
+                            }
+                            Ok(Err(error)) => {
+                                let error = ToolError {
+                                    kind: ToolErrorKind::ExecutionFailed,
+                                    message: error.to_string(),
+                                };
+                                failed = true;
+                                failed_error_kind = Some(error.kind.clone());
+                                failed_tool_name = Some(tool_call.tool_name.clone());
+                                self.persist_tool_failure(
+                                    &session_id,
+                                    &mut events,
+                                    planning_trace_id.clone(),
+                                    current_task_step_id.clone(),
+                                    tool_call,
+                                    &error,
+                                )
+                                .await?;
+                                last_state = ExecutionState::Failed;
+                                Self::mark_active_queue_step_status(
+                                    &mut active_queue,
+                                    current_task_step_id.as_ref(),
+                                    TaskStepStatus::Failed,
+                                );
+                                final_output = format!("tool execution failed: {}", error.message);
+                                break;
+                            }
+                            Err(_) => {
+                                failed = true;
+                                failed_error_kind = Some(ToolErrorKind::Timeout);
+                                failed_tool_name = Some(tool_call.tool_name.clone());
+                                Self::mark_active_queue_step_status(
+                                    &mut active_queue,
+                                    current_task_step_id.as_ref(),
+                                    TaskStepStatus::Failed,
+                                );
+                                let timeout_error = ToolError {
+                                    kind: ToolErrorKind::Timeout,
+                                    message: "tool execution timed out".to_string(),
+                                };
+                                self.persist_tool_failure(
+                                    &session_id,
+                                    &mut events,
+                                    planning_trace_id.clone(),
+                                    current_task_step_id.clone(),
+                                    tool_call,
+                                    &timeout_error,
+                                )
+                                .await?;
+                                last_state = self
+                                    .persist_event(
+                                        &session_id,
+                                        &mut events,
+                                        ExecutionEvent::SessionTimedOut,
+                                    )
+                                    .await?;
+                                final_output = "task timed out".to_string();
+                                if matches!(
+                                    profile.sub_agent_policy.critic_review_mode,
+                                    CriticReviewMode::Never
+                                ) {
+                                    let next_coord_turn = CoordinatorTurn {
+                                        prompt: worker_prompt.clone(),
+                                        observation: CoordinatorObservation::Timeout {
+                                            observation: Self::timeout_observation(
+                                                &worker_source_request,
+                                                "tool",
+                                                RecoveryClass::Timeout,
+                                                &final_output,
+                                            ),
+                                        },
+                                    };
+                                    if let Some(prepared_turn) = self
+                                        .preplan_coordinator_turn(
+                                            next_coord_turn,
+                                            &profile,
+                                            spawned_children,
+                                            turns_completed,
+                                            tool_calls_used,
+                                            &mut planner_rounds_used,
+                                            critic_reviews_used,
+                                        )
+                                        .await
+                                    {
+                                        turn_queue.push_back(prepared_turn);
+                                        should_continue = true;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !failed {
+                    let merged = merged_outputs.join("\n");
+                    last_state = self
+                        .persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::MessageMerged {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: current_task_step_id.clone(),
+                                content: merged.clone(),
+                            },
+                        )
+                        .await?;
+                    if let Some(task_step_id) = &current_task_step_id {
+                        self.persist_event(
+                            &session_id,
+                            &mut events,
+                            ExecutionEvent::TaskStepCompleted {
+                                trace_id: planning_trace_id.clone(),
+                                task_step_id: task_step_id.clone(),
+                                summary: merged.lines().next().unwrap_or_default().to_string(),
+                            },
+                        )
+                        .await?;
+                    }
+                    Self::mark_active_queue_step_status(
+                        &mut active_queue,
+                        current_task_step_id.as_ref(),
+                        TaskStepStatus::Completed,
+                    );
+                    final_output = merged;
+                    if !suppress_active_queue_follow_up
+                        && let Some(next_turn) = Self::queue_follow_up_turn(&mut active_queue)
+                    {
+                        turn_queue.push_back(next_turn);
+                        should_continue = true;
+                    } else if matches!(
+                        profile.sub_agent_policy.critic_review_mode,
+                        CriticReviewMode::Always
+                    ) {
+                        turn_queue.push_back(PlannedTurn::Coordinator(CoordinatorTurn {
+                            prompt: worker_prompt.clone(),
+                            observation: CoordinatorObservation::ReviewRequest {
+                                observation: Self::review_observation(
+                                    &worker_source_request,
+                                    "review successful worker turn",
+                                ),
+                            },
+                        }));
+                        should_continue = true;
+                    } else {
+                        for (successful_tool_call, successful_result) in &successful_tools {
+                            let next_coord_turn = CoordinatorTurn {
+                                prompt: worker_prompt.clone(),
+                                observation: CoordinatorObservation::ToolSuccess {
+                                    originating_prompt: worker_source_request.clone(),
+                                    tool_name: successful_tool_call.tool_name.clone(),
+                                    result: successful_result.clone(),
+                                },
+                            };
+                            if let Some(prepared_turn) = self
+                                .preplan_coordinator_turn(
+                                    next_coord_turn,
+                                    &profile,
+                                    spawned_children,
+                                    turns_completed,
+                                    tool_calls_used,
+                                    &mut planner_rounds_used,
+                                    critic_reviews_used,
+                                )
+                                .await
+                            {
+                                turn_queue.push_back(prepared_turn);
+                                should_continue = true;
+                            }
+                        }
+                    }
+                }
+
+                if failed && let Some(tool_name) = failed_tool_name.as_ref() {
+                    let next_coord_turn = CoordinatorTurn {
+                        prompt: worker_prompt.clone(),
+                        observation: CoordinatorObservation::ToolFailure {
+                            observation: Self::tool_failure_observation(
+                                &worker_source_request,
+                                "tool",
+                                failed_error_kind
+                                    .as_ref()
+                                    .filter(|kind| matches!(kind, ToolErrorKind::Timeout))
+                                    .map_or(RecoveryClass::ToolExecution, |_| {
+                                        RecoveryClass::Timeout
+                                    }),
+                                Some(tool_name),
+                                failed_error_kind.as_ref(),
+                                &final_output,
+                            ),
+                        },
+                    };
+                    if let Some(prepared_turn) = self
+                        .preplan_coordinator_turn(
+                            next_coord_turn.clone(),
+                            &profile,
+                            spawned_children,
+                            turns_completed,
+                            tool_calls_used,
+                            &mut planner_rounds_used,
+                            critic_reviews_used,
+                        )
+                        .await
+                    {
+                        turn_queue.push_back(prepared_turn);
+                        should_continue = true;
+                    } else if Self::planner_exhausted_recovery_class_for_observation(
+                        &next_coord_turn.observation,
+                        None,
+                        &Self::control_plane_budget_snapshot(
+                            &profile,
+                            planner_rounds_used,
+                            critic_reviews_used,
+                        ),
+                    )
+                    .is_some()
+                    {
+                        turn_queue.push_back(PlannedTurn::Coordinator(next_coord_turn));
+                        should_continue = true;
+                    }
+                }
+
+                let post_turn_decision = self
+                    .record_turn_completed(
+                        &session_id,
+                        Some(live_session_lease),
+                        PostTurnHookContext {
+                            session_id: session_id.clone(),
+                            actor: AgentRole::Worker,
+                            turn_index,
+                            outcome: if failed {
+                                "failed".to_string()
+                            } else {
+                                "completed".to_string()
+                            },
+                            continue_to_next: should_continue,
+                            tool: post_turn_tool,
+                        },
+                    )
+                    .await?;
+                turns_completed += 1;
+                let _ = self
+                    .try_compaction_checkpoint(
+                        &session_id,
+                        &mut events,
+                        turns_completed,
+                        &final_output,
+                        "runtime turn compaction checkpoint",
+                        &mut last_compacted_turns_completed,
+                        &mut last_compaction_seq,
+                    )
+                    .await;
+                match self
+                    .resolve_recorded_post_turn_outcome(
+                        &session_id,
+                        Some(live_session_lease),
+                        &mut events,
+                        post_turn_decision,
+                        &mut last_state,
+                        &mut final_output,
+                        SessionBookkeeping {
+                            turns_completed,
+                            last_compaction_seq,
+                        },
+                    )
+                    .await?
+                {
+                    ResolvedPostTurnOutcome::Continue => {}
+                    ResolvedPostTurnOutcome::Break => break,
+                    ResolvedPostTurnOutcome::Return(handle) => {
+                        self.unregister_live_session(&session_id, live_session_lease);
+                        return Ok(handle);
+                    }
+                }
+                if failed && !should_continue {
+                    break;
+                }
+                continue;
+            }
             let tool_call = match worker_execution {
                 WorkerExecution::Tool(tool_call) | WorkerExecution::PlaceholderTool(tool_call) => {
                     tool_call
                 }
+                WorkerExecution::ToolBatch(_) => unreachable!(),
                 WorkerExecution::Model
                 | WorkerExecution::Knowledge { .. }
                 | WorkerExecution::Action { .. } => unreachable!(),
@@ -11854,6 +12397,66 @@ mod tests {
         profile
     }
 
+    fn runtime_serial_tool_batch_prompt(tool_lines: &[&str]) -> String {
+        let mut prompt = "__runtime_serial_tool_batch__".to_string();
+        for tool_line in tool_lines {
+            prompt.push('\n');
+            prompt.push_str(tool_line);
+        }
+        prompt
+    }
+
+    fn tool_lifecycle_labels(events: &[ExecutionEvent]) -> Vec<String> {
+        let mut ordinals: HashMap<ToolCallId, usize> = HashMap::new();
+        let mut next_ordinal = 1usize;
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ToolCallRequested { call, .. } => {
+                    let ordinal = *ordinals.entry(call.id.clone()).or_insert_with(|| {
+                        let ordinal = next_ordinal;
+                        next_ordinal += 1;
+                        ordinal
+                    });
+                    Some(format!("requested:{ordinal}:{}", call.tool_name))
+                }
+                ExecutionEvent::ToolCallApproved { call_id, .. } => {
+                    let ordinal = *ordinals
+                        .get(call_id)
+                        .expect("tool call ordinal should exist before approval");
+                    Some(format!("approved:{ordinal}"))
+                }
+                ExecutionEvent::ToolCallStarted {
+                    call_id, tool_name, ..
+                } => {
+                    let ordinal = *ordinals
+                        .get(call_id)
+                        .expect("tool call ordinal should exist before start");
+                    Some(format!("started:{ordinal}:{tool_name}"))
+                }
+                ExecutionEvent::ToolCallStdoutChunk { call_id, chunk, .. } => {
+                    let ordinal = *ordinals
+                        .get(call_id)
+                        .expect("tool call ordinal should exist before stdout");
+                    Some(format!("stdout:{ordinal}:{}", chunk.trim_end()))
+                }
+                ExecutionEvent::ToolCallCompleted { call_id, .. } => {
+                    let ordinal = *ordinals
+                        .get(call_id)
+                        .expect("tool call ordinal should exist before completion");
+                    Some(format!("completed:{ordinal}"))
+                }
+                ExecutionEvent::ToolCallFailed { call_id, error, .. } => {
+                    let ordinal = *ordinals
+                        .get(call_id)
+                        .expect("tool call ordinal should exist before failure");
+                    Some(format!("failed:{ordinal}:{:?}", error.kind))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn test_tool_call(tool_name: &str) -> ToolCall {
         ToolCall {
             id: ToolCallId::new(),
@@ -13539,6 +14142,179 @@ mod tests {
                 "failed:streaming failure after stdout"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn serial_tool_batch_preserves_per_call_event_order_with_single_turn_completion() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task(
+                runtime_serial_tool_batch_prompt(&[
+                    "shell:printf 'first batch call\\n'",
+                    "shell:printf 'second batch call\\n'",
+                ]),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Completed);
+        assert_eq!(handle.final_output, "first batch call\nsecond batch call");
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert_eq!(
+            tool_lifecycle_labels(&resumed.events),
+            vec![
+                "requested:1:shell",
+                "approved:1",
+                "started:1:shell",
+                "stdout:1:first batch call",
+                "completed:1",
+                "requested:2:shell",
+                "approved:2",
+                "started:2:shell",
+                "stdout:2:second batch call",
+                "completed:2",
+            ]
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                ..
+            } if outcome == "completed"
+        )));
+    }
+
+    #[tokio::test]
+    async fn serial_tool_batch_aborts_on_second_call_failure_and_keeps_first_call_replayable() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+
+        let handle = runtime
+            .start_task(
+                runtime_serial_tool_batch_prompt(&[
+                    "shell:printf 'first batch call\\n'",
+                    "shell:false",
+                    "shell:printf 'third batch call\\n'",
+                ]),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start task");
+
+        assert_eq!(handle.state, ExecutionState::Failed);
+        assert!(handle.final_output.contains("tool execution failed"));
+
+        let resumed = runtime
+            .resume_session(&handle.session_id)
+            .await
+            .expect("resume");
+        assert_eq!(
+            tool_lifecycle_labels(&resumed.events),
+            vec![
+                "requested:1:shell",
+                "approved:1",
+                "started:1:shell",
+                "stdout:1:first batch call",
+                "completed:1",
+                "requested:2:shell",
+                "approved:2",
+                "started:2:shell",
+                "failed:2:ExecutionFailed",
+            ]
+        );
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallRequested { call, .. }
+                if call.arguments.to_string().contains("third batch call")
+        )));
+    }
+
+    #[tokio::test]
+    async fn serial_tool_batch_cancelled_second_call_preserves_first_completion_and_second_cancel_lineage()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+
+        let started = runtime
+            .start_task_live(
+                runtime_serial_tool_batch_prompt(&[
+                    "shell:printf 'first batch call\\n'",
+                    "shell:sleep 2",
+                    "shell:printf 'third batch call\\n'",
+                ]),
+                shell_only_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        let session_id = started.live.session_id.clone();
+
+        let mut observed_second_started = false;
+        for _ in 0..100 {
+            let resumed = runtime
+                .resume_session(&session_id)
+                .await
+                .expect("resume live session");
+            observed_second_started = resumed
+                .events
+                .iter()
+                .filter(|event| matches!(event, ExecutionEvent::ToolCallStarted { .. }))
+                .count()
+                >= 2;
+            if observed_second_started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            observed_second_started,
+            "second batch tool call should start before cancellation"
+        );
+
+        let cancelled = runtime
+            .cancel_session(session_id.clone(), "user interrupt".to_string())
+            .await
+            .expect("cancel session");
+        assert_eq!(cancelled.state, ExecutionState::Cancelled);
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+        assert!(
+            finished.final_output.contains("session cancelled"),
+            "cancelled live batch should report cancellation"
+        );
+
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert_eq!(
+            tool_lifecycle_labels(&resumed.events),
+            vec![
+                "requested:1:shell",
+                "approved:1",
+                "started:1:shell",
+                "stdout:1:first batch call",
+                "completed:1",
+                "requested:2:shell",
+                "approved:2",
+                "started:2:shell",
+                "failed:2:Cancelled",
+            ]
+        );
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason } if reason == "user interrupt"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallRequested { call, .. }
+                if call.arguments.to_string().contains("third batch call")
+        )));
     }
 
     #[tokio::test]
