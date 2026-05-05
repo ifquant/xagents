@@ -14581,6 +14581,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_process_control_action_availability_matches_attached_reconnect_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attempt = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attempt else {
+            panic!("expected attached reconnect handle");
+        };
+
+        let interrupt_attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::AttachedReconnect {
+                    handle: handle.clone(),
+                    action: AttachedReconnectAction::Interrupt {
+                        reason: "unused interrupt".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect same-process attached interrupt");
+        let SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+            inspection: interrupt_inspection,
+            availability:
+                SameProcessControlActionAvailability::AttachedReconnectInterrupt(interrupt_attempted),
+        } = interrupt_attempted
+        else {
+            panic!("expected attached interrupt inspection");
+        };
+        let direct = runtime
+            .inspect_attached_reconnect_action_availability(&handle)
+            .await
+            .expect("direct attached reconnect availability");
+        assert_eq!(interrupt_inspection, direct);
+        assert_eq!(interrupt_attempted, direct.interrupt);
+        assert_eq!(
+            interrupt_attempted,
+            AttachedReconnectActionAvailability::Available
+        );
+
+        let deferred_attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::AttachedReconnect {
+                    handle: handle.clone(),
+                    action: AttachedReconnectAction::DeferredCancel {
+                        reason: "unused deferred cancel".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect same-process attached deferred cancel");
+        let SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+            inspection: deferred_inspection,
+            availability:
+                SameProcessControlActionAvailability::AttachedReconnectDeferredCancel(
+                    deferred_attempted,
+                ),
+        } = deferred_attempted
+        else {
+            panic!("expected attached deferred cancel inspection");
+        };
+        assert_eq!(deferred_inspection, direct);
+        assert_eq!(deferred_attempted, direct.deferred_cancel);
+        assert_eq!(
+            deferred_attempted,
+            AttachedReconnectActionAvailability::Available
+        );
+
+        let release_attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::AttachedReconnect {
+                    handle: handle.clone(),
+                    action: AttachedReconnectAction::Release,
+                },
+            )
+            .await
+            .expect("inspect same-process attached release");
+        let SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+            inspection: release_inspection,
+            availability:
+                SameProcessControlActionAvailability::AttachedReconnectRelease(release_attempted),
+        } = release_attempted
+        else {
+            panic!("expected attached release inspection");
+        };
+        assert_eq!(release_inspection, direct);
+        assert_eq!(release_attempted, direct.release);
+        assert_eq!(
+            release_attempted,
+            AttachedReconnectActionAvailability::Available
+        );
+    }
+
+    #[tokio::test]
+    async fn same_process_control_action_availability_matches_attached_reconnect_blocked_states() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let first = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("first attach reconnect");
+        let AttachReconnectAttemptResult::Attached(first_handle) = first else {
+            panic!("expected first attached reconnect handle");
+        };
+        assert!(runtime.release_attach_reconnect_claim(&first_handle.claim));
+        let second = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("second attach reconnect");
+        let AttachReconnectAttemptResult::Attached(_second_handle) = second else {
+            panic!("expected second attached reconnect handle");
+        };
+
+        let attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::AttachedReconnect {
+                    handle: first_handle.clone(),
+                    action: AttachedReconnectAction::Interrupt {
+                        reason: "unused blocked interrupt".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect blocked attached interrupt");
+        let SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+            inspection: attempted_inspection,
+            availability:
+                SameProcessControlActionAvailability::AttachedReconnectInterrupt(attempted_interrupt),
+        } = attempted
+        else {
+            panic!("expected blocked attached reconnect inspection");
+        };
+        let direct = runtime
+            .inspect_attached_reconnect_action_availability(&first_handle)
+            .await
+            .expect("direct blocked attached reconnect availability");
+
+        assert_eq!(attempted_inspection, direct);
+        assert_eq!(attempted_interrupt, direct.interrupt);
+        assert_eq!(
+            attempted_interrupt,
+            AttachedReconnectActionAvailability::Blocked(
+                AttachedReconnectHandleInspection::Reclaimed(ReconnectOwnershipConflict {
+                    session_id,
+                    task_id,
+                    generation: first_handle.live.generation,
+                }),
+            )
+        );
+
+        let deferred_attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::AttachedReconnect {
+                    handle: first_handle.clone(),
+                    action: AttachedReconnectAction::DeferredCancel {
+                        reason: "unused blocked deferred cancel".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("inspect blocked attached deferred cancel");
+        let SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+            inspection: deferred_inspection,
+            availability:
+                SameProcessControlActionAvailability::AttachedReconnectDeferredCancel(
+                    deferred_attempted,
+                ),
+        } = deferred_attempted
+        else {
+            panic!("expected blocked attached deferred cancel inspection");
+        };
+        assert_eq!(deferred_inspection, direct);
+        assert_eq!(deferred_attempted, direct.deferred_cancel);
+
+        let release_attempted = runtime
+            .inspect_same_process_control_action_availability(
+                &SameProcessControlActionTarget::AttachedReconnect {
+                    handle: first_handle,
+                    action: AttachedReconnectAction::Release,
+                },
+            )
+            .await
+            .expect("inspect blocked attached release");
+        let SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+            inspection: release_inspection,
+            availability:
+                SameProcessControlActionAvailability::AttachedReconnectRelease(release_attempted),
+        } = release_attempted
+        else {
+            panic!("expected blocked attached release inspection");
+        };
+        assert_eq!(release_inspection, direct);
+        assert_eq!(release_attempted, direct.release);
+    }
+
+    #[tokio::test]
     async fn same_process_control_action_availability_matches_attached_interrupt_inspection() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
