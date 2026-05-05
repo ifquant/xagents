@@ -20896,6 +20896,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_command_executes_pending_tool_approval_deny() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let pending = runtime
+            .start_task(
+                "shell:printf 'dispatch deny command\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting pending approval");
+        };
+        let result = runtime
+            .dispatch_command(RuntimeCommand::deny_pending_tool_approval(
+                PendingToolApprovalCommandTarget {
+                    session_id: handle.session_id.clone(),
+                    task_id: handle.task_id.clone(),
+                    pending_approval: handle.pending_approval.clone(),
+                },
+                "dispatch deny reason".to_string(),
+                profile,
+            ))
+            .await
+            .expect("dispatch deny command");
+
+        assert_eq!(
+            result.metadata.id,
+            RuntimeCommandId::DenyPendingToolApproval
+        );
+        match result.output {
+            RuntimeCommandOutput::DenyPendingToolApproval(output) => {
+                assert_eq!(output.session_id, pending.session_id);
+                assert_eq!(output.state, ExecutionState::Failed);
+                assert_eq!(output.final_output, "tool denied: dispatch deny reason");
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_command_availability_matches_session_cancel_availability_when_available() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let mut profile = shell_auto_approved_profile();
+        profile.permission_policy.auto_allow = false;
+
+        let live = runtime
+            .start_task(
+                "shell:printf 'command availability cancel available\\n'".to_string(),
+                profile,
+            )
+            .await
+            .expect("start task");
+        let command = RuntimeCommand::cancel_session(
+            live.session_id.clone(),
+            "cancel for availability parity".to_string(),
+        );
+
+        let command_inspection = runtime
+            .inspect_runtime_command_dispatch_availability(&command)
+            .await
+            .expect("inspect runtime command availability");
+        let direct_inspection = runtime
+            .inspect_session_control_action_availability(&live.session_id)
+            .await
+            .expect("inspect direct session control availability");
+
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::Session {
+                inspection: attempted,
+                availability,
+            },
+        ) = command_inspection
+        else {
+            panic!("expected session same-process inspection");
+        };
+        assert_eq!(attempted, direct_inspection);
+        assert_eq!(
+            availability,
+            SameProcessControlActionAvailability::SessionCancel(
+                direct_inspection.cancel_session.clone()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_command_availability_matches_session_cancel_availability_when_completed() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime
+            .session_store
+            .snapshot(&SessionSnapshot {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                seq: 1,
+                turns_completed: 0,
+                last_compaction_seq: None,
+                state: ExecutionState::Completed,
+                final_output: Some("completed command availability".to_string()),
+                pending_approval: None,
+                events_written: 1,
+            })
+            .await
+            .expect("write completed snapshot");
+        let command = RuntimeCommand::cancel_session(
+            session_id.clone(),
+            "cancel after completion".to_string(),
+        );
+
+        let command_inspection = runtime
+            .inspect_runtime_command_dispatch_availability(&command)
+            .await
+            .expect("inspect runtime command availability");
+        let direct_inspection = runtime
+            .inspect_session_control_action_availability(&session_id)
+            .await
+            .expect("inspect direct session control availability");
+
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::Session {
+                inspection: attempted,
+                availability,
+            },
+        ) = command_inspection
+        else {
+            panic!("expected session same-process inspection");
+        };
+        assert_eq!(attempted, direct_inspection);
+        assert_eq!(
+            availability,
+            SameProcessControlActionAvailability::SessionCancel(
+                direct_inspection.cancel_session.clone()
+            )
+        );
+        assert_eq!(
+            direct_inspection.cancel_session,
+            SessionCancelActionAvailability::Completed(PersistedTerminalSessionBoundary {
+                session_id,
+                task_id,
+                final_output: Some("completed command availability".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn dispatch_command_returns_typed_blocked_error_for_pending_tool_approval() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
