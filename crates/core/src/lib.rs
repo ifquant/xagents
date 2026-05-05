@@ -617,6 +617,90 @@ pub struct RemoteControlCancelEnvelope {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteControlRequestLifecycleState {
+    Admitted,
+    Blocked,
+    Completed,
+    Stale,
+    Rejected,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteControlRequestRecord {
+    pub request_id: RemoteControlRequestId,
+    pub session_id: SessionId,
+    pub actor_role: RemoteControlActorRole,
+    pub kind: RemoteControlRequestKind,
+    pub target: RemoteControlTarget,
+    pub payload: RemoteControlRequestPayload,
+    pub state: RemoteControlRequestLifecycleState,
+    #[serde(default)]
+    pub boundary: Option<RemoteControlBoundarySummary>,
+    #[serde(default)]
+    pub control_request: Option<ControlRequestRecord>,
+    #[serde(default)]
+    pub resolution_summary: Option<ControlRequestResolutionSummary>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub cancelled_by: Option<RemoteControlRequestId>,
+    #[serde(default)]
+    pub cancel_reason: Option<String>,
+}
+
+impl RemoteControlRequestRecord {
+    #[must_use]
+    pub fn from_response(
+        request: &RemoteControlRequestEnvelope,
+        response: &RemoteControlResponseEnvelope,
+    ) -> Self {
+        Self {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            actor_role: request.actor_role.clone(),
+            kind: request.kind.clone(),
+            target: request.target.clone(),
+            payload: request.payload.clone(),
+            state: match response.outcome {
+                RemoteControlResponseOutcome::Admitted => {
+                    RemoteControlRequestLifecycleState::Admitted
+                }
+                RemoteControlResponseOutcome::Blocked => {
+                    RemoteControlRequestLifecycleState::Blocked
+                }
+                RemoteControlResponseOutcome::Completed => {
+                    RemoteControlRequestLifecycleState::Completed
+                }
+                RemoteControlResponseOutcome::Stale => RemoteControlRequestLifecycleState::Stale,
+                RemoteControlResponseOutcome::Rejected => {
+                    RemoteControlRequestLifecycleState::Rejected
+                }
+            },
+            boundary: response.boundary.clone(),
+            control_request: response.control_request.clone(),
+            resolution_summary: response.resolution_summary.clone(),
+            message: response.message.clone(),
+            cancelled_by: None,
+            cancel_reason: None,
+        }
+    }
+
+    #[must_use]
+    pub fn apply_cancel(&self, cancel: &RemoteControlCancelEnvelope) -> Option<Self> {
+        if cancel.cancelled_request_id != self.request_id {
+            return None;
+        }
+
+        let mut next = self.clone();
+        next.state = RemoteControlRequestLifecycleState::Cancelled;
+        next.cancelled_by = Some(cancel.request_id.clone());
+        next.cancel_reason = Some(cancel.reason.clone());
+        Some(next)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolError {
     pub kind: ToolErrorKind,
@@ -3196,5 +3280,91 @@ mod tests {
         let decoded: RemoteControlCancelEnvelope =
             serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, envelope);
+    }
+
+    #[test]
+    fn remote_control_request_record_round_trips() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-record-1".to_string()),
+            session_id: SessionId("session-record".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: SessionId("session-record".to_string()),
+                generation: Some(7),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "requested by record".to_string(),
+            },
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Admitted,
+            boundary: Some(RemoteControlBoundarySummary::Attachable {
+                task_id: TaskId("task-record".to_string()),
+                generation: 7,
+            }),
+            control_request: None,
+            resolution_summary: None,
+            message: None,
+        };
+        let record = RemoteControlRequestRecord::from_response(&request, &response);
+
+        let json = serde_json::to_string(&record).expect("serialize");
+        let decoded: RemoteControlRequestRecord = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, record);
+        assert_eq!(decoded.state, RemoteControlRequestLifecycleState::Admitted);
+    }
+
+    #[test]
+    fn remote_control_request_record_projects_cancel_envelope() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-record-2".to_string()),
+            session_id: SessionId("session-record".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::ApprovePendingToolApproval,
+            target: RemoteControlTarget::PendingApproval {
+                session_id: SessionId("session-record".to_string()),
+                call_id: ToolCallId("call-record".to_string()),
+                request_id: Some(PendingToolApprovalId("pending-record".to_string())),
+            },
+            payload: RemoteControlRequestPayload::PendingApprovalResolution {
+                reason: Some("approved by controller".to_string()),
+                profile: AgentProfile::coding_default(),
+            },
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Admitted,
+            boundary: Some(RemoteControlBoundarySummary::WaitingForApproval {
+                task_id: Some(TaskId("task-record".to_string())),
+                call_id: ToolCallId("call-record".to_string()),
+                request_id: Some(PendingToolApprovalId("pending-record".to_string())),
+            }),
+            control_request: None,
+            resolution_summary: None,
+            message: None,
+        };
+        let record = RemoteControlRequestRecord::from_response(&request, &response);
+        let cancel = RemoteControlCancelEnvelope {
+            request_id: RemoteControlRequestId("remote-record-cancel".to_string()),
+            cancelled_request_id: request.request_id.clone(),
+            reason: "controller disconnected".to_string(),
+        };
+        let cancelled = record
+            .apply_cancel(&cancel)
+            .expect("cancel should apply to matching request");
+
+        assert_eq!(
+            cancelled.state,
+            RemoteControlRequestLifecycleState::Cancelled
+        );
+        assert_eq!(cancelled.cancelled_by, Some(cancel.request_id));
+        assert_eq!(
+            cancelled.cancel_reason,
+            Some("controller disconnected".to_string())
+        );
     }
 }
