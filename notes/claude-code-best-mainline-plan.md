@@ -719,9 +719,9 @@ cargo fmt --check
 ### Phase 37: Transport / Remote Control Plane Foundation
 
 - [x] 第一执行切片：先不给 CLI/bridge 暴露 live handle，而是为 attached reconnect 引入 transport-neutral 的 opaque lease token。runtime 现在可以从当前 owner handle 投影出 lease token，并按 lease token 继续做 inspection / action attempt；Phase 36 已经先用它承接 `release` / `interrupt` command slice，为后续 manager-side forwarding 留出稳定边界。
-- [ ] 先把 current same-process control family 与 `ControlRequestRecord` 重新抽象成 transport-neutral control-plane contract：request envelope、response envelope、controller/viewer role、reconnect intent、cancel/approval resolution lineage。
+- [x] 先把 current same-process control family 与 `ControlRequestRecord` 重新抽象成 transport-neutral control-plane contract：request envelope、response envelope、controller/viewer role、reconnect intent、cancel/approval resolution lineage。当前设计稿已独立落到 `notes/claude-code-best-remote-control-plane-foundation.md`，并明确 session target、pending selector target、reconnect lease target 三类 transport-neutral target。
 - [ ] 明确哪些语义属于 runtime-internal handle，哪些可以安全升格为 transport contract；禁止直接把 `LiveSessionHandle`、`AttachedReconnectHandle` 这类本地句柄外泄成协议承诺。
-- [ ] 为 remote session manager 定义最小职责边界：session lookup、controller attach、viewer attach、ownership conflict、request forwarding、disconnect/reconnect 恢复。
+- [x] 为 remote session manager 定义最小职责边界：session lookup、controller attach、viewer attach、ownership conflict、request forwarding、disconnect/reconnect 恢复。当前设计稿已经把 manager 职责限制在 admission + forwarding shell，不让它长成第二套执行语义。
 - [ ] 先落 contract / lifecycle / manager-side tests；在 transport 没稳定前，不新增 CLI live-control 命令，也不扩 protocol/schema-only 表层。
 - [ ] 补设计说明、更新本文 checklist，并补中文教程。
 
