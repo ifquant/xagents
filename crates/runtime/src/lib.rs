@@ -1375,6 +1375,7 @@ impl RuntimeCommandRegistry {
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::ApprovePendingToolApproval),
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::DenyPendingToolApproval),
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::ReleaseAttachedReconnect),
+                RuntimeCommandMetadata::builtin(RuntimeCommandId::InterruptAttachedReconnect),
             ],
         }
     }
@@ -1651,6 +1652,40 @@ impl AgentRuntime {
                     )),
                 }
             }
+            RuntimeCommand::InterruptAttachedReconnect(input) => {
+                let command = RuntimeCommand::InterruptAttachedReconnect(input.clone());
+                let result = self
+                    .attempt_same_process_control_action(
+                        self.runtime_command_same_process_target(&command),
+                    )
+                    .await?;
+                match result {
+                    SameProcessControlActionAttemptResult::AttachedReconnect(
+                        AttachedReconnectActionAttemptResult::Interrupted(handle),
+                    ) => Ok(RuntimeCommandResult {
+                        metadata,
+                        output: RuntimeCommandOutput::InterruptAttachedReconnect(
+                            CancelSessionCommandOutput {
+                                session_id: handle.session_id,
+                                task_id: handle.task_id,
+                                state: handle.state,
+                                final_output: handle.final_output,
+                            },
+                        ),
+                    }),
+                    SameProcessControlActionAttemptResult::AttachedReconnect(
+                        AttachedReconnectActionAttemptResult::Blocked(_),
+                    ) => Err(anyhow!(RuntimeCommandDispatchBlockedError {
+                        metadata,
+                        inspection: self
+                            .inspect_runtime_command_dispatch_availability(&command)
+                            .await?,
+                    })),
+                    _ => Err(anyhow!(
+                        "interrupt attached reconnect command was admitted but did not resolve successfully"
+                    )),
+                }
+            }
         }
     }
 
@@ -1694,6 +1729,14 @@ impl AgentRuntime {
                     action: AttachedReconnectAction::Release,
                 }
             }
+            RuntimeCommand::InterruptAttachedReconnect(input) => {
+                SameProcessControlActionTarget::AttachedReconnect {
+                    target: AttachedReconnectControlTarget::Lease(input.lease.clone()),
+                    action: AttachedReconnectAction::Interrupt {
+                        reason: input.reason.clone(),
+                    },
+                }
+            }
         }
     }
 
@@ -1720,6 +1763,12 @@ impl AgentRuntime {
             RuntimeCommandOutput::ReleaseAttachedReconnect(_) => {
                 unreachable!("release attached reconnect does not produce a session handle")
             }
+            RuntimeCommandOutput::InterruptAttachedReconnect(output) => SessionHandle {
+                session_id: output.session_id,
+                task_id: output.task_id,
+                final_output: output.final_output,
+                state: output.state,
+            },
         }
     }
 
@@ -2357,6 +2406,9 @@ impl AgentRuntime {
                 &input.target.session_id == session_id
             }
             RuntimeCommand::ReleaseAttachedReconnect(input) => {
+                &input.lease.session_id == session_id
+            }
+            RuntimeCommand::InterruptAttachedReconnect(input) => {
                 &input.lease.session_id == session_id
             }
         }
@@ -21050,7 +21102,7 @@ mod tests {
             .metadata(RuntimeCommandId::CancelSession)
             .expect("cancel command metadata");
 
-        assert_eq!(runtime.command_registry().built_ins().len(), 4);
+        assert_eq!(runtime.command_registry().built_ins().len(), 5);
         assert_eq!(metadata.id, RuntimeCommandId::CancelSession);
         assert_eq!(metadata.name, "cancel");
         assert!(metadata.immediate);
@@ -21073,6 +21125,10 @@ mod tests {
             .command_registry()
             .metadata(RuntimeCommandId::ReleaseAttachedReconnect)
             .expect("release metadata");
+        let interrupt = runtime
+            .command_registry()
+            .metadata(RuntimeCommandId::InterruptAttachedReconnect)
+            .expect("interrupt metadata");
 
         assert_eq!(approve.id, RuntimeCommandId::ApprovePendingToolApproval);
         assert_eq!(approve.kind, RuntimeCommandKind::ControlRequest);
@@ -21089,6 +21145,9 @@ mod tests {
         assert_eq!(release.id, RuntimeCommandId::ReleaseAttachedReconnect);
         assert_eq!(release.kind, RuntimeCommandKind::SessionControl);
         assert_eq!(release.availability.scope, RuntimeCommandScope::Session);
+        assert_eq!(interrupt.id, RuntimeCommandId::InterruptAttachedReconnect);
+        assert_eq!(interrupt.kind, RuntimeCommandKind::SessionControl);
+        assert_eq!(interrupt.availability.scope, RuntimeCommandScope::Session);
     }
 
     #[tokio::test]
@@ -21122,10 +21181,58 @@ mod tests {
             }
             RuntimeCommandOutput::ApprovePendingToolApproval(_)
             | RuntimeCommandOutput::DenyPendingToolApproval(_)
-            | RuntimeCommandOutput::ReleaseAttachedReconnect(_) => {
+            | RuntimeCommandOutput::ReleaseAttachedReconnect(_)
+            | RuntimeCommandOutput::InterruptAttachedReconnect(_) => {
                 panic!("unexpected non-cancel output")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_command_availability_matches_attached_interrupt_availability() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let lease = runtime.attached_reconnect_lease_token(&handle);
+        let command = RuntimeCommand::interrupt_attached_reconnect(
+            lease,
+            "interrupt for availability parity".to_string(),
+        );
+
+        let command_inspection = runtime
+            .inspect_runtime_command_dispatch_availability(&command)
+            .await
+            .expect("inspect runtime command availability");
+        let direct_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&handle)
+            .await
+            .expect("inspect direct attached reconnect availability");
+
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+                inspection: attempted,
+                availability,
+            },
+        ) = command_inspection
+        else {
+            panic!("expected attached reconnect inspection");
+        };
+        assert_eq!(attempted, direct_inspection);
+        assert_eq!(
+            availability,
+            SameProcessControlActionAvailability::AttachedReconnectInterrupt(
+                direct_inspection.interrupt.clone()
+            )
+        );
     }
 
     #[tokio::test]
@@ -21512,6 +21619,48 @@ mod tests {
                 generation: live_lease.generation,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_executes_attached_reconnect_interrupt() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let lease = runtime.attached_reconnect_lease_token(&handle);
+
+        let result = runtime
+            .dispatch_command(RuntimeCommand::interrupt_attached_reconnect(
+                lease,
+                "interrupt attached reconnect command".to_string(),
+            ))
+            .await
+            .expect("dispatch interrupt attached reconnect command");
+
+        assert_eq!(
+            result.metadata.id,
+            RuntimeCommandId::InterruptAttachedReconnect
+        );
+        match result.output {
+            RuntimeCommandOutput::InterruptAttachedReconnect(output) => {
+                assert_eq!(output.session_id, session_id);
+                assert_eq!(output.task_id, task_id);
+                assert_eq!(output.state, ExecutionState::Cancelled);
+                assert_eq!(
+                    output.final_output,
+                    "session cancelled: interrupt attached reconnect command"
+                );
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
     }
 
     #[tokio::test]

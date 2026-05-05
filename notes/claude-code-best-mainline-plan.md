@@ -697,6 +697,7 @@ Phase 33-35 已经把三条基础层补齐：
 - [x] 为 command family 增加统一 availability / dispatch admission，避免 CLI 或后续 TUI/bridge 自己手拼“先 inspect、再 attempt”的胶水。本轮新增 command-level availability inspection 和 typed blocked dispatch error，并继续复用 same-process control inspection/admission 语义。
 - [x] 把 pending approval command input 从嵌入式 pending payload 收紧为 selector-based contract：`session_id + { request_id?, call_id }`。runtime command dispatch 现在直接走 request-id-first / call-id-fallback 的现有 resolution path，不再把整块 `PendingToolApproval` 序列化进 command target。
 - [x] 把 attached reconnect 的 `release` 动作接进 runtime command family，但不外泄本地 `AttachedReconnectHandle`。当前 command contract 通过 opaque lease token 承载 owner identity，runtime 继续复用既有 attached reconnect availability / attempt 语义。
+- [x] 把 attached reconnect 的 `interrupt` 动作也接进同一条 lease-token command path，证明 session-control command family 不只覆盖 release-only 的 owner lifecycle。当前 command dispatch 继续复用 lease-based attached reconnect inspection / attempt 语义，并返回统一的 `CancelSessionCommandOutput`。
 - [x] 保持现有 direct runtime API 和现有 clap subcommands 可用；本阶段不追 slash command 数量，也不做 plugin/skills loader。本轮没有改 CLI，也没有改 direct approve/deny/cancel APIs。
 - [x] 补 `core` / `runtime` targeted tests、更新本文 checklist，并补中文教程。后续 hardening 已补 `deny` dispatch success 和 `cancel-session` command availability parity，避免 command-family 覆盖只停在 `approve` 分支。
 
@@ -716,7 +717,7 @@ cargo fmt --check
 
 ### Phase 37: Transport / Remote Control Plane Foundation
 
-- [x] 第一执行切片：先不给 CLI/bridge 暴露 live handle，而是为 attached reconnect 引入 transport-neutral 的 opaque lease token。runtime 现在可以从当前 owner handle 投影出 lease token，并按 lease token 继续做 inspection / action attempt，为后续 manager-side forwarding 留出稳定边界。
+- [x] 第一执行切片：先不给 CLI/bridge 暴露 live handle，而是为 attached reconnect 引入 transport-neutral 的 opaque lease token。runtime 现在可以从当前 owner handle 投影出 lease token，并按 lease token 继续做 inspection / action attempt；Phase 36 已经先用它承接 `release` / `interrupt` command slice，为后续 manager-side forwarding 留出稳定边界。
 - [ ] 先把 current same-process control family 与 `ControlRequestRecord` 重新抽象成 transport-neutral control-plane contract：request envelope、response envelope、controller/viewer role、reconnect intent、cancel/approval resolution lineage。
 - [ ] 明确哪些语义属于 runtime-internal handle，哪些可以安全升格为 transport contract；禁止直接把 `LiveSessionHandle`、`AttachedReconnectHandle` 这类本地句柄外泄成协议承诺。
 - [ ] 为 remote session manager 定义最小职责边界：session lookup、controller attach、viewer attach、ownership conflict、request forwarding、disconnect/reconnect 恢复。

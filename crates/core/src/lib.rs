@@ -54,6 +54,7 @@ pub enum RuntimeCommandId {
     ApprovePendingToolApproval,
     DenyPendingToolApproval,
     ReleaseAttachedReconnect,
+    InterruptAttachedReconnect,
 }
 
 impl RuntimeCommandId {
@@ -64,6 +65,7 @@ impl RuntimeCommandId {
             Self::ApprovePendingToolApproval => "runtime.approve-pending-tool-approval",
             Self::DenyPendingToolApproval => "runtime.deny-pending-tool-approval",
             Self::ReleaseAttachedReconnect => "runtime.release-attached-reconnect",
+            Self::InterruptAttachedReconnect => "runtime.interrupt-attached-reconnect",
         }
     }
 
@@ -74,6 +76,7 @@ impl RuntimeCommandId {
             Self::ApprovePendingToolApproval => "approve-pending-tool-approval",
             Self::DenyPendingToolApproval => "deny-pending-tool-approval",
             Self::ReleaseAttachedReconnect => "release-attached-reconnect",
+            Self::InterruptAttachedReconnect => "interrupt-attached-reconnect",
         }
     }
 }
@@ -154,11 +157,18 @@ pub struct ReleaseAttachedReconnectCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InterruptAttachedReconnectCommand {
+    pub lease: AttachedReconnectLeaseToken,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommand {
     CancelSession(CancelSessionCommand),
     ApprovePendingToolApproval(ApprovePendingToolApprovalCommand),
     DenyPendingToolApproval(DenyPendingToolApprovalCommand),
     ReleaseAttachedReconnect(ReleaseAttachedReconnectCommand),
+    InterruptAttachedReconnect(InterruptAttachedReconnectCommand),
 }
 
 impl RuntimeCommand {
@@ -197,12 +207,24 @@ impl RuntimeCommand {
     }
 
     #[must_use]
+    pub fn interrupt_attached_reconnect(
+        lease: AttachedReconnectLeaseToken,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::InterruptAttachedReconnect(InterruptAttachedReconnectCommand {
+            lease,
+            reason: reason.into(),
+        })
+    }
+
+    #[must_use]
     pub const fn id(&self) -> RuntimeCommandId {
         match self {
             Self::CancelSession(_) => RuntimeCommandId::CancelSession,
             Self::ApprovePendingToolApproval(_) => RuntimeCommandId::ApprovePendingToolApproval,
             Self::DenyPendingToolApproval(_) => RuntimeCommandId::DenyPendingToolApproval,
             Self::ReleaseAttachedReconnect(_) => RuntimeCommandId::ReleaseAttachedReconnect,
+            Self::InterruptAttachedReconnect(_) => RuntimeCommandId::InterruptAttachedReconnect,
         }
     }
 
@@ -1121,6 +1143,19 @@ impl RuntimeCommandMetadata {
                     supports_live_session: true,
                 },
             },
+            RuntimeCommandId::InterruptAttachedReconnect => Self {
+                id,
+                name: id.cli_name().to_string(),
+                kind: RuntimeCommandKind::SessionControl,
+                immediate: true,
+                user_invocable: true,
+                availability: RuntimeCommandAvailability {
+                    scope: RuntimeCommandScope::Session,
+                    requires_session: true,
+                    supports_persisted_session: false,
+                    supports_live_session: true,
+                },
+            },
         }
     }
 }
@@ -1152,6 +1187,7 @@ pub enum RuntimeCommandOutput {
     ApprovePendingToolApproval(PendingToolApprovalCommandOutput),
     DenyPendingToolApproval(PendingToolApprovalCommandOutput),
     ReleaseAttachedReconnect(AttachedReconnectCommandOutput),
+    InterruptAttachedReconnect(CancelSessionCommandOutput),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2664,6 +2700,15 @@ mod tests {
             generation: 2,
             claim_id: 9,
         });
+        let interrupt = RuntimeCommand::interrupt_attached_reconnect(
+            AttachedReconnectLeaseToken {
+                session_id: SessionId("session-3".to_string()),
+                task_id: TaskId("task-3".to_string()),
+                generation: 4,
+                claim_id: 12,
+            },
+            "interrupt".to_string(),
+        );
 
         let approve_metadata = approve.metadata();
         assert_eq!(approve.id(), RuntimeCommandId::ApprovePendingToolApproval);
@@ -2711,6 +2756,22 @@ mod tests {
         assert!(release_metadata.availability.requires_session);
         assert!(!release_metadata.availability.supports_persisted_session);
         assert!(release_metadata.availability.supports_live_session);
+
+        let interrupt_metadata = interrupt.metadata();
+        assert_eq!(interrupt.id(), RuntimeCommandId::InterruptAttachedReconnect);
+        assert_eq!(
+            interrupt_metadata.id,
+            RuntimeCommandId::InterruptAttachedReconnect
+        );
+        assert_eq!(interrupt_metadata.name, "interrupt-attached-reconnect");
+        assert_eq!(interrupt_metadata.kind, RuntimeCommandKind::SessionControl);
+        assert_eq!(
+            interrupt_metadata.availability.scope,
+            RuntimeCommandScope::Session
+        );
+        assert!(interrupt_metadata.availability.requires_session);
+        assert!(!interrupt_metadata.availability.supports_persisted_session);
+        assert!(interrupt_metadata.availability.supports_live_session);
     }
 
     #[test]
@@ -2763,6 +2824,23 @@ mod tests {
                     },
                 },
             ),
+        };
+
+        let json = serde_json::to_string(&result).expect("serialize");
+        let decoded: RuntimeCommandResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn runtime_attached_reconnect_interrupt_command_result_round_trips() {
+        let result = RuntimeCommandResult {
+            metadata: RuntimeCommandMetadata::builtin(RuntimeCommandId::InterruptAttachedReconnect),
+            output: RuntimeCommandOutput::InterruptAttachedReconnect(CancelSessionCommandOutput {
+                session_id: SessionId("session-1".to_string()),
+                task_id: TaskId("task-1".to_string()),
+                state: ExecutionState::Cancelled,
+                final_output: "session cancelled: interrupt".to_string(),
+            }),
         };
 
         let json = serde_json::to_string(&result).expect("serialize");
