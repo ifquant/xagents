@@ -698,12 +698,13 @@ Phase 33-35 已经把三条基础层补齐：
 - [x] 把 pending approval command input 从嵌入式 pending payload 收紧为 selector-based contract：`session_id + { request_id?, call_id }`。runtime command dispatch 现在直接走 request-id-first / call-id-fallback 的现有 resolution path，不再把整块 `PendingToolApproval` 序列化进 command target。
 - [x] 把 attached reconnect 的 `release` 动作接进 runtime command family，但不外泄本地 `AttachedReconnectHandle`。当前 command contract 通过 opaque lease token 承载 owner identity，runtime 继续复用既有 attached reconnect availability / attempt 语义。
 - [x] 把 attached reconnect 的 `interrupt` 动作也接进同一条 lease-token command path，证明 session-control command family 不只覆盖 release-only 的 owner lifecycle。当前 command dispatch 继续复用 lease-based attached reconnect inspection / attempt 语义，并返回统一的 `CancelSessionCommandOutput`。
+- [x] 把 attached reconnect 的 `deferred-cancel` 动作也接进同一条 lease-token command path，证明 runtime command family 已经能覆盖 attached owner 的即时终结与边界延后终结两类 session-control 动作。当前 command dispatch 继续复用 lease-based attached reconnect deferred-cancel inspection / attempt 语义，并返回 lease echo output。
 - [x] 保持现有 direct runtime API 和现有 clap subcommands 可用；本阶段不追 slash command 数量，也不做 plugin/skills loader。本轮没有改 CLI，也没有改 direct approve/deny/cancel APIs。
 - [x] 补 `core` / `runtime` targeted tests、更新本文 checklist，并补中文教程。后续 hardening 已补 `deny` dispatch success 和 `cancel-session` command availability parity，避免 command-family 覆盖只停在 `approve` 分支。
 
 完成标准：
 
-- runtime command 不再只有一条 `cancel-session` 竖切片，而是能承接至少一组真实 control actions。
+- runtime command 不再只有一条 `cancel-session` 竖切片，而是能承接一组真实 control actions，包括 pending approval 与 attached reconnect owner lifecycle。
 - command dispatch 开始成为 higher-level runtime entry，而不是单纯 process CLI adapter。
 - 本阶段不引入 remote command filtering、不引入交互式 launcher、不引入动态 plugin command surface。
 

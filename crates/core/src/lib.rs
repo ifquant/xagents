@@ -55,6 +55,7 @@ pub enum RuntimeCommandId {
     DenyPendingToolApproval,
     ReleaseAttachedReconnect,
     InterruptAttachedReconnect,
+    DeferredCancelAttachedReconnect,
 }
 
 impl RuntimeCommandId {
@@ -66,6 +67,7 @@ impl RuntimeCommandId {
             Self::DenyPendingToolApproval => "runtime.deny-pending-tool-approval",
             Self::ReleaseAttachedReconnect => "runtime.release-attached-reconnect",
             Self::InterruptAttachedReconnect => "runtime.interrupt-attached-reconnect",
+            Self::DeferredCancelAttachedReconnect => "runtime.deferred-cancel-attached-reconnect",
         }
     }
 
@@ -77,6 +79,7 @@ impl RuntimeCommandId {
             Self::DenyPendingToolApproval => "deny-pending-tool-approval",
             Self::ReleaseAttachedReconnect => "release-attached-reconnect",
             Self::InterruptAttachedReconnect => "interrupt-attached-reconnect",
+            Self::DeferredCancelAttachedReconnect => "deferred-cancel-attached-reconnect",
         }
     }
 }
@@ -163,12 +166,19 @@ pub struct InterruptAttachedReconnectCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeferredCancelAttachedReconnectCommand {
+    pub lease: AttachedReconnectLeaseToken,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum RuntimeCommand {
     CancelSession(CancelSessionCommand),
     ApprovePendingToolApproval(ApprovePendingToolApprovalCommand),
     DenyPendingToolApproval(DenyPendingToolApprovalCommand),
     ReleaseAttachedReconnect(ReleaseAttachedReconnectCommand),
     InterruptAttachedReconnect(InterruptAttachedReconnectCommand),
+    DeferredCancelAttachedReconnect(DeferredCancelAttachedReconnectCommand),
 }
 
 impl RuntimeCommand {
@@ -218,6 +228,17 @@ impl RuntimeCommand {
     }
 
     #[must_use]
+    pub fn deferred_cancel_attached_reconnect(
+        lease: AttachedReconnectLeaseToken,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::DeferredCancelAttachedReconnect(DeferredCancelAttachedReconnectCommand {
+            lease,
+            reason: reason.into(),
+        })
+    }
+
+    #[must_use]
     pub const fn id(&self) -> RuntimeCommandId {
         match self {
             Self::CancelSession(_) => RuntimeCommandId::CancelSession,
@@ -225,6 +246,9 @@ impl RuntimeCommand {
             Self::DenyPendingToolApproval(_) => RuntimeCommandId::DenyPendingToolApproval,
             Self::ReleaseAttachedReconnect(_) => RuntimeCommandId::ReleaseAttachedReconnect,
             Self::InterruptAttachedReconnect(_) => RuntimeCommandId::InterruptAttachedReconnect,
+            Self::DeferredCancelAttachedReconnect(_) => {
+                RuntimeCommandId::DeferredCancelAttachedReconnect
+            }
         }
     }
 
@@ -1156,6 +1180,19 @@ impl RuntimeCommandMetadata {
                     supports_live_session: true,
                 },
             },
+            RuntimeCommandId::DeferredCancelAttachedReconnect => Self {
+                id,
+                name: id.cli_name().to_string(),
+                kind: RuntimeCommandKind::SessionControl,
+                immediate: true,
+                user_invocable: true,
+                availability: RuntimeCommandAvailability {
+                    scope: RuntimeCommandScope::Session,
+                    requires_session: true,
+                    supports_persisted_session: false,
+                    supports_live_session: true,
+                },
+            },
         }
     }
 }
@@ -1188,6 +1225,7 @@ pub enum RuntimeCommandOutput {
     DenyPendingToolApproval(PendingToolApprovalCommandOutput),
     ReleaseAttachedReconnect(AttachedReconnectCommandOutput),
     InterruptAttachedReconnect(CancelSessionCommandOutput),
+    DeferredCancelAttachedReconnect(AttachedReconnectCommandOutput),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2709,6 +2747,15 @@ mod tests {
             },
             "interrupt".to_string(),
         );
+        let deferred_cancel = RuntimeCommand::deferred_cancel_attached_reconnect(
+            AttachedReconnectLeaseToken {
+                session_id: SessionId("session-4".to_string()),
+                task_id: TaskId("task-4".to_string()),
+                generation: 5,
+                claim_id: 13,
+            },
+            "defer cancel".to_string(),
+        );
 
         let approve_metadata = approve.metadata();
         assert_eq!(approve.id(), RuntimeCommandId::ApprovePendingToolApproval);
@@ -2772,6 +2819,35 @@ mod tests {
         assert!(interrupt_metadata.availability.requires_session);
         assert!(!interrupt_metadata.availability.supports_persisted_session);
         assert!(interrupt_metadata.availability.supports_live_session);
+
+        let deferred_cancel_metadata = deferred_cancel.metadata();
+        assert_eq!(
+            deferred_cancel.id(),
+            RuntimeCommandId::DeferredCancelAttachedReconnect
+        );
+        assert_eq!(
+            deferred_cancel_metadata.id,
+            RuntimeCommandId::DeferredCancelAttachedReconnect
+        );
+        assert_eq!(
+            deferred_cancel_metadata.name,
+            "deferred-cancel-attached-reconnect"
+        );
+        assert_eq!(
+            deferred_cancel_metadata.kind,
+            RuntimeCommandKind::SessionControl
+        );
+        assert_eq!(
+            deferred_cancel_metadata.availability.scope,
+            RuntimeCommandScope::Session
+        );
+        assert!(deferred_cancel_metadata.availability.requires_session);
+        assert!(
+            !deferred_cancel_metadata
+                .availability
+                .supports_persisted_session
+        );
+        assert!(deferred_cancel_metadata.availability.supports_live_session);
     }
 
     #[test]
@@ -2841,6 +2917,29 @@ mod tests {
                 state: ExecutionState::Cancelled,
                 final_output: "session cancelled: interrupt".to_string(),
             }),
+        };
+
+        let json = serde_json::to_string(&result).expect("serialize");
+        let decoded: RuntimeCommandResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn runtime_attached_reconnect_deferred_cancel_command_result_round_trips() {
+        let result = RuntimeCommandResult {
+            metadata: RuntimeCommandMetadata::builtin(
+                RuntimeCommandId::DeferredCancelAttachedReconnect,
+            ),
+            output: RuntimeCommandOutput::DeferredCancelAttachedReconnect(
+                AttachedReconnectCommandOutput {
+                    lease: AttachedReconnectLeaseToken {
+                        session_id: SessionId("session-1".to_string()),
+                        task_id: TaskId("task-1".to_string()),
+                        generation: 3,
+                        claim_id: 11,
+                    },
+                },
+            ),
         };
 
         let json = serde_json::to_string(&result).expect("serialize");

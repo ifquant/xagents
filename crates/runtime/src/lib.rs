@@ -1376,6 +1376,7 @@ impl RuntimeCommandRegistry {
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::DenyPendingToolApproval),
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::ReleaseAttachedReconnect),
                 RuntimeCommandMetadata::builtin(RuntimeCommandId::InterruptAttachedReconnect),
+                RuntimeCommandMetadata::builtin(RuntimeCommandId::DeferredCancelAttachedReconnect),
             ],
         }
     }
@@ -1686,6 +1687,35 @@ impl AgentRuntime {
                     )),
                 }
             }
+            RuntimeCommand::DeferredCancelAttachedReconnect(input) => {
+                let command = RuntimeCommand::DeferredCancelAttachedReconnect(input.clone());
+                let result = self
+                    .attempt_same_process_control_action(
+                        self.runtime_command_same_process_target(&command),
+                    )
+                    .await?;
+                match result {
+                    SameProcessControlActionAttemptResult::AttachedReconnect(
+                        AttachedReconnectActionAttemptResult::Queued,
+                    ) => Ok(RuntimeCommandResult {
+                        metadata,
+                        output: RuntimeCommandOutput::DeferredCancelAttachedReconnect(
+                            AttachedReconnectCommandOutput { lease: input.lease },
+                        ),
+                    }),
+                    SameProcessControlActionAttemptResult::AttachedReconnect(
+                        AttachedReconnectActionAttemptResult::Blocked(_),
+                    ) => Err(anyhow!(RuntimeCommandDispatchBlockedError {
+                        metadata,
+                        inspection: self
+                            .inspect_runtime_command_dispatch_availability(&command)
+                            .await?,
+                    })),
+                    _ => Err(anyhow!(
+                        "deferred cancel attached reconnect command was admitted but did not resolve successfully"
+                    )),
+                }
+            }
         }
     }
 
@@ -1737,6 +1767,14 @@ impl AgentRuntime {
                     },
                 }
             }
+            RuntimeCommand::DeferredCancelAttachedReconnect(input) => {
+                SameProcessControlActionTarget::AttachedReconnect {
+                    target: AttachedReconnectControlTarget::Lease(input.lease.clone()),
+                    action: AttachedReconnectAction::DeferredCancel {
+                        reason: input.reason.clone(),
+                    },
+                }
+            }
         }
     }
 
@@ -1769,6 +1807,9 @@ impl AgentRuntime {
                 final_output: output.final_output,
                 state: output.state,
             },
+            RuntimeCommandOutput::DeferredCancelAttachedReconnect(_) => {
+                unreachable!("attached reconnect deferred cancel does not produce a session handle")
+            }
         }
     }
 
@@ -2409,6 +2450,9 @@ impl AgentRuntime {
                 &input.lease.session_id == session_id
             }
             RuntimeCommand::InterruptAttachedReconnect(input) => {
+                &input.lease.session_id == session_id
+            }
+            RuntimeCommand::DeferredCancelAttachedReconnect(input) => {
                 &input.lease.session_id == session_id
             }
         }
@@ -21102,7 +21146,7 @@ mod tests {
             .metadata(RuntimeCommandId::CancelSession)
             .expect("cancel command metadata");
 
-        assert_eq!(runtime.command_registry().built_ins().len(), 5);
+        assert_eq!(runtime.command_registry().built_ins().len(), 6);
         assert_eq!(metadata.id, RuntimeCommandId::CancelSession);
         assert_eq!(metadata.name, "cancel");
         assert!(metadata.immediate);
@@ -21129,6 +21173,10 @@ mod tests {
             .command_registry()
             .metadata(RuntimeCommandId::InterruptAttachedReconnect)
             .expect("interrupt metadata");
+        let deferred_cancel = runtime
+            .command_registry()
+            .metadata(RuntimeCommandId::DeferredCancelAttachedReconnect)
+            .expect("deferred cancel metadata");
 
         assert_eq!(approve.id, RuntimeCommandId::ApprovePendingToolApproval);
         assert_eq!(approve.kind, RuntimeCommandKind::ControlRequest);
@@ -21148,6 +21196,15 @@ mod tests {
         assert_eq!(interrupt.id, RuntimeCommandId::InterruptAttachedReconnect);
         assert_eq!(interrupt.kind, RuntimeCommandKind::SessionControl);
         assert_eq!(interrupt.availability.scope, RuntimeCommandScope::Session);
+        assert_eq!(
+            deferred_cancel.id,
+            RuntimeCommandId::DeferredCancelAttachedReconnect
+        );
+        assert_eq!(deferred_cancel.kind, RuntimeCommandKind::SessionControl);
+        assert_eq!(
+            deferred_cancel.availability.scope,
+            RuntimeCommandScope::Session
+        );
     }
 
     #[tokio::test]
@@ -21182,7 +21239,8 @@ mod tests {
             RuntimeCommandOutput::ApprovePendingToolApproval(_)
             | RuntimeCommandOutput::DenyPendingToolApproval(_)
             | RuntimeCommandOutput::ReleaseAttachedReconnect(_)
-            | RuntimeCommandOutput::InterruptAttachedReconnect(_) => {
+            | RuntimeCommandOutput::InterruptAttachedReconnect(_)
+            | RuntimeCommandOutput::DeferredCancelAttachedReconnect(_) => {
                 panic!("unexpected non-cancel output")
             }
         }
@@ -21231,6 +21289,53 @@ mod tests {
             availability,
             SameProcessControlActionAvailability::AttachedReconnectInterrupt(
                 direct_inspection.interrupt.clone()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_command_availability_matches_attached_deferred_cancel_availability() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let lease = runtime.attached_reconnect_lease_token(&handle);
+        let command = RuntimeCommand::deferred_cancel_attached_reconnect(
+            lease,
+            "deferred cancel for availability parity".to_string(),
+        );
+
+        let command_inspection = runtime
+            .inspect_runtime_command_dispatch_availability(&command)
+            .await
+            .expect("inspect runtime command availability");
+        let direct_inspection = runtime
+            .inspect_attached_reconnect_action_availability(&handle)
+            .await
+            .expect("inspect direct attached reconnect availability");
+
+        let RuntimeCommandDispatchAvailabilityInspection::SameProcessControl(
+            SameProcessControlActionAvailabilityInspection::AttachedReconnect {
+                inspection: attempted,
+                availability,
+            },
+        ) = command_inspection
+        else {
+            panic!("expected attached reconnect inspection");
+        };
+        assert_eq!(attempted, direct_inspection);
+        assert_eq!(
+            availability,
+            SameProcessControlActionAvailability::AttachedReconnectDeferredCancel(
+                direct_inspection.deferred_cancel.clone()
             )
         );
     }
@@ -21661,6 +21766,72 @@ mod tests {
             }
             other => panic!("unexpected output: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_command_executes_attached_reconnect_deferred_cancel() {
+        let dir = tempdir().expect("tempdir");
+        let runtime =
+            Arc::new(runtime_for(&dir).with_planner_router(Arc::new(PostTurnToolStopRouter)));
+        let session_id = SessionId("dispatch-attached-reconnect-deferred-cancel".to_string());
+
+        let started = runtime
+            .start_task_live_with_session_id(
+                session_id.clone(),
+                "shell:printf 'initial tool\\n'; sleep 1".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("start live task");
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        let lease = runtime.attached_reconnect_lease_token(&handle);
+
+        let result = runtime
+            .dispatch_command(RuntimeCommand::deferred_cancel_attached_reconnect(
+                lease.clone(),
+                "dispatch deferred cancel".to_string(),
+            ))
+            .await
+            .expect("dispatch deferred cancel attached reconnect command");
+
+        assert_eq!(
+            result.metadata.id,
+            RuntimeCommandId::DeferredCancelAttachedReconnect
+        );
+        match result.output {
+            RuntimeCommandOutput::DeferredCancelAttachedReconnect(output) => {
+                assert_eq!(output.lease, lease);
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+
+        let finished = started.completion.await.expect("join").expect("run result");
+        assert_eq!(finished.state, ExecutionState::Cancelled);
+        assert_eq!(
+            finished.final_output,
+            "session cancelled: dispatch deferred cancel"
+        );
+    }
+
+    #[test]
+    fn runtime_command_registry_exposes_attached_reconnect_deferred_cancel() {
+        let registry = RuntimeCommandRegistry::with_builtins();
+        let metadata = registry
+            .metadata(RuntimeCommandId::DeferredCancelAttachedReconnect)
+            .expect("deferred cancel command metadata");
+
+        assert_eq!(
+            metadata.id,
+            RuntimeCommandId::DeferredCancelAttachedReconnect
+        );
+        assert_eq!(metadata.name, "deferred-cancel-attached-reconnect");
+        assert_eq!(metadata.kind, RuntimeCommandKind::SessionControl);
     }
 
     #[tokio::test]
