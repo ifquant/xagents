@@ -33,6 +33,7 @@ id_type!(EventId);
 id_type!(ToolCallId);
 id_type!(PendingToolApprovalId);
 id_type!(ControlRequestId);
+id_type!(RemoteControlRequestId);
 id_type!(PlanningTraceId);
 id_type!(TaskStepId);
 
@@ -458,6 +459,97 @@ impl ControlRequestRecord {
             summary: Some(summary),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteControlActorRole {
+    Controller,
+    Viewer,
+    ReconnectingController,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteControlRequestKind {
+    CancelSession,
+    ApprovePendingToolApproval,
+    DenyPendingToolApproval,
+    ReleaseAttachedReconnect,
+    InterruptAttachedReconnect,
+    DeferredCancelAttachedReconnect,
+    AttachController,
+    AttachViewer,
+    ReconnectController,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteControlTarget {
+    Session {
+        session_id: SessionId,
+        #[serde(default)]
+        generation: Option<u64>,
+    },
+    PendingApproval {
+        session_id: SessionId,
+        call_id: ToolCallId,
+        #[serde(default)]
+        request_id: Option<PendingToolApprovalId>,
+    },
+    ReconnectLease {
+        session_id: SessionId,
+        lease: AttachedReconnectLeaseToken,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteControlRequestPayload {
+    None,
+    SessionReason {
+        reason: String,
+    },
+    PendingApprovalResolution {
+        #[serde(default)]
+        reason: Option<String>,
+        profile: AgentProfile,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteControlRequestEnvelope {
+    pub request_id: RemoteControlRequestId,
+    pub session_id: SessionId,
+    pub actor_role: RemoteControlActorRole,
+    pub kind: RemoteControlRequestKind,
+    pub target: RemoteControlTarget,
+    pub payload: RemoteControlRequestPayload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteControlResponseOutcome {
+    Admitted,
+    Blocked,
+    Completed,
+    Stale,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteControlResponseEnvelope {
+    pub request_id: RemoteControlRequestId,
+    pub session_id: SessionId,
+    pub outcome: RemoteControlResponseOutcome,
+    #[serde(default)]
+    pub control_request: Option<ControlRequestRecord>,
+    #[serde(default)]
+    pub resolution_summary: Option<ControlRequestResolutionSummary>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteControlCancelEnvelope {
+    pub request_id: RemoteControlRequestId,
+    pub cancelled_request_id: RemoteControlRequestId,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2960,5 +3052,79 @@ mod tests {
         let decoded: AttachedReconnectLeaseToken =
             serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, token);
+    }
+
+    #[test]
+    fn remote_control_request_envelope_round_trips() {
+        let envelope = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-request-1".to_string()),
+            session_id: SessionId("session-1".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::ApprovePendingToolApproval,
+            target: RemoteControlTarget::PendingApproval {
+                session_id: SessionId("session-1".to_string()),
+                call_id: ToolCallId("call-1".to_string()),
+                request_id: Some(PendingToolApprovalId("pending-1".to_string())),
+            },
+            payload: RemoteControlRequestPayload::PendingApprovalResolution {
+                reason: None,
+                profile: AgentProfile::coding_default(),
+            },
+        };
+
+        let json = serde_json::to_string(&envelope).expect("serialize");
+        let decoded: RemoteControlRequestEnvelope =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, envelope);
+    }
+
+    #[test]
+    fn remote_control_response_envelope_round_trips() {
+        let pending = PendingToolApproval {
+            request_id: Some(PendingToolApprovalId("pending-1".to_string())),
+            trace_id: None,
+            task_step_id: None,
+            turn_index: Some(3),
+            worker_prompt: None,
+            worker_source_request: None,
+            call: ToolCall {
+                id: ToolCallId("call-1".to_string()),
+                tool_name: "shell".to_string(),
+                arguments: serde_json::json!({"command":"printf test"}),
+                requested_by: AgentId("worker-1".to_string()),
+            },
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: RemoteControlRequestId("remote-request-1".to_string()),
+            session_id: SessionId("session-1".to_string()),
+            outcome: RemoteControlResponseOutcome::Completed,
+            control_request: Some(ControlRequestRecord::resolved_tool_approval(
+                SessionId("session-1".to_string()),
+                Some(TaskId("task-1".to_string())),
+                &pending,
+                ControlRequestResolutionSummary::Approved,
+            )),
+            resolution_summary: Some(ControlRequestResolutionSummary::Approved),
+            message: Some("approved".to_string()),
+        };
+
+        let json = serde_json::to_string(&response).expect("serialize");
+        let decoded: RemoteControlResponseEnvelope =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn remote_control_cancel_envelope_round_trips() {
+        let envelope = RemoteControlCancelEnvelope {
+            request_id: RemoteControlRequestId("remote-request-2".to_string()),
+            cancelled_request_id: RemoteControlRequestId("remote-request-1".to_string()),
+            reason: "viewer disconnected".to_string(),
+        };
+
+        let json = serde_json::to_string(&envelope).expect("serialize");
+        let decoded: RemoteControlCancelEnvelope =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, envelope);
     }
 }
