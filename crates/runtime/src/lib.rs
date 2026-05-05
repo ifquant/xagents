@@ -29,14 +29,15 @@ use xagents_core::{
     RemoteControlAttachmentPayload, RemoteControlBoundarySummary, RemoteControlCancelEnvelope,
     RemoteControlRequestEnvelope, RemoteControlRequestId, RemoteControlRequestKind,
     RemoteControlRequestLifecycleState, RemoteControlRequestPayload, RemoteControlRequestRecord,
-    RemoteControlResponseEnvelope, RemoteControlResponseOutcome, RemoteControlTarget,
-    ResumeConfirmationPattern, ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry,
-    ResumeProvenance, ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState,
-    ReviewObservation, RuntimeCommand, RuntimeCommandId, RuntimeCommandKind,
-    RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope,
-    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId,
-    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
-    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, WorkerSpawnStrategy,
+    RemoteControlResponseEnvelope, RemoteControlResponseOutcome, RemoteControlSessionSnapshot,
+    RemoteControlTarget, ResumeConfirmationPattern, ResumeConfirmationSource,
+    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
+    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
+    RuntimeCommandKind, RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult,
+    RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
+    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
+    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
+    ToolResult, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -8018,6 +8019,29 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn inspect_remote_control_session_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<RemoteControlSessionSnapshot> {
+        let observation = self.observe_session_control(session_id).await?;
+        let requests = self.registered_remote_control_requests_for_session(session_id);
+        wait_for_matrix_observation_test_hook(session_id).await;
+        Ok(RemoteControlSessionSnapshot {
+            session_id: session_id.clone(),
+            boundary: Some(
+                Self::remote_control_boundary_from_claim_aware_reconnect_admission(
+                    &observation.claim_aware_boundary,
+                ),
+            ),
+            control_request: Self::control_request_from_session_observation(
+                session_id,
+                &observation.record,
+                &observation.boundary,
+            ),
+            requests,
+        })
+    }
+
     pub async fn inspect_session_control_action_availability(
         &self,
         session_id: &SessionId,
@@ -8769,6 +8793,23 @@ impl AgentRuntime {
             .expect("remote control request registry")
             .get(request_id)
             .cloned()
+    }
+
+    fn registered_remote_control_requests_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<RemoteControlRequestRecord> {
+        let mut requests: Vec<_> = self
+            .remote_control_requests
+            .lock()
+            .expect("remote control request registry")
+            .values()
+            .filter(|record| &record.session_id == session_id)
+            .cloned()
+            .collect();
+        // The registry is a HashMap, so snapshots sort by request_id for deterministic output.
+        requests.sort_by(|left, right| left.request_id.0.cmp(&right.request_id.0));
+        requests
     }
 
     pub fn apply_remote_control_cancel(
@@ -23725,6 +23766,252 @@ mod tests {
                 .state,
             RemoteControlRequestLifecycleState::Admitted
         );
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_control_session_snapshot_includes_completed_attach_controller_record_with_attach_payload()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-attach-controller-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::AttachController,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+
+        runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward attach controller request");
+
+        let snapshot = runtime
+            .inspect_remote_control_session_snapshot(&session_id)
+            .await
+            .expect("inspect remote control session snapshot");
+
+        assert_eq!(snapshot.session_id, session_id);
+        assert_eq!(
+            snapshot.boundary,
+            Some(RemoteControlBoundarySummary::OwnershipConflict {
+                task_id,
+                generation: 1,
+            })
+        );
+        assert_eq!(snapshot.control_request, None);
+        assert_eq!(snapshot.requests.len(), 1);
+        assert_eq!(
+            snapshot.requests[0].request_id,
+            RemoteControlRequestId("remote-snapshot-attach-controller-1".to_string())
+        );
+        assert_eq!(
+            snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+        assert_eq!(
+            snapshot.requests[0]
+                .attach_payload
+                .as_ref()
+                .map(|payload| payload.actor_role.clone()),
+            Some(RemoteControlActorRole::Controller)
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_control_session_snapshot_includes_admitted_attach_viewer_without_attach_payload_and_sorts_requests()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let viewer_request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-viewer-z".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        let controller_request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-controller-a".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::AttachController,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+
+        runtime
+            .forward_remote_control_request(&viewer_request)
+            .await
+            .expect("forward attach viewer request");
+        runtime
+            .forward_remote_control_request(&controller_request)
+            .await
+            .expect("forward attach controller request");
+
+        let snapshot = runtime
+            .inspect_remote_control_session_snapshot(&session_id)
+            .await
+            .expect("inspect remote control session snapshot");
+
+        assert_eq!(snapshot.requests.len(), 2);
+        assert_eq!(
+            snapshot.requests[0].request_id,
+            RemoteControlRequestId("remote-snapshot-controller-a".to_string())
+        );
+        assert_eq!(
+            snapshot.requests[1].request_id,
+            RemoteControlRequestId("remote-snapshot-viewer-z".to_string())
+        );
+        assert_eq!(
+            snapshot.requests[1].state,
+            RemoteControlRequestLifecycleState::Admitted
+        );
+        assert_eq!(snapshot.requests[1].attach_payload, None);
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_control_session_snapshot_reflects_cancelled_request_records() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-cancel-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "snapshot cancel".to_string(),
+            },
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register remote control request");
+        runtime
+            .apply_remote_control_cancel(&RemoteControlCancelEnvelope {
+                request_id: RemoteControlRequestId("remote-snapshot-cancel-marker-1".to_string()),
+                cancelled_request_id: request.request_id.clone(),
+                reason: "disconnect".to_string(),
+            })
+            .expect("apply remote control cancel");
+
+        let snapshot = runtime
+            .inspect_remote_control_session_snapshot(&session_id)
+            .await
+            .expect("inspect remote control session snapshot");
+
+        assert_eq!(snapshot.requests.len(), 1);
+        assert_eq!(
+            snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Cancelled
+        );
+        assert_eq!(
+            snapshot.requests[0].cancel_reason.as_deref(),
+            Some("disconnect")
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_control_session_snapshot_keeps_request_registry_consistent_after_later_cancel()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-race-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register remote control request");
+
+        let (observed, release) = install_matrix_observation_hook(&session_id);
+        let runtime_for_snapshot = Arc::clone(&runtime);
+        let session_id_for_snapshot = session_id.clone();
+        let snapshot_task = tokio::spawn(async move {
+            runtime_for_snapshot
+                .inspect_remote_control_session_snapshot(&session_id_for_snapshot)
+                .await
+        });
+
+        observed.notified().await;
+        runtime
+            .apply_remote_control_cancel(&RemoteControlCancelEnvelope {
+                request_id: RemoteControlRequestId("remote-snapshot-race-cancel-1".to_string()),
+                cancelled_request_id: request.request_id.clone(),
+                reason: "later disconnect".to_string(),
+            })
+            .expect("apply remote control cancel after observation");
+        release.notify_waiters();
+
+        let snapshot = snapshot_task
+            .await
+            .expect("join snapshot task")
+            .expect("inspect remote control session snapshot");
+        assert_eq!(snapshot.requests.len(), 1);
+        assert_eq!(
+            snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Admitted
+        );
+        assert_eq!(snapshot.requests[0].cancel_reason, None);
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_control_session_snapshot_for_unknown_session_returns_empty_requests_and_missing_boundary()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId("remote-snapshot-missing-session".to_string());
+
+        let snapshot = runtime
+            .inspect_remote_control_session_snapshot(&session_id)
+            .await
+            .expect("inspect remote control session snapshot");
+
+        assert_eq!(snapshot.session_id, session_id);
+        assert_eq!(
+            snapshot.boundary,
+            Some(RemoteControlBoundarySummary::Missing)
+        );
+        assert_eq!(snapshot.control_request, None);
+        assert!(snapshot.requests.is_empty());
     }
 
     #[tokio::test]

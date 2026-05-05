@@ -713,6 +713,16 @@ impl RemoteControlRequestRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteControlSessionSnapshot {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub boundary: Option<RemoteControlBoundarySummary>,
+    #[serde(default)]
+    pub control_request: Option<ControlRequestRecord>,
+    pub requests: Vec<RemoteControlRequestRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolError {
     pub kind: ToolErrorKind,
     pub message: String,
@@ -3454,5 +3464,130 @@ mod tests {
         assert_eq!(decoded, record);
         assert_eq!(decoded.attach_payload, Some(attach_payload));
         assert_eq!(decoded.state, RemoteControlRequestLifecycleState::Completed);
+    }
+
+    #[test]
+    fn remote_control_session_snapshot_round_trips() {
+        let snapshot = RemoteControlSessionSnapshot {
+            session_id: SessionId("session-snapshot".to_string()),
+            boundary: Some(RemoteControlBoundarySummary::Attachable {
+                task_id: TaskId("task-snapshot".to_string()),
+                generation: 3,
+            }),
+            control_request: None,
+            requests: vec![],
+        };
+
+        let json = serde_json::to_string(&snapshot).expect("serialize");
+        let decoded: RemoteControlSessionSnapshot =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn remote_control_session_snapshot_carries_completed_attach_request_with_attach_payload() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-attach".to_string()),
+            session_id: SessionId("session-snapshot-attach".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::AttachController,
+            target: RemoteControlTarget::Session {
+                session_id: SessionId("session-snapshot-attach".to_string()),
+                generation: Some(11),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        let attach_payload = RemoteControlAttachmentPayload {
+            actor_role: RemoteControlActorRole::Controller,
+            lease: AttachedReconnectLeaseToken {
+                session_id: SessionId("session-snapshot-attach".to_string()),
+                task_id: TaskId("task-snapshot-attach".to_string()),
+                generation: 11,
+                claim_id: 8,
+            },
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Completed,
+            boundary: Some(RemoteControlBoundarySummary::Released {
+                task_id: TaskId("task-snapshot-attach".to_string()),
+                generation: 11,
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: Some(attach_payload.clone()),
+            message: Some("attached".to_string()),
+        };
+        let request_record = RemoteControlRequestRecord::from_response(&request, &response);
+        let snapshot = RemoteControlSessionSnapshot {
+            session_id: request.session_id.clone(),
+            boundary: response.boundary.clone(),
+            control_request: response.control_request.clone(),
+            requests: vec![request_record],
+        };
+
+        let json = serde_json::to_string(&snapshot).expect("serialize");
+        let decoded: RemoteControlSessionSnapshot =
+            serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(decoded, snapshot);
+        assert_eq!(decoded.requests.len(), 1);
+        assert_eq!(decoded.requests[0].attach_payload, Some(attach_payload));
+        assert_eq!(
+            decoded.requests[0].state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+    }
+
+    #[test]
+    fn remote_control_session_snapshot_carries_admitted_viewer_attach_without_attach_payload() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-viewer".to_string()),
+            session_id: SessionId("session-snapshot-viewer".to_string()),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: SessionId("session-snapshot-viewer".to_string()),
+                generation: Some(5),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Admitted,
+            boundary: Some(RemoteControlBoundarySummary::Attachable {
+                task_id: TaskId("task-snapshot-viewer".to_string()),
+                generation: 5,
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: None,
+            message: Some("viewer admitted".to_string()),
+        };
+        let request_record = RemoteControlRequestRecord::from_response(&request, &response);
+        let snapshot = RemoteControlSessionSnapshot {
+            session_id: request.session_id.clone(),
+            boundary: response.boundary.clone(),
+            control_request: response.control_request.clone(),
+            requests: vec![request_record],
+        };
+
+        let json = serde_json::to_string(&snapshot).expect("serialize");
+        let decoded: RemoteControlSessionSnapshot =
+            serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(decoded, snapshot);
+        assert_eq!(decoded.requests.len(), 1);
+        assert_eq!(decoded.requests[0].attach_payload, None);
+        assert_eq!(
+            decoded.requests[0].actor_role,
+            RemoteControlActorRole::Viewer
+        );
+        assert_eq!(
+            decoded.requests[0].state,
+            RemoteControlRequestLifecycleState::Admitted
+        );
     }
 }

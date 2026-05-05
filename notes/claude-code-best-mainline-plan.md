@@ -727,6 +727,7 @@ cargo fmt --check
 - [x] 补设计说明、更新本文 checklist，并补中文教程。当前 Phase 37 已有独立 foundation 设计文档、admission skeleton 教程和 request-record/lifecycle 教程；后续如果继续推进，应直接转向 manager registry / forwarding execution，而不是回头扩 CLI 表层。
 - [x] 先补 manager-side request registry foundation，而不是直接跳到 websocket/bridge forwarding。当前 runtime 已经有 `register_remote_control_request(...)`、`inspect_registered_remote_control_request(...)`、`apply_remote_control_cancel(...)` 三个最小入口，manager 终于可以持有 remote request lifecycle record，并把 disconnect/cancel 语义投影回同一条 record 线上。
 - [x] 在不引入 websocket/CLI 的前提下，先补 remote request forwarding execution skeleton，并继续把 controller attach 这条路径从 admitted-only 推到 completed forwarding。当前 `forward_remote_control_request(...)` 会先登记 request record，再复用 runtime command / same-process kernel 执行 `cancel session`、`approve/deny pending approval`、`attached reconnect release/interrupt/deferred-cancel`；同时 `attach controller` / `reconnect controller` 已经开始返回 transport-safe `attach_payload(actor_role + lease token)`，并把该 payload 落进 `RemoteControlRequestRecord`。`attach viewer` 仍然刻意保持 admitted-only，不提前冻结远端 viewer attach payload。
+- [x] 在 request-id registry 之上，补一个 session-scoped manager observation，而不是让后续 transport 层自己拼 request record。当前 `RemoteControlSessionSnapshot` 已经把 `session_id + boundary + control_request + requests` 收成一条 transport-neutral 观察面；runtime 的 `inspect_remote_control_session_snapshot(...)` 会按 session 聚合当前 remote request lifecycle，并保持 deterministic request ordering，供后续 manager / transport 直接消费。
 
 完成标准：
 
