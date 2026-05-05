@@ -23056,6 +23056,17 @@ mod tests {
             finished.final_output,
             "session cancelled: dispatch deferred cancel"
         );
+        let resumed = runtime.resume_session(&session_id).await.expect("resume");
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::SessionCancelled { reason }
+                if reason == "dispatch deferred cancel"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallFailed { error, .. }
+                if error.kind == ToolErrorKind::Cancelled
+        )));
     }
 
     #[test]
@@ -28911,6 +28922,21 @@ mod tests {
             ExecutionEvent::CoordinatorPlanned { instruction, .. }
                 if instruction == "shell:printf 'follow-up tool\\n'"
         )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Command),
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallFailed { error, .. }
+                if error.kind == ToolErrorKind::Cancelled
+        )));
         assert!(!resumed.events.iter().any(|event| matches!(
             event,
             ExecutionEvent::ToolCallRequested { call, .. }
@@ -29820,6 +29846,21 @@ mod tests {
             event,
             ExecutionEvent::CoordinatorPlanned { instruction, .. }
                 if instruction == "shell:printf 'follow-up tool\\n'"
+        )));
+        assert!(resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::TurnCompleted {
+                actor: AgentRole::Worker,
+                outcome,
+                continue_to_next: false,
+                stop_driver: Some(TurnStopDriver::Command),
+                ..
+            } if outcome == "completed"
+        )));
+        assert!(!resumed.events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolCallFailed { error, .. }
+                if error.kind == ToolErrorKind::Cancelled
         )));
     }
 

@@ -751,7 +751,7 @@ cargo fmt --check
 - [x] 在现有 `post_turn` hook、generation-scoped queue 和 control request foundation 之上，补更明确的 stop lifecycle：哪些 stop 是 command-driven、哪些是 policy-driven、哪些是 tool/recovery-driven。当前先落最小 typed foundation：`ExecutionEvent::TurnCompleted.stop_driver` 会按最终 resolved outcome 记录 `Command` / `Policy` / `Failure`，`Recovery` 先保留为后续 richer recovery-driven stop 的 reserved variant，暂未发射。
 - [ ] 审计并补最小 tool orchestration concurrency layer，至少明确单 turn 内多 tool call / tool batch 的调度、stdout/event ordering、cancel lineage 和 replay 语义。当前先补最小 cancel-lineage slice：in-flight tool 被 session cancel 打断时，事件流会保留显式 `ToolCallFailed { kind = Cancelled }`，避免 replay 只看见 `SessionCancelled` 而丢掉 tool boundary。
 - [x] 让 richer stop / tool orchestration 继续复用现有 runtime hook insertion point，而不是再长出第二套 helper-only orchestration path。本轮 `TurnCompleted` 持久化被收回 `resolve_recorded_post_turn_outcome(...)`，继续沿现有 `post_turn` / boundary-command drain 路径推导 stop driver，没有新长 helper-only side path。
-- [ ] 至少补一个“command/runtime hook/control request/tool orchestration”同时贯通的竖切片，证明 richer orchestration 已经开始吃到前面三条基础层。
+- [x] 至少补一个“command/runtime hook/control request/tool orchestration”同时贯通的竖切片，证明 richer orchestration 已经开始吃到前面三条基础层。当前已用 deferred-cancel family 补齐最小竖切片：`cancel_after_current_turn` 会在 live in-flight tool 上留下显式 cancelled tool lineage；attached reconnect / runtime-command deferred cancel 则明确停在 boundary-command `TurnCompleted(stop_driver = Command)` + `SessionCancelled` 语义，不伪造取消中的 tool failure。
 - [x] 补 runtime / session / tools targeted tests、更新本文 checklist，并补中文教程。本轮 focused tests 覆盖 `None` / `Policy` / `Command` / `Failure` 四类已发射 stop cause，以及 post-turn dispatched-command failure 不会误记成 `Command`。
 
 完成标准：
