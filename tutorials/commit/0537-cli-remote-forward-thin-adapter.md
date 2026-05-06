@@ -10,6 +10,8 @@ xagents-cli remote-forward /path/to/request.json
 
 它读取一份 transport-neutral `RemoteControlRequestEnvelope` JSON，调用 runtime 现有的 `forward_remote_control_request(...)`，再把 `RemoteControlResponseEnvelope` pretty-print 到 stdout。
 
+后续 review-fix 需要补一句更严格的话：这不是“所有 remote request kind 都能从独立 CLI 调通”的承诺。当前它只适合 standalone-safe、持久化边界可解析的 request kind；依赖 live runtime ownership 的 attach / reconnect / attached lease request 会被 CLI 直接拒绝。
+
 ## 为什么这一步现在合适
 
 前面的主线已经把 Phase 37 的 manager-side contract 落稳了：
@@ -27,7 +29,7 @@ xagents-cli remote-forward /path/to/request.json
 
 那它只是 transport-neutral contract 的只读消费者。还缺一条真正的“写入但不变形”的适配面。
 
-`remote-forward` 正好补上这个缺口，而且不会把 CLI 推回专用 helper 语义。
+`remote-forward` 正好补上这个缺口，而且不会把 CLI 推回专用 helper 语义。但这个“写入”仍然要分边界：能够从独立 CLI 可靠调通的，只能是那些不依赖进程内 live runtime ownership 的 request。
 
 ## 这次改了什么
 
@@ -48,6 +50,23 @@ cargo run -p xagents-cli -- remote-forward /tmp/request.json
 
 这一步没有新增 CLI 自己的 request builder，也没有把 envelope 拆成几十个命令行 flag。
 
+review-fix 后，这里还多了一层 preflight：
+
+- `CancelSession`
+- `ApprovePendingToolApproval`
+- `DenyPendingToolApproval`
+
+这些 standalone-safe request kind 允许 forward。
+
+而以下 live-runtime-only request kind 会被 CLI 直接拒绝：
+
+- `AttachController`
+- `AttachViewer`
+- `ReconnectController`
+- `ReleaseAttachedReconnect`
+- `InterruptAttachedReconnect`
+- `DeferredCancelAttachedReconnect`
+
 ### 2. 继续保持 transport-neutral
 
 这次最重要的不是“又多了一个命令”，而是这条命令的边界：
@@ -66,6 +85,7 @@ cargo run -p xagents-cli -- remote-forward /tmp/request.json
 - help 文案能看到 `remote-forward`
 - response pretty JSON 能 round-trip
 - 用真实 pending approval fixture 走通一次 `ApprovePendingToolApproval` remote forward
+- `AttachViewer` 这类 live-runtime-only request 会被 preflight 拒绝
 - malformed JSON 会返回清晰错误
 - missing file 会返回清晰错误
 
@@ -90,9 +110,27 @@ cargo run -p xagents-cli -- remote-forward /tmp/request.json
 `remote-forward` 选择的路线是：
 
 - 先让 contract 原样可达
+- 只让 standalone-safe contract 原样可达
 - 再决定未来是否需要更高层的人类友好包装
 
 这更符合 “mainline semantics first, thin adapters later”。
+
+## 进程内 registry 的现实边界
+
+这次还顺手把一个容易误解的地方写清楚了：
+
+- `remote-request`
+- `remote-snapshot.requests`
+
+这两块当前看到的是 runtime 进程内的 manager-side registry，不是持久化数据库。
+
+所以独立 CLI 调用时：
+
+- `remote-snapshot` 仍然可以读到 session 级 boundary / control request
+- 但 `requests` 列表不会自动复原之前某个 CLI 进程里登记过的 remote request
+- `remote-request <request-id>` 也不应被理解成跨进程可稳定查询的历史 request store
+
+这一步不靠 CLI 掩盖，而是直接把边界写明。
 
 ## 这次怎么验证
 

@@ -991,6 +991,25 @@ fn load_remote_control_request_envelope(
     })
 }
 
+fn validate_remote_forward_request(
+    request: &xagents_core::RemoteControlRequestEnvelope,
+) -> Result<()> {
+    match request.kind {
+        xagents_core::RemoteControlRequestKind::CancelSession
+        | xagents_core::RemoteControlRequestKind::ApprovePendingToolApproval
+        | xagents_core::RemoteControlRequestKind::DenyPendingToolApproval => Ok(()),
+        xagents_core::RemoteControlRequestKind::AttachController
+        | xagents_core::RemoteControlRequestKind::AttachViewer
+        | xagents_core::RemoteControlRequestKind::ReconnectController
+        | xagents_core::RemoteControlRequestKind::ReleaseAttachedReconnect
+        | xagents_core::RemoteControlRequestKind::InterruptAttachedReconnect
+        | xagents_core::RemoteControlRequestKind::DeferredCancelAttachedReconnect => bail!(
+            "remote-forward only supports standalone-safe persisted control requests; {:?} requires process-local live runtime state or reconnect ownership",
+            request.kind
+        ),
+    }
+}
+
 fn remote_request_command_output(
     runtime: &AgentRuntime,
     request_id: xagents_core::RemoteControlRequestId,
@@ -1003,6 +1022,7 @@ fn remote_request_command_output(
 
 async fn remote_forward_command_output(state_dir: &PathBuf, request_path: &Path) -> Result<String> {
     let request = load_remote_control_request_envelope(request_path)?;
+    validate_remote_forward_request(&request)?;
     let runtime = build_runtime(state_dir)?;
     let response = runtime.forward_remote_control_request(&request).await?;
     remote_control_response_envelope_pretty_json(&response)
@@ -2466,6 +2486,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_forward_command_output_rejects_live_only_attach_request_kinds() {
+        let state_dir = unique_test_state_dir("remote-forward-live-only-attach");
+        let session_id = SessionId("session-live-only".to_string());
+
+        for kind in [
+            xagents_core::RemoteControlRequestKind::AttachController,
+            xagents_core::RemoteControlRequestKind::AttachViewer,
+            xagents_core::RemoteControlRequestKind::ReconnectController,
+        ] {
+            let kind_label = format!("{kind:?}");
+            let request = xagents_core::RemoteControlRequestEnvelope {
+                request_id: xagents_core::RemoteControlRequestId(format!(
+                    "remote-forward-live-only-{kind:?}"
+                )),
+                session_id: session_id.clone(),
+                actor_role: xagents_core::RemoteControlActorRole::Controller,
+                kind: kind.clone(),
+                target: xagents_core::RemoteControlTarget::Session {
+                    session_id: session_id.clone(),
+                    generation: Some(7),
+                },
+                payload: xagents_core::RemoteControlRequestPayload::None,
+            };
+            let request_path = write_test_json_file(
+                &state_dir,
+                &format!("remote-forward-live-only-{kind_label}.json"),
+                &serde_json::to_string_pretty(&request).expect("serialize request"),
+            );
+
+            let error = remote_forward_command_output(&state_dir, &request_path)
+                .await
+                .expect_err("live-only attach request should error");
+            let message = error.to_string();
+
+            assert!(message.contains(
+                "remote-forward only supports standalone-safe persisted control requests"
+            ));
+            assert!(message.contains("process-local live runtime state"));
+            assert!(message.contains(&kind_label));
+        }
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn remote_forward_command_output_rejects_live_only_attached_lease_request_kinds() {
+        let state_dir = unique_test_state_dir("remote-forward-live-only-lease");
+        let session_id = SessionId("session-live-only".to_string());
+
+        for kind in [
+            xagents_core::RemoteControlRequestKind::ReleaseAttachedReconnect,
+            xagents_core::RemoteControlRequestKind::InterruptAttachedReconnect,
+            xagents_core::RemoteControlRequestKind::DeferredCancelAttachedReconnect,
+        ] {
+            let kind_label = format!("{kind:?}");
+            let request = xagents_core::RemoteControlRequestEnvelope {
+                request_id: xagents_core::RemoteControlRequestId(format!(
+                    "remote-forward-live-only-{kind:?}"
+                )),
+                session_id: session_id.clone(),
+                actor_role: xagents_core::RemoteControlActorRole::Controller,
+                kind: kind.clone(),
+                target: xagents_core::RemoteControlTarget::ReconnectLease {
+                    session_id: session_id.clone(),
+                    lease: xagents_core::AttachedReconnectLeaseToken {
+                        session_id: session_id.clone(),
+                        task_id: TaskId("task-live-only".to_string()),
+                        generation: 7,
+                        claim_id: 11,
+                    },
+                },
+                payload: xagents_core::RemoteControlRequestPayload::None,
+            };
+            let request_path = write_test_json_file(
+                &state_dir,
+                &format!("remote-forward-live-only-{kind_label}.json"),
+                &serde_json::to_string_pretty(&request).expect("serialize request"),
+            );
+
+            let error = remote_forward_command_output(&state_dir, &request_path)
+                .await
+                .expect_err("live-only attached lease request should error");
+            let message = error.to_string();
+
+            assert!(message.contains(
+                "remote-forward only supports standalone-safe persisted control requests"
+            ));
+            assert!(message.contains("process-local live runtime state"));
+            assert!(message.contains(&kind_label));
+        }
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
+    #[tokio::test]
     async fn remote_forward_command_output_errors_for_malformed_json() {
         let state_dir = unique_test_state_dir("remote-forward-malformed");
         let request_path = state_dir.join("invalid-request.json");
@@ -2498,6 +2613,41 @@ mod tests {
                 .contains("failed to read remote control request envelope")
         );
         assert!(error.to_string().contains("missing-request.json"));
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn remote_forward_command_output_rejects_live_runtime_only_request_kind() {
+        let state_dir = unique_test_state_dir("remote-forward-attach-viewer");
+        let request = xagents_core::RemoteControlRequestEnvelope {
+            request_id: xagents_core::RemoteControlRequestId(
+                "remote-forward-attach-viewer-1".to_string(),
+            ),
+            session_id: SessionId("session-1".to_string()),
+            actor_role: xagents_core::RemoteControlActorRole::Viewer,
+            kind: xagents_core::RemoteControlRequestKind::AttachViewer,
+            target: xagents_core::RemoteControlTarget::Session {
+                session_id: SessionId("session-1".to_string()),
+                generation: None,
+            },
+            payload: xagents_core::RemoteControlRequestPayload::None,
+        };
+        let request_path = write_test_json_file(
+            &state_dir,
+            "remote-forward-attach-viewer.json",
+            &serde_json::to_string_pretty(&request).expect("serialize request"),
+        );
+
+        let error = remote_forward_command_output(&state_dir, &request_path)
+            .await
+            .expect_err("attach-viewer request should be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("standalone-safe persisted control requests")
+        );
+        assert!(error.to_string().contains("AttachViewer"));
 
         std::fs::remove_dir_all(state_dir).ok();
     }

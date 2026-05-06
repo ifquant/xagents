@@ -370,9 +370,9 @@ cargo run -p xagents-cli -- remote-snapshot <session-id>
 
 - 当前 session 的 remote-control boundary summary
 - 当前 session 上的 control request summary（如果有）
-- 已登记的 remote request lifecycle records
+- 当前 runtime 进程里已登记的 remote request lifecycle records
 
-它不会创建新的 remote request，也不会暴露 runtime-only handle。
+它不会创建新的 remote request，也不会暴露 runtime-only handle。需要注意：`requests` 列表来自 manager-side 的进程内 registry。独立 CLI 每次都会新建 runtime，所以它不会跨进程重建以前某次 `remote-forward` 产生的 request registry。
 
 如果已经有某条 remote request 的 `request_id`，也可以只读查看这条 request record：
 
@@ -386,7 +386,7 @@ cargo run -p xagents-cli -- remote-request <request-id>
 - request lifecycle 复查
 - 对某个已知 `request_id` 的精确定位
 
-它不会 forward request，也不会替代 `remote-snapshot` 的 session 级视图。
+它不会 forward request，也不会替代 `remote-snapshot` 的 session 级视图。因为 request registry 当前仍然是进程内状态，独立 CLI 调用通常不会复原更早一次进程里登记过的 `request_id`。
 
 如果已经有一份 transport-neutral `RemoteControlRequestEnvelope` JSON，也可以直接让 CLI 做一次 thin forwarding：
 
@@ -394,21 +394,27 @@ cargo run -p xagents-cli -- remote-request <request-id>
 cargo run -p xagents-cli -- remote-forward /path/to/request.json
 ```
 
-例如一个只读 viewer attach request 可以直接写成：
+这条命令当前只适合 standalone-safe、持久化边界上可解析的 request kind，例如 pending approval approve/deny 或 persisted session cancel。它不会假装支持那些需要 live runtime ownership 的 remote request kind。
+
+例如一个 session cancel request 可以直接写成：
 
 ```json
 {
   "request_id": "remote-request-1",
   "session_id": "session-1",
-  "actor_role": "Viewer",
-  "kind": "AttachViewer",
+  "actor_role": "Controller",
+  "kind": "CancelSession",
   "target": {
     "Session": {
       "session_id": "session-1",
       "generation": null
     }
   },
-  "payload": "None"
+  "payload": {
+    "SessionReason": {
+      "reason": "user cancel"
+    }
+  }
 }
 ```
 
@@ -418,6 +424,7 @@ cargo run -p xagents-cli -- remote-forward /path/to/request.json
 - 输出直接是 `RemoteControlResponseEnvelope`
 - CLI 不拆 actor role / target / payload 语义
 - CLI 不暴露 runtime-only handle，也不重新包装 transport-neutral contract
+- 对 `AttachController` / `AttachViewer` / `ReconnectController` / attached reconnect lease 动作这类依赖进程内 live runtime state 的 request，会直接拒绝而不是假装能从独立 CLI 调通
 
 把 schema bundle 以 pretty JSON 打印到 stdout：
 
