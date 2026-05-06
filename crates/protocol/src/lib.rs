@@ -130,6 +130,16 @@ pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 11] = [
         schema_accessor: |bundle| &bundle.planner_context_packet,
     },
     SchemaBundleContractEntry {
+        key: "session_compaction",
+        is_variant: false,
+        schema_accessor: |bundle| &bundle.session_compaction,
+    },
+    SchemaBundleContractEntry {
+        key: "session_snapshot",
+        is_variant: false,
+        schema_accessor: |bundle| &bundle.session_snapshot,
+    },
+    SchemaBundleContractEntry {
         key: "tool_call",
         is_variant: false,
         schema_accessor: |bundle| &bundle.tool_call,
@@ -138,16 +148,6 @@ pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 11] = [
         key: "tool_result",
         is_variant: false,
         schema_accessor: |bundle| &bundle.tool_result,
-    },
-    SchemaBundleContractEntry {
-        key: "session_snapshot",
-        is_variant: false,
-        schema_accessor: |bundle| &bundle.session_snapshot,
-    },
-    SchemaBundleContractEntry {
-        key: "session_compaction",
-        is_variant: false,
-        schema_accessor: |bundle| &bundle.session_compaction,
     },
     SchemaBundleContractEntry {
         key: "remote_control_request_envelope",
@@ -197,10 +197,10 @@ pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 11] = [
 pub struct SchemaBundle {
     pub execution_event: Value,
     pub planner_context_packet: Value,
+    pub session_compaction: Value,
+    pub session_snapshot: Value,
     pub tool_call: Value,
     pub tool_result: Value,
-    pub session_snapshot: Value,
-    pub session_compaction: Value,
     pub remote_control_request_envelope: Value,
     pub remote_control_response_envelope: Value,
     pub remote_control_cancel_envelope: Value,
@@ -219,10 +219,10 @@ pub fn export_schema_bundle() -> SchemaBundle {
         execution_event: serde_json::to_value(schema_for!(ExecutionEvent)).expect("schema"),
         planner_context_packet: serde_json::to_value(schema_for!(PlannerContextPacket))
             .expect("schema"),
+        session_compaction: serde_json::to_value(schema_for!(SessionCompaction)).expect("schema"),
+        session_snapshot: serde_json::to_value(schema_for!(SessionSnapshot)).expect("schema"),
         tool_call: serde_json::to_value(schema_for!(ToolCall)).expect("schema"),
         tool_result: serde_json::to_value(schema_for!(ToolResult)).expect("schema"),
-        session_snapshot: serde_json::to_value(schema_for!(SessionSnapshot)).expect("schema"),
-        session_compaction: serde_json::to_value(schema_for!(SessionCompaction)).expect("schema"),
         remote_control_request_envelope: serde_json::to_value(schema_for!(
             RemoteControlRequestEnvelope
         ))

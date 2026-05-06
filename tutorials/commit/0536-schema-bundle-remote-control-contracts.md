@@ -14,10 +14,10 @@
 
 - `execution_event`
 - `planner_context_packet`
+- `session_compaction`
+- `session_snapshot`
 - `tool_call`
 - `tool_result`
-- `session_snapshot`
-- `session_compaction`
 
 那就会出现一个很别扭的状态：
 
@@ -44,6 +44,7 @@
 这样做的好处是：
 
 - 继续保留 `execution_event` 作为第一个顶层键
+- 继续保留原六个既有 contract 的相对顺序
 - 降低对现有输出顺序测试的无意义扰动
 - 让扩容成本集中在新增 contract 本身，而不是扩散到所有旧断言
 

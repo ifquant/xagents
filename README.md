@@ -398,10 +398,10 @@ cargo run -p xagents-cli -- schema
 
 - `execution_event`
 - `planner_context_packet`
+- `session_compaction`
+- `session_snapshot`
 - `tool_call`
 - `tool_result`
-- `session_snapshot`
-- `session_compaction`
 - `remote_control_request_envelope`
 - `remote_control_response_envelope`
 - `remote_control_cancel_envelope`
@@ -427,10 +427,10 @@ CLI / bridge adapter 应直接消费这些 contract，而不是再包一层临�
 以下顶层 schema 都保持 `type = object`：
 
 - `planner_context_packet`
+- `session_compaction`
+- `session_snapshot`
 - `tool_call`
 - `tool_result`
-- `session_snapshot`
-- `session_compaction`
 - `remote_control_request_envelope`
 - `remote_control_response_envelope`
 - `remote_control_cancel_envelope`
