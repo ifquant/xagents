@@ -77,6 +77,14 @@ runtime 现在在三条原有 snapshot 写入路径上统一注入 remote reques
 
 这次的修正是：在 forwarding 把 record 更新到最终状态之后，再通过现有 session snapshot 路径把 latest snapshot 原地回写一次。没有新 store，只是让同一份 snapshot 终于反映最终 request state。
 
+review-fix 之后，这里还多了一层更严格的合并语义：
+
+- 如果 restart 后 live registry 为空，snapshot rewrite 不能把旧 request history 写没
+- 如果 restart 后只新注册了部分 live request，rewrite 也不能只保留这些新 request
+- 正确行为是“按 request_id 合并 persisted + live，live 覆盖同 id 记录，但不能抹掉只存在于 persisted history 里的旧记录”
+
+这样 Phase 40 才不只是“能读到一次”，而是真的能跨后续 snapshot rewrite 保住 history。
+
 ### 3. inspection 开始有最小 standalone fallback
 
 `inspect_remote_control_session_snapshot(session_id)` 现在的优先级是：
@@ -89,7 +97,12 @@ runtime 现在在三条原有 snapshot 写入路径上统一注入 remote reques
 - 只要这个 runtime 进程已经 `resume_session(...)` 过相关 session，或者做过 session-scoped snapshot inspection
 - 那么 fresh runtime 也能继续按 `request_id` 查到 snapshot-backed record
 
-这里故意没有把它说成“任意 request_id 都能跨进程全局查询”。这一步只是最小 durable foundation，不是完整 remote manager daemon。
+review-fix 之后，这里又补了一条更独立的冷启动 fallback：
+
+- fresh runtime 直接按 `request_id` 查找时，不再要求先调用别的 API 预热 snapshot cache
+- runtime 会直接扫描最新 snapshot 文件来找匹配的 persisted request，再把该 session 的 request history 回填到本进程 cache
+
+这里故意没有把它说成“完整 remote manager daemon”或“任意 backend 都有同样能力”。当前做的是 file-backed latest snapshot 的 standalone-safe fallback，不是新的全局 request store。
 
 ## 关键知识
 
@@ -105,7 +118,7 @@ runtime 现在在三条原有 snapshot 写入路径上统一注入 remote reques
 
 先把 durable state 固定在 session snapshot 里，后面的 transport 才能只做搬运和转发。
 
-### 为什么 request-id fallback 只承诺 resumed-snapshot cache
+### 为什么 request-id fallback 仍然不是全局索引
 
 因为这次没有引入新的全局索引，也没有单独的 manager store。
 
@@ -116,6 +129,13 @@ runtime 现在在三条原有 snapshot 写入路径上统一注入 remote reques
 - 或专门的 request history store
 
 这些都明显超出当前 slice。现在这一步只承诺：已经被 resume / snapshot inspection 触达过的 session，其 remote request record 不会再次退化成“完全查不到”。
+
+review-fix 之后，这句话需要再精确一点：
+
+- 已经被 resume / snapshot inspection 触达过的 session，会进入本进程 snapshot cache
+- 即便完全没预热过 cache，fresh runtime 现在也能通过 latest snapshot 文件扫描做一次按 `request_id` 的兜底查找
+
+所以当前边界是“latest snapshot 可独立支撑冷启动 request lookup”，而不是“有了完整历史索引”。
 
 ## 补充知识
 
@@ -144,6 +164,9 @@ focused tests 重点覆盖：
 - snapshot 新字段 round-trip
 - fresh runtime 的 session snapshot fallback
 - resumed-snapshot cache 的 request-id fallback
+- fresh runtime 的 cold request-id lookup fallback
+- restart 后 partial live rewrite 不会抹掉旧 persisted request history
+- `apply_remote_control_cancel(...)` 会把 cancelled record 同步回 latest snapshot
 
 ## 未覆盖项
 
