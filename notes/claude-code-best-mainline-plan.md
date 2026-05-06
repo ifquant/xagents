@@ -771,10 +771,10 @@ cargo fmt --check
 
 ### Phase 39: Thin Adapters After Mainline Semantics Stabilize
 
-- [ ] 只有在 Phase 36-38 稳定后，才开始把 CLI / README / protocol/bridge adapter 对齐到新的 command family 和 control-plane contract。
+- [x] 只有在 Phase 36-38 稳定后，才开始把 CLI / README / protocol/bridge adapter 对齐到新的 command family 和 control-plane contract。当前 `schema` bundle 也开始对齐这条主线：在原有 execution/planner/session/tool 顶层 schema 之外，补齐 remote control request/response/cancel envelope、request record、session snapshot 的 top-level contract 暴露，避免 Phase 37 已稳定的 transport-neutral control-plane 只停在 Rust type 和 CLI 局部读面。
 - [ ] CLI 继续保持 thin adapter：优先消费 runtime command family 和 transport-neutral control contract，不直接持有局部 helper 语义。当前已先把 pending approval 的 `approve/deny` adapter 固定到 selector-based runtime command，并把 `request_id` 暴露为可选 CLI 参数，避免 CLI 自己退回 `session_id + call_id` helper 语义。
 - [ ] 如果要新增 live-control / remote-control 命令，先指向已经落地的 Phase 37 contract，而不是把临时 runtime API 暴露给用户。当前已先补两条只读 adapter：`remote-snapshot` 直接消费 `inspect_remote_control_session_snapshot(...)` 的 transport-neutral session view，`remote-request` 直接消费 request registry 里的 `RemoteControlRequestRecord`；二者都不创建新的 remote request，也不暴露 runtime-only handle。
-- [ ] 补 CLI targeted tests、文档更新和中文教程。
+- [x] 补 CLI targeted tests、文档更新和中文教程。当前 focused gate 固定为 `cargo test -p xagents-protocol --lib`、`cargo test -p xagents-cli --bin xagents-cli`、`cargo fmt --check`、`git diff --check`。
 
 完成标准：
 

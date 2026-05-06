@@ -254,7 +254,7 @@ enum Commands {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Print the pretty JSON schema bundle with execution, planner, tool, and session schemas.
+    /// Print the pretty JSON schema bundle with execution, planner, tool, session, and remote-control schemas.
     Schema,
 }
 
@@ -1920,6 +1920,14 @@ mod tests {
     use xagents_protocol::SCHEMA_BUNDLE_CONTRACT;
     use xagents_session::PlanningTraceAggregateStats;
 
+    fn schema_bundle_contract_entry(key: &str) -> xagents_protocol::SchemaBundleContractEntry {
+        SCHEMA_BUNDLE_CONTRACT
+            .iter()
+            .copied()
+            .find(|entry| entry.key_str() == key)
+            .expect("schema bundle contract entry")
+    }
+
     fn empty_aggregate_stats() -> PlanningTraceAggregateStats {
         PlanningTraceAggregateStats {
             plan_control_kind_counts: BTreeMap::new(),
@@ -2347,9 +2355,20 @@ mod tests {
     }
 
     fn schema_bundle_output_keys(output: &str) -> Vec<String> {
-        let value: serde_json::Value = serde_json::from_str(output).expect("valid json");
-        let object = value.as_object().expect("schema bundle object");
-        let mut keys: Vec<_> = object.keys().cloned().collect();
+        let mut keys = output
+            .lines()
+            .filter_map(|line| {
+                if !line.starts_with("  \"") || line.starts_with("    \"") {
+                    return None;
+                }
+
+                let key = line
+                    .strip_prefix("  \"")?
+                    .split_once("\":")
+                    .map(|(key, _)| key)?;
+                Some(key.to_string())
+            })
+            .collect::<Vec<_>>();
         keys.sort_unstable();
         keys
     }
@@ -2373,13 +2392,14 @@ mod tests {
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
 
         assert!(output.starts_with("{\n  \"execution_event\":"));
-        assert_eq!(
-            schema_bundle_output_keys(&output),
-            SCHEMA_BUNDLE_CONTRACT
+        assert_eq!(schema_bundle_output_keys(&output), {
+            let mut keys = SCHEMA_BUNDLE_CONTRACT
                 .iter()
                 .map(|entry| entry.key_str().to_string())
-                .collect::<Vec<_>>()
-        );
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys
+        });
     }
 
     #[test]
@@ -2429,8 +2449,8 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let planner_context = SCHEMA_BUNDLE_CONTRACT[1];
-        let session_compaction = SCHEMA_BUNDLE_CONTRACT[2];
+        let planner_context = schema_bundle_contract_entry("planner_context_packet");
+        let session_compaction = schema_bundle_contract_entry("session_compaction");
 
         assert_eq!(
             planner_context.object_schema_type(&parsed_bundle),
@@ -2460,8 +2480,8 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_call = SCHEMA_BUNDLE_CONTRACT[4];
-        let tool_result = SCHEMA_BUNDLE_CONTRACT[5];
+        let tool_call = schema_bundle_contract_entry("tool_call");
+        let tool_result = schema_bundle_contract_entry("tool_result");
 
         assert_eq!(tool_call.object_schema_type(&parsed_bundle), Some("object"));
         let tool_call_properties = tool_call
@@ -2488,7 +2508,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_result = SCHEMA_BUNDLE_CONTRACT[5];
+        let tool_result = schema_bundle_contract_entry("tool_result");
 
         let tool_error_properties = tool_result
             .object_schema_definition_properties(&parsed_bundle, "ToolError")
@@ -2503,7 +2523,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let tool_result = SCHEMA_BUNDLE_CONTRACT[5];
+        let tool_result = schema_bundle_contract_entry("tool_result");
 
         let tool_error_kind_enum = tool_result
             .object_schema_definition_enum_values(&parsed_bundle, "ToolErrorKind")
@@ -2531,7 +2551,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let session_snapshot = SCHEMA_BUNDLE_CONTRACT[3];
+        let session_snapshot = schema_bundle_contract_entry("session_snapshot");
 
         assert_eq!(
             session_snapshot.object_schema_type(&parsed_bundle),
@@ -2551,7 +2571,7 @@ mod tests {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");
         let parsed_bundle = parse_schema_bundle_output(&output);
-        let execution_event = SCHEMA_BUNDLE_CONTRACT[0];
+        let execution_event = schema_bundle_contract_entry("execution_event");
 
         let _ = execution_event
             .schema(&parsed_bundle)
@@ -2963,7 +2983,7 @@ mod tests {
 
         assert!(help.contains("schema"));
         assert!(help.contains("Print the pretty JSON schema bundle"));
-        assert!(help.contains("execution, planner, tool, and session schemas"));
+        assert!(help.contains("execution, planner, tool, session, and remote-control schemas"));
     }
 
     #[test]
@@ -3086,15 +3106,16 @@ mod tests {
         let output = schema_command_output().expect("schema command output");
         let parsed_bundle = parse_schema_bundle_output(&output);
 
-        assert_eq!(
-            schema_bundle_output_keys(&output),
-            SCHEMA_BUNDLE_CONTRACT
+        assert_eq!(schema_bundle_output_keys(&output), {
+            let mut keys = SCHEMA_BUNDLE_CONTRACT
                 .iter()
                 .map(|entry| entry.key_str().to_string())
-                .collect::<Vec<_>>()
-        );
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys
+        });
 
-        let execution_event = SCHEMA_BUNDLE_CONTRACT[0];
+        let execution_event = schema_bundle_contract_entry("execution_event");
         let _ = execution_event
             .schema(&parsed_bundle)
             .as_object()
@@ -3104,6 +3125,63 @@ mod tests {
                 .variant_schema_variants(&parsed_bundle)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn schema_bundle_pretty_json_exposes_remote_control_contract_properties() {
+        let bundle = export_schema_bundle();
+        let output = schema_bundle_pretty_json(&bundle).expect("schema json");
+        let parsed_bundle = parse_schema_bundle_output(&output);
+        let request_envelope = schema_bundle_contract_entry("remote_control_request_envelope");
+        let request_record = schema_bundle_contract_entry("remote_control_request_record");
+        let session_snapshot = schema_bundle_contract_entry("remote_control_session_snapshot");
+
+        let request_envelope_properties = request_envelope
+            .object_schema_properties(&parsed_bundle)
+            .expect("remote_control_request_envelope properties");
+        for key in [
+            "request_id",
+            "session_id",
+            "actor_role",
+            "kind",
+            "target",
+            "payload",
+        ] {
+            assert!(
+                request_envelope_properties.contains_key(key),
+                "missing remote_control_request_envelope schema key: {key}"
+            );
+        }
+
+        let request_record_properties = request_record
+            .object_schema_properties(&parsed_bundle)
+            .expect("remote_control_request_record properties");
+        for key in [
+            "request_id",
+            "session_id",
+            "state",
+            "boundary",
+            "control_request",
+            "resolution_summary",
+            "attach_payload",
+            "cancelled_by",
+            "cancel_reason",
+        ] {
+            assert!(
+                request_record_properties.contains_key(key),
+                "missing remote_control_request_record schema key: {key}"
+            );
+        }
+
+        let session_snapshot_properties = session_snapshot
+            .object_schema_properties(&parsed_bundle)
+            .expect("remote_control_session_snapshot properties");
+        for key in ["session_id", "boundary", "control_request", "requests"] {
+            assert!(
+                session_snapshot_properties.contains_key(key),
+                "missing remote_control_session_snapshot schema key: {key}"
+            );
+        }
     }
 
     #[test]

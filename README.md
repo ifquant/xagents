@@ -44,7 +44,7 @@
 - `JSONL event log + snapshot + compaction` 持久化
 - `shell`、`filesystem`、`search` 三个可执行基础工具，以及预留的 `web` stub
 - `ModelProvider` / `KnowledgeProvider` / `ActionProvider` 三类 provider trait、`BrainRegistry` binding registry，以及 planner / critic model binding 装配
-- execution event / planner context packet / tool call / tool result / snapshot / compaction schema bundle 导出
+- execution event / planner context packet / tool call / tool result / snapshot / compaction / remote control contract schema bundle 导出
 
 当前还没有做的部分：
 
@@ -402,6 +402,21 @@ cargo run -p xagents-cli -- schema
 - `tool_result`
 - `session_snapshot`
 - `session_compaction`
+- `remote_control_request_envelope`
+- `remote_control_response_envelope`
+- `remote_control_cancel_envelope`
+- `remote_control_request_record`
+- `remote_control_session_snapshot`
+
+这五个 `remote_control_*` 顶层 entry 对应已经稳定下来的 transport-neutral contract：
+
+- `RemoteControlRequestEnvelope`
+- `RemoteControlResponseEnvelope`
+- `RemoteControlCancelEnvelope`
+- `RemoteControlRequestRecord`
+- `RemoteControlSessionSnapshot`
+
+CLI / bridge adapter 应直接消费这些 contract，而不是再包一层临时 schema view model。
 
 其中顶层 schema shape 约定为：
 
@@ -416,6 +431,11 @@ cargo run -p xagents-cli -- schema
 - `tool_result`
 - `session_snapshot`
 - `session_compaction`
+- `remote_control_request_envelope`
+- `remote_control_response_envelope`
+- `remote_control_cancel_envelope`
+- `remote_control_request_record`
+- `remote_control_session_snapshot`
 
 默认状态目录是：
 
