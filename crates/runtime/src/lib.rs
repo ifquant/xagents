@@ -8891,6 +8891,13 @@ impl AgentRuntime {
         actor_role: RemoteControlActorRole,
         cancel: &RemoteControlCancelEnvelope,
     ) -> Result<RemoteManagerCancelResult> {
+        if let Some(record) =
+            self.inspect_registered_remote_control_request(&cancel.cancelled_request_id)
+        {
+            if &record.session_id != session_id {
+                bail!("remote manager cancel session_id does not match cancelled request record");
+            }
+        }
         let cancelled_record = self.apply_remote_control_cancel(cancel)?;
         if let Some(record) = cancelled_record.as_ref() {
             if &record.session_id != session_id {
@@ -9700,16 +9707,18 @@ impl AgentRuntime {
         &self,
         cancel: &RemoteControlCancelEnvelope,
     ) -> Result<Option<RemoteControlRequestRecord>> {
-        let mut registry = self
-            .remote_control_requests
-            .lock()
-            .expect("remote control request registry");
-        let Some(existing) = registry.get(&cancel.cancelled_request_id).cloned() else {
+        let Some(existing) =
+            self.inspect_registered_remote_control_request(&cancel.cancelled_request_id)
+        else {
             return Ok(None);
         };
         let Some(cancelled) = existing.apply_cancel(cancel) else {
             return Ok(None);
         };
+        let mut registry = self
+            .remote_control_requests
+            .lock()
+            .expect("remote control request registry");
         registry.insert(cancelled.request_id.clone(), cancelled.clone());
         drop(registry);
         self.persist_remote_control_requests_into_latest_snapshot(&cancelled.session_id)?;
@@ -25849,6 +25858,144 @@ mod tests {
         assert_eq!(
             result.view.attach_admission.outcome,
             RemoteControlResponseOutcome::Admitted
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_remote_manager_cancel_rejects_cross_session_request_before_mutation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_a = SessionId::new();
+        let task_a = TaskId::new();
+        runtime.register_live_session(&session_a, &task_a);
+        let session_b = SessionId::new();
+        let task_b = TaskId::new();
+        runtime.register_live_session(&session_b, &task_b);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-shell-scope-b-1".to_string()),
+            session_id: session_b.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: session_b.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register session b remote control request");
+
+        let error = runtime
+            .apply_remote_manager_cancel(
+                &session_a,
+                RemoteControlActorRole::Viewer,
+                &RemoteControlCancelEnvelope {
+                    request_id: RemoteControlRequestId(
+                        "remote-manager-shell-scope-cancel-1".to_string(),
+                    ),
+                    cancelled_request_id: request.request_id.clone(),
+                    reason: "wrong manager scope".to_string(),
+                },
+            )
+            .await
+            .expect_err("cross-session cancel should fail");
+        assert_eq!(
+            error.to_string(),
+            "remote manager cancel session_id does not match cancelled request record"
+        );
+
+        let stored = runtime
+            .inspect_registered_remote_control_request(&request.request_id)
+            .expect("stored remote request record after rejected cancel");
+        assert_eq!(stored.state, RemoteControlRequestLifecycleState::Admitted);
+        assert_eq!(stored.cancel_reason, None);
+
+        let view = runtime
+            .open_remote_manager_bridge(&session_b, RemoteControlActorRole::Viewer)
+            .await
+            .expect("open session b manager bridge after rejected cancel");
+        assert_eq!(view.snapshot.requests.len(), 1);
+        assert_eq!(view.snapshot.requests[0], stored);
+        assert_eq!(
+            view.snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Admitted
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_remote_manager_cancel_uses_persisted_request_state_after_restart() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let handle = runtime
+            .start_task(
+                "shell:printf 'manager cancel restart path\\n'".to_string(),
+                shell_auto_approved_profile(),
+            )
+            .await
+            .expect("complete task to create latest snapshot");
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-shell-restart-cancel-1".to_string()),
+            session_id: handle.session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: handle.session_id.clone(),
+                generation: None,
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register persisted remote request before restart");
+
+        let fresh_runtime = runtime_for(&dir);
+        let before = fresh_runtime
+            .open_remote_manager_bridge(&handle.session_id, RemoteControlActorRole::Viewer)
+            .await
+            .expect("open manager bridge before restart-backed cancel");
+        assert_eq!(before.snapshot.requests.len(), 1);
+        assert_eq!(
+            before.snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Admitted
+        );
+
+        let result = fresh_runtime
+            .apply_remote_manager_cancel(
+                &handle.session_id,
+                RemoteControlActorRole::Viewer,
+                &RemoteControlCancelEnvelope {
+                    request_id: RemoteControlRequestId(
+                        "remote-manager-shell-restart-cancel-marker-1".to_string(),
+                    ),
+                    cancelled_request_id: request.request_id.clone(),
+                    reason: "restart-backed disconnect".to_string(),
+                },
+            )
+            .await
+            .expect("apply restart-backed manager cancel");
+
+        let cancelled = result
+            .cancelled_record
+            .expect("restart-backed cancel should find persisted request");
+        assert_eq!(cancelled.request_id, request.request_id);
+        assert_eq!(
+            cancelled.state,
+            RemoteControlRequestLifecycleState::Cancelled
+        );
+        assert_eq!(
+            cancelled.cancel_reason.as_deref(),
+            Some("restart-backed disconnect")
+        );
+        assert_eq!(result.view.snapshot.requests.len(), 1);
+        assert_eq!(result.view.snapshot.requests[0], cancelled);
+        assert_eq!(
+            result.view.snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Cancelled
         );
     }
 

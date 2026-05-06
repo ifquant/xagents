@@ -82,3 +82,20 @@ focused tests 现在至少保证四件事：
 
 1. 当一个高层入口只是组合既有能力时，最稳妥的做法通常不是复制底层逻辑，而是把“重新回到同一条观察路径”当作 API 设计要求。这样可以把状态撕裂风险压回已经被测试覆盖的单一 observation path。
 2. Rust 里做这种“更高一级但不新增执行语义”的 wrapper 时，单独给结果类型起名很重要。否则调用方很快就会重新退回 tuple/手工 lookup，新的壳等于没有真正形成稳定 contract。
+
+## review-fix 补充：cancel 路径的两个边界
+
+后续 review 暴露了两个真实问题，这两个问题都说明 manager shell 不能只看“API 好不好用”，还要看它是不是继续站在同一条 durable state 线上。
+
+第一，`apply_remote_manager_cancel(...)` 不能先 mutate 再检查 `session_id`。如果 manager 当前看的是 session A，却拿着 session B 的 request id 来 cancel，那么 wrapper 必须先拒绝，再保证 B 的 request record 和 snapshot 完全不变。否则 transport 虽然拿到了 error，但共享状态已经被改坏了。
+
+第二，cancel 不能只查 live `remote_control_requests` map。Phase 40 的前提就是 manager view 和 request lookup 已经可以从 persisted snapshot 回退；如果 open/view 能看见一条 persisted request，但 cancel 却因为“进程刚重启，live map 为空”而失效，那么 bridge shell 就不是一条自洽的 durable manager API。
+
+这次 review-fix 收口后的原则是：
+
+- 先用已有 request lookup 读面做 scope 校验
+- 再执行 cancel mutation
+- mutation 也复用同一条 lookup fallback，允许从 snapshot-backed request state 继续 cancel
+- cancel 完成后仍然回到同一条 manager view 观察路径刷新结果
+
+这样 transport 层看到的就不再是“view 和 cancel 各自有各自的真相”，而是同一条 manager shell 对 durable state 的连续投影。
