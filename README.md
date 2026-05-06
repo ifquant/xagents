@@ -374,6 +374,20 @@ cargo run -p xagents-cli -- remote-snapshot <session-id>
 
 它不会创建新的 remote request，也不会暴露 runtime-only handle。
 
+如果已经有某条 remote request 的 `request_id`，也可以只读查看这条 request record：
+
+```bash
+cargo run -p xagents-cli -- remote-request <request-id>
+```
+
+这条命令同样是只读的。它直接消费 runtime 的 request registry lookup，输出单条 `RemoteControlRequestRecord` 的 pretty JSON，适合做：
+
+- registry 调试
+- request lifecycle 复查
+- 对某个已知 `request_id` 的精确定位
+
+它不会 forward request，也不会替代 `remote-snapshot` 的 session 级视图。
+
 把 schema bundle 以 pretty JSON 打印到 stdout：
 
 ```bash

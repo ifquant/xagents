@@ -773,7 +773,7 @@ cargo fmt --check
 
 - [ ] 只有在 Phase 36-38 稳定后，才开始把 CLI / README / protocol/bridge adapter 对齐到新的 command family 和 control-plane contract。
 - [ ] CLI 继续保持 thin adapter：优先消费 runtime command family 和 transport-neutral control contract，不直接持有局部 helper 语义。当前已先把 pending approval 的 `approve/deny` adapter 固定到 selector-based runtime command，并把 `request_id` 暴露为可选 CLI 参数，避免 CLI 自己退回 `session_id + call_id` helper 语义。
-- [ ] 如果要新增 live-control / remote-control 命令，先指向已经落地的 Phase 37 contract，而不是把临时 runtime API 暴露给用户。当前已先补一条只读 `remote-snapshot` adapter：CLI 直接消费 `inspect_remote_control_session_snapshot(...)` 的 transport-neutral 输出，不创建新的 remote request，也不暴露 runtime-only handle。
+- [ ] 如果要新增 live-control / remote-control 命令，先指向已经落地的 Phase 37 contract，而不是把临时 runtime API 暴露给用户。当前已先补两条只读 adapter：`remote-snapshot` 直接消费 `inspect_remote_control_session_snapshot(...)` 的 transport-neutral session view，`remote-request` 直接消费 request registry 里的 `RemoteControlRequestRecord`；二者都不创建新的 remote request，也不暴露 runtime-only handle。
 - [ ] 补 CLI targeted tests、文档更新和中文教程。
 
 完成标准：

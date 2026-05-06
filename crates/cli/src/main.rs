@@ -82,6 +82,8 @@ enum Commands {
     },
     /// Print the transport-neutral remote control session snapshot as pretty JSON.
     RemoteSnapshot { session_id: String },
+    /// Print one registered remote control request record as pretty JSON.
+    RemoteRequest { request_id: String },
     /// List trace summaries for a session, or print one trace detail when TRACE_ID is present.
     #[command(
         after_help = "Modes:\n  xagents-cli trace <session-id>             List/query trace summaries.\n  xagents-cli trace <session-id> <trace-id>  Print one trace detail.\n\nTRACE_ID detail mode rejects query filters, grouping, sorting, pagination, and time-window options."
@@ -562,6 +564,16 @@ async fn main() -> Result<()> {
                 remote_snapshot_command_output(&runtime, SessionId(session_id)).await?
             );
         }
+        Commands::RemoteRequest { request_id } => {
+            let runtime = build_runtime(&cli.state_dir)?;
+            println!(
+                "{}",
+                remote_request_command_output(
+                    &runtime,
+                    xagents_core::RemoteControlRequestId(request_id),
+                )?
+            );
+        }
         Commands::Trace {
             session_id,
             trace_id,
@@ -940,6 +952,22 @@ async fn remote_snapshot_command_output(
         .inspect_remote_control_session_snapshot(&session_id)
         .await?;
     remote_control_session_snapshot_pretty_json(&snapshot)
+}
+
+fn remote_control_request_record_pretty_json(
+    record: &xagents_core::RemoteControlRequestRecord,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(record)?)
+}
+
+fn remote_request_command_output(
+    runtime: &AgentRuntime,
+    request_id: xagents_core::RemoteControlRequestId,
+) -> Result<String> {
+    let record = runtime
+        .inspect_registered_remote_control_request(&request_id)
+        .ok_or_else(|| anyhow::anyhow!("remote control request {} not found", request_id.0))?;
+    remote_control_request_record_pretty_json(&record)
 }
 
 fn session_handle_lines(
@@ -1886,8 +1914,8 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use xagents_core::{
-        ExecutionEvent, RemoteControlBoundarySummary, RemoteControlSessionSnapshot,
-        ResumeConfirmationPattern, RuntimeCommandId, SessionCompaction, SessionSnapshot, TaskId,
+        ExecutionEvent, RemoteControlBoundarySummary, ResumeConfirmationPattern, RuntimeCommandId,
+        SessionCompaction, SessionSnapshot, TaskId,
     };
     use xagents_protocol::SCHEMA_BUNDLE_CONTRACT;
     use xagents_session::PlanningTraceAggregateStats;
@@ -2213,6 +2241,95 @@ mod tests {
         std::fs::remove_dir_all(state_dir).ok();
     }
 
+    #[test]
+    fn remote_control_request_record_pretty_json_output_is_stable_json_object() {
+        let output =
+            remote_control_request_record_pretty_json(&xagents_core::RemoteControlRequestRecord {
+                request_id: xagents_core::RemoteControlRequestId("remote-request-1".to_string()),
+                session_id: SessionId("session-1".to_string()),
+                actor_role: xagents_core::RemoteControlActorRole::Viewer,
+                kind: xagents_core::RemoteControlRequestKind::AttachViewer,
+                target: xagents_core::RemoteControlTarget::Session {
+                    session_id: SessionId("session-1".to_string()),
+                    generation: None,
+                },
+                payload: xagents_core::RemoteControlRequestPayload::None,
+                state: xagents_core::RemoteControlRequestLifecycleState::Admitted,
+                boundary: Some(xagents_core::RemoteControlBoundarySummary::Missing),
+                control_request: None,
+                resolution_summary: None,
+                attach_payload: None,
+                message: None,
+                cancelled_by: None,
+                cancel_reason: None,
+            })
+            .expect("request json");
+
+        let parsed = parse_remote_control_request_record_output(&output);
+        assert_eq!(
+            parsed.request_id,
+            xagents_core::RemoteControlRequestId("remote-request-1".to_string())
+        );
+        assert_eq!(
+            parsed.state,
+            xagents_core::RemoteControlRequestLifecycleState::Admitted
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_request_command_output_uses_registered_runtime_request_record() {
+        let state_dir = unique_test_state_dir("remote-request");
+        let runtime = build_runtime(&state_dir).expect("runtime");
+        let request = xagents_core::RemoteControlRequestEnvelope {
+            request_id: xagents_core::RemoteControlRequestId("remote-request-1".to_string()),
+            session_id: SessionId("session-1".to_string()),
+            actor_role: xagents_core::RemoteControlActorRole::Viewer,
+            kind: xagents_core::RemoteControlRequestKind::AttachViewer,
+            target: xagents_core::RemoteControlTarget::Session {
+                session_id: SessionId("session-1".to_string()),
+                generation: None,
+            },
+            payload: xagents_core::RemoteControlRequestPayload::None,
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register request");
+
+        let output = remote_request_command_output(&runtime, request.request_id.clone())
+            .expect("remote request output");
+        let parsed = parse_remote_control_request_record_output(&output);
+
+        assert_eq!(parsed.request_id, request.request_id);
+        assert_eq!(parsed.session_id, request.session_id);
+        assert_eq!(
+            parsed.state,
+            xagents_core::RemoteControlRequestLifecycleState::Blocked
+        );
+        assert_eq!(parsed.boundary, Some(RemoteControlBoundarySummary::Missing));
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
+    #[test]
+    fn remote_request_command_output_errors_for_unknown_request_id() {
+        let state_dir = unique_test_state_dir("remote-request-missing");
+        let runtime = build_runtime(&state_dir).expect("runtime");
+
+        let error = remote_request_command_output(
+            &runtime,
+            xagents_core::RemoteControlRequestId("missing-request".to_string()),
+        )
+        .expect_err("missing remote request should error");
+        assert!(
+            error
+                .to_string()
+                .contains("remote control request missing-request not found")
+        );
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
     fn parse_schema_bundle_output(output: &str) -> SchemaBundle {
         serde_json::from_str(output).expect("valid schema bundle json")
     }
@@ -2221,6 +2338,12 @@ mod tests {
         output: &str,
     ) -> xagents_core::RemoteControlSessionSnapshot {
         serde_json::from_str(output).expect("valid remote control session snapshot json")
+    }
+
+    fn parse_remote_control_request_record_output(
+        output: &str,
+    ) -> xagents_core::RemoteControlRequestRecord {
+        serde_json::from_str(output).expect("valid remote control request record json")
     }
 
     fn schema_bundle_output_keys(output: &str) -> Vec<String> {
@@ -2874,6 +2997,16 @@ mod tests {
 
         assert!(help.contains("remote-snapshot"));
         assert!(help.contains("transport-neutral remote control session snapshot"));
+    }
+
+    #[test]
+    fn cli_help_describes_remote_request_command() {
+        let mut help = Vec::new();
+        Cli::command().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("remote-request"));
+        assert!(help.contains("registered remote control request record"));
     }
 
     #[test]
