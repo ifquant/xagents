@@ -8825,35 +8825,14 @@ impl AgentRuntime {
         session_id: &SessionId,
     ) -> Result<RemoteControlSessionSnapshot> {
         let observation = self.observe_session_control(session_id).await?;
-        let requests = {
-            let live_requests = self.registered_remote_control_requests_for_session(session_id);
-            if live_requests.is_empty() {
-                self.cache_snapshot_remote_control_requests(
-                    observation.record.latest_snapshot.as_ref(),
-                );
-                self.snapshot_remote_control_requests_for_session(
-                    observation.record.latest_snapshot.as_ref(),
-                    session_id,
-                )
-            } else {
-                live_requests
-            }
-        };
+        let requests = self
+            .remote_control_session_requests_from_snapshot_or_registry(session_id, &observation);
         wait_for_matrix_observation_test_hook(session_id).await;
-        Ok(RemoteControlSessionSnapshot {
-            session_id: session_id.clone(),
-            boundary: Some(
-                Self::remote_control_boundary_from_claim_aware_reconnect_admission(
-                    &observation.claim_aware_boundary,
-                ),
-            ),
-            control_request: Self::control_request_from_session_observation(
-                session_id,
-                &observation.record,
-                &observation.boundary,
-            ),
+        Ok(self.remote_control_session_snapshot_from_observation(
+            session_id,
+            &observation,
             requests,
-        })
+        ))
     }
 
     pub async fn inspect_remote_manager_session_view(
@@ -8861,12 +8840,17 @@ impl AgentRuntime {
         session_id: &SessionId,
         actor_role: RemoteControlActorRole,
     ) -> Result<RemoteManagerSessionView> {
-        let snapshot = self
-            .inspect_remote_control_session_snapshot(session_id)
-            .await?;
-        let attach_admission = self
-            .inspect_remote_manager_attach_admission(session_id, &actor_role)
-            .await?;
+        let observation = self.observe_session_control(session_id).await?;
+        let requests = self
+            .remote_control_session_requests_from_snapshot_or_registry(session_id, &observation);
+        wait_for_matrix_observation_test_hook(session_id).await;
+        let snapshot = self.remote_control_session_snapshot_from_observation(
+            session_id,
+            &observation,
+            requests,
+        );
+        let attach_admission =
+            Self::remote_manager_attach_admission_from_observation(&actor_role, &observation);
         Ok(RemoteManagerSessionView {
             actor_role,
             snapshot,
@@ -11289,49 +11273,84 @@ impl AgentRuntime {
         }
     }
 
-    async fn inspect_remote_manager_attach_admission(
-        &self,
-        session_id: &SessionId,
+    fn remote_manager_attach_admission_from_observation(
         actor_role: &RemoteControlActorRole,
-    ) -> Result<RemoteManagerAttachAdmissionView> {
+        observation: &SessionControlObservation,
+    ) -> RemoteManagerAttachAdmissionView {
+        let boundary = Some(
+            Self::remote_control_boundary_from_claim_aware_reconnect_admission(
+                &observation.claim_aware_boundary,
+            ),
+        );
         match actor_role {
-            RemoteControlActorRole::Viewer => {
-                let boundary = self.remote_control_boundary_for_session(session_id).await?;
-                Ok(RemoteManagerAttachAdmissionView {
-                    actor_role: actor_role.clone(),
-                    outcome: if matches!(boundary, Some(RemoteControlBoundarySummary::Missing)) {
-                        RemoteControlResponseOutcome::Blocked
-                    } else {
-                        RemoteControlResponseOutcome::Admitted
-                    },
-                    boundary,
-                    message: None,
-                })
-            }
+            RemoteControlActorRole::Viewer => RemoteManagerAttachAdmissionView {
+                actor_role: actor_role.clone(),
+                outcome: if matches!(boundary, Some(RemoteControlBoundarySummary::Missing)) {
+                    RemoteControlResponseOutcome::Blocked
+                } else {
+                    RemoteControlResponseOutcome::Admitted
+                },
+                boundary,
+                message: None,
+            },
             RemoteControlActorRole::Controller | RemoteControlActorRole::ReconnectingController => {
-                let inspection = self
-                    .inspect_session_control_action_availability(session_id)
-                    .await?;
-                Ok(RemoteManagerAttachAdmissionView {
+                RemoteManagerAttachAdmissionView {
                     actor_role: actor_role.clone(),
                     outcome: if matches!(
-                        inspection.attach_reconnect,
+                        observation.claim_aware_boundary,
                         ClaimAwareReconnectAdmissionInspection::Attachable(_)
                     ) {
                         RemoteControlResponseOutcome::Admitted
                     } else {
                         RemoteControlResponseOutcome::Blocked
                     },
-                    boundary: Some(
-                        Self::remote_control_boundary_from_claim_aware_reconnect_admission(
-                            &inspection.attach_reconnect,
-                        ),
-                    ),
+                    boundary,
                     message: Self::remote_control_message_from_claim_aware_admission(
-                        &inspection.attach_reconnect,
+                        &observation.claim_aware_boundary,
                     ),
-                })
+                }
             }
+        }
+    }
+
+    fn remote_control_session_snapshot_from_observation(
+        &self,
+        session_id: &SessionId,
+        observation: &SessionControlObservation,
+        requests: Vec<RemoteControlRequestRecord>,
+    ) -> RemoteControlSessionSnapshot {
+        RemoteControlSessionSnapshot {
+            session_id: session_id.clone(),
+            boundary: Some(
+                Self::remote_control_boundary_from_claim_aware_reconnect_admission(
+                    &observation.claim_aware_boundary,
+                ),
+            ),
+            control_request: Self::control_request_from_session_observation(
+                session_id,
+                &observation.record,
+                &observation.boundary,
+            ),
+            requests,
+        }
+    }
+
+    fn remote_control_session_requests_from_snapshot_or_registry(
+        &self,
+        session_id: &SessionId,
+        observation: &SessionControlObservation,
+    ) -> Vec<RemoteControlRequestRecord> {
+        let live_requests = self.registered_remote_control_requests_for_session(session_id);
+        if live_requests.is_empty() {
+            self.cache_snapshot_remote_control_requests(
+                observation.record.latest_snapshot.as_ref(),
+            );
+            self.snapshot_remote_control_requests_for_session(
+                observation.record.latest_snapshot.as_ref(),
+                session_id,
+            )
+        } else {
+            live_requests
         }
     }
 
@@ -25335,17 +25354,25 @@ mod tests {
             .await
             .expect("inspect viewer manager view");
         assert_eq!(
+            viewer.snapshot.boundary,
+            Some(RemoteControlBoundarySummary::OwnershipConflict {
+                task_id: task_id.clone(),
+                generation: 1,
+            })
+        );
+        assert_eq!(
             viewer.attach_admission,
             RemoteManagerAttachAdmissionView {
                 actor_role: RemoteControlActorRole::Viewer,
                 outcome: RemoteControlResponseOutcome::Admitted,
-                boundary: Some(RemoteControlBoundarySummary::Attachable {
-                    task_id,
+                boundary: Some(RemoteControlBoundarySummary::OwnershipConflict {
+                    task_id: task_id.clone(),
                     generation: 1,
                 }),
                 message: None,
             }
         );
+        assert_eq!(viewer.attach_admission.boundary, viewer.snapshot.boundary);
     }
 
     #[tokio::test]
@@ -25578,6 +25605,56 @@ mod tests {
                 }),
                 message: None,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_manager_session_view_keeps_snapshot_and_attach_admission_on_one_observation()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = Arc::new(runtime_for(&dir));
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let (observed, release) = install_matrix_observation_hook(&session_id);
+        let runtime_for_view = Arc::clone(&runtime);
+        let session_id_for_view = session_id.clone();
+        let view_task = tokio::spawn(async move {
+            runtime_for_view
+                .inspect_remote_manager_session_view(
+                    &session_id_for_view,
+                    RemoteControlActorRole::Controller,
+                )
+                .await
+        });
+
+        observed.notified().await;
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect after manager view observation");
+        let AttachReconnectAttemptResult::Attached(_handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+        release.notify_waiters();
+
+        let view = view_task
+            .await
+            .expect("join manager view task")
+            .expect("inspect manager view");
+
+        assert_eq!(
+            view.snapshot.boundary,
+            Some(RemoteControlBoundarySummary::Attachable {
+                task_id: task_id.clone(),
+                generation: 1,
+            })
+        );
+        assert_eq!(view.attach_admission.boundary, view.snapshot.boundary);
+        assert_eq!(
+            view.attach_admission.outcome,
+            RemoteControlResponseOutcome::Admitted
         );
     }
 
