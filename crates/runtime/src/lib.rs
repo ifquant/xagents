@@ -1296,6 +1296,8 @@ pub struct AgentRuntime {
     reconnect_ownership: Arc<Mutex<HashMap<SessionId, ReconnectOwnershipState>>>,
     remote_control_requests:
         Arc<Mutex<HashMap<RemoteControlRequestId, RemoteControlRequestRecord>>>,
+    snapshot_remote_control_requests:
+        Arc<Mutex<HashMap<RemoteControlRequestId, RemoteControlRequestRecord>>>,
     session_command_queues: Arc<Mutex<HashMap<SessionCommandQueueKey, VecDeque<RuntimeCommand>>>>,
     pending_deferred_live_cancels: Arc<Mutex<HashSet<SessionCommandQueueKey>>>,
     command_registry: RuntimeCommandRegistry,
@@ -1455,6 +1457,7 @@ impl AgentRuntime {
             live_sessions: Arc::new(Mutex::new(HashMap::new())),
             reconnect_ownership: Arc::new(Mutex::new(HashMap::new())),
             remote_control_requests: Arc::new(Mutex::new(HashMap::new())),
+            snapshot_remote_control_requests: Arc::new(Mutex::new(HashMap::new())),
             session_command_queues: Arc::new(Mutex::new(HashMap::new())),
             pending_deferred_live_cancels: Arc::new(Mutex::new(HashSet::new())),
             command_registry: RuntimeCommandRegistry::with_builtins(),
@@ -1479,6 +1482,58 @@ impl AgentRuntime {
     pub fn with_planner_router(mut self, planner_router: Arc<dyn PlannerRouter>) -> Self {
         self.planner_router = planner_router;
         self
+    }
+
+    fn snapshot_with_remote_control_requests(&self, snapshot: SessionSnapshot) -> SessionSnapshot {
+        let session_id = snapshot.session_id.clone();
+        snapshot.with_remote_control_requests(
+            self.registered_remote_control_requests_for_session(&session_id),
+        )
+    }
+
+    fn cache_snapshot_remote_control_requests(&self, snapshot: Option<&SessionSnapshot>) {
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        let requests = snapshot.remote_control_requests();
+        let mut registry = self
+            .snapshot_remote_control_requests
+            .lock()
+            .expect("snapshot remote control request registry");
+        registry.retain(|_, record| record.session_id != snapshot.session_id);
+        for request in requests {
+            registry.insert(request.request_id.clone(), request);
+        }
+    }
+
+    fn snapshot_remote_control_requests_for_session(
+        &self,
+        snapshot: Option<&SessionSnapshot>,
+        session_id: &SessionId,
+    ) -> Vec<RemoteControlRequestRecord> {
+        let Some(snapshot) = snapshot else {
+            return Vec::new();
+        };
+        if &snapshot.session_id != session_id {
+            return Vec::new();
+        }
+        let mut requests = snapshot.remote_control_requests();
+        requests.sort_by(|left, right| left.request_id.0.cmp(&right.request_id.0));
+        requests
+    }
+
+    async fn persist_remote_control_requests_into_latest_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<()> {
+        let record = self.session_store.resume(session_id).await?;
+        let Some(snapshot) = record.latest_snapshot else {
+            return Ok(());
+        };
+        let snapshot = self.snapshot_with_remote_control_requests(snapshot);
+        self.session_store.snapshot(&snapshot).await?;
+        self.cache_snapshot_remote_control_requests(Some(&snapshot));
+        Ok(())
     }
 
     #[must_use]
@@ -7951,17 +8006,19 @@ impl AgentRuntime {
                         call: tool_call.clone(),
                     };
                     self.session_store
-                        .snapshot(&SessionSnapshot {
-                            session_id: session_id.clone(),
-                            task_id: task_id.clone(),
-                            seq: snapshot_seq,
-                            turns_completed,
-                            last_compaction_seq,
-                            state: ExecutionState::WaitingForApproval,
-                            final_output: Some(format!("waiting for approval: {reason}")),
-                            pending_approval: Some(pending_approval),
-                            events_written: snapshot_seq,
-                        })
+                        .snapshot(
+                            &self.snapshot_with_remote_control_requests(SessionSnapshot {
+                                session_id: session_id.clone(),
+                                task_id: task_id.clone(),
+                                seq: snapshot_seq,
+                                turns_completed,
+                                last_compaction_seq,
+                                state: ExecutionState::WaitingForApproval,
+                                final_output: Some(format!("waiting for approval: {reason}")),
+                                pending_approval: Some(pending_approval),
+                                events_written: snapshot_seq,
+                            }),
+                        )
                         .await?;
                     let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
                     self.session_store.append(&session_id, &snapshotted).await?;
@@ -8492,17 +8549,19 @@ impl AgentRuntime {
 
         let snapshot_seq = events.len() as u64 + 1;
         self.session_store
-            .snapshot(&SessionSnapshot {
-                session_id: session_id.clone(),
-                task_id: task_id.clone(),
-                seq: snapshot_seq,
-                turns_completed,
-                last_compaction_seq: *last_compaction_seq,
-                state,
-                final_output: Some(final_output),
-                pending_approval: None,
-                events_written: snapshot_seq,
-            })
+            .snapshot(
+                &self.snapshot_with_remote_control_requests(SessionSnapshot {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    seq: snapshot_seq,
+                    turns_completed,
+                    last_compaction_seq: *last_compaction_seq,
+                    state,
+                    final_output: Some(final_output),
+                    pending_approval: None,
+                    events_written: snapshot_seq,
+                }),
+            )
             .await?;
         let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
         self.session_store.append(session_id, &snapshotted).await?;
@@ -8511,11 +8570,14 @@ impl AgentRuntime {
     }
 
     pub async fn resume_session(&self, session_id: &SessionId) -> Result<SessionRecord> {
-        self.session_store.resume(session_id).await
+        let record = self.session_store.resume(session_id).await?;
+        self.cache_snapshot_remote_control_requests(record.latest_snapshot.as_ref());
+        Ok(record)
     }
 
     pub async fn resume_context(&self, session_id: &SessionId) -> Result<ResumedContext> {
         let record = self.session_store.resume(session_id).await?;
+        self.cache_snapshot_remote_control_requests(record.latest_snapshot.as_ref());
         Ok(record.resumed_context())
     }
 
@@ -8606,7 +8668,20 @@ impl AgentRuntime {
         session_id: &SessionId,
     ) -> Result<RemoteControlSessionSnapshot> {
         let observation = self.observe_session_control(session_id).await?;
-        let requests = self.registered_remote_control_requests_for_session(session_id);
+        let requests = {
+            let live_requests = self.registered_remote_control_requests_for_session(session_id);
+            if live_requests.is_empty() {
+                self.cache_snapshot_remote_control_requests(
+                    observation.record.latest_snapshot.as_ref(),
+                );
+                self.snapshot_remote_control_requests_for_session(
+                    observation.record.latest_snapshot.as_ref(),
+                    session_id,
+                )
+            } else {
+                live_requests
+            }
+        };
         wait_for_matrix_observation_test_hook(session_id).await;
         Ok(RemoteControlSessionSnapshot {
             session_id: session_id.clone(),
@@ -9362,6 +9437,8 @@ impl AgentRuntime {
             .lock()
             .expect("remote control request registry")
             .insert(record.request_id.clone(), record.clone());
+        self.persist_remote_control_requests_into_latest_snapshot(&record.session_id)
+            .await?;
         Ok(record)
     }
 
@@ -9375,6 +9452,13 @@ impl AgentRuntime {
             .expect("remote control request registry")
             .get(request_id)
             .cloned()
+            .or_else(|| {
+                self.snapshot_remote_control_requests
+                    .lock()
+                    .expect("snapshot remote control request registry")
+                    .get(request_id)
+                    .cloned()
+            })
     }
 
     fn registered_remote_control_requests_for_session(
@@ -9431,7 +9515,9 @@ impl AgentRuntime {
             self.remote_control_requests
                 .lock()
                 .expect("remote control request registry")
-                .insert(record.request_id.clone(), record);
+                .insert(record.request_id.clone(), record.clone());
+            self.persist_remote_control_requests_into_latest_snapshot(&record.session_id)
+                .await?;
             return Ok(response);
         }
 
@@ -9456,7 +9542,9 @@ impl AgentRuntime {
                 self.remote_control_requests
                     .lock()
                     .expect("remote control request registry")
-                    .insert(record.request_id.clone(), record);
+                    .insert(record.request_id.clone(), record.clone());
+                self.persist_remote_control_requests_into_latest_snapshot(&record.session_id)
+                    .await?;
                 return Ok(response);
             }
             return Err(error);
@@ -9469,7 +9557,9 @@ impl AgentRuntime {
         self.remote_control_requests
             .lock()
             .expect("remote control request registry")
-            .insert(record.request_id.clone(), record);
+            .insert(record.request_id.clone(), record.clone());
+        self.persist_remote_control_requests_into_latest_snapshot(&record.session_id)
+            .await?;
         Ok(response)
     }
 
@@ -11340,17 +11430,19 @@ impl AgentRuntime {
         let final_output = format!("session cancelled: {reason}");
         let snapshot_seq = prepared.events.len() as u64 + 1;
         self.session_store
-            .snapshot(&SessionSnapshot {
-                session_id: prepared.session_id.clone(),
-                task_id: prepared.task_id.clone(),
-                seq: snapshot_seq,
-                turns_completed: prepared.turns_completed,
-                last_compaction_seq: prepared.last_compaction_seq,
-                state: ExecutionState::Cancelled,
-                final_output: Some(final_output.clone()),
-                pending_approval: None,
-                events_written: snapshot_seq,
-            })
+            .snapshot(
+                &self.snapshot_with_remote_control_requests(SessionSnapshot {
+                    session_id: prepared.session_id.clone(),
+                    task_id: prepared.task_id.clone(),
+                    seq: snapshot_seq,
+                    turns_completed: prepared.turns_completed,
+                    last_compaction_seq: prepared.last_compaction_seq,
+                    state: ExecutionState::Cancelled,
+                    final_output: Some(final_output.clone()),
+                    pending_approval: None,
+                    events_written: snapshot_seq,
+                }),
+            )
             .await?;
         let snapshotted = ExecutionEvent::SessionSnapshotted { seq: snapshot_seq };
         self.session_store
@@ -24459,6 +24551,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_backed_remote_control_request_lookup_survives_runtime_restart() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-fallback-request-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "persist remote request".to_string(),
+            },
+        };
+        runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote request before restart");
+
+        let fresh_runtime = runtime_for(&dir);
+        assert!(
+            fresh_runtime
+                .remote_control_requests
+                .lock()
+                .expect("remote control request registry")
+                .is_empty()
+        );
+
+        let resumed = fresh_runtime
+            .resume_session(&session_id)
+            .await
+            .expect("resume cancelled session");
+        let snapshot = resumed.latest_snapshot.as_ref().expect("latest snapshot");
+        assert_eq!(snapshot.remote_control_requests().len(), 1);
+        assert_eq!(
+            snapshot.remote_control_requests()[0].request_id,
+            request.request_id
+        );
+
+        let stored = fresh_runtime
+            .inspect_registered_remote_control_request(&request.request_id)
+            .expect("snapshot-backed remote request record");
+        assert_eq!(stored.state, RemoteControlRequestLifecycleState::Completed);
+        assert_eq!(stored.request_id, request.request_id);
+    }
+
+    #[tokio::test]
     async fn apply_remote_control_cancel_updates_registered_record() {
         let dir = tempdir().expect("tempdir");
         let runtime = runtime_for(&dir);
@@ -25009,6 +25154,64 @@ mod tests {
         assert_eq!(
             snapshot.requests[0].cancel_reason.as_deref(),
             Some("disconnect")
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_control_session_snapshot_falls_back_to_persisted_requests_after_restart()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-snapshot-fallback-session-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "persist snapshot request".to_string(),
+            },
+        };
+        runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote request before snapshot fallback");
+
+        let fresh_runtime = runtime_for(&dir);
+        assert!(
+            fresh_runtime
+                .remote_control_requests
+                .lock()
+                .expect("remote control request registry")
+                .is_empty()
+        );
+
+        let snapshot = fresh_runtime
+            .inspect_remote_control_session_snapshot(&session_id)
+            .await
+            .expect("inspect snapshot-backed remote control session");
+
+        assert_eq!(snapshot.session_id, session_id);
+        assert_eq!(snapshot.requests.len(), 1);
+        assert_eq!(snapshot.requests[0].request_id, request.request_id);
+        assert_eq!(
+            snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+        assert_eq!(
+            snapshot.boundary,
+            Some(RemoteControlBoundarySummary::Cancelled {
+                task_id,
+                live_generation: None,
+                final_output: Some("session cancelled: persist snapshot request".to_string()),
+            })
         );
     }
 

@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use uuid::Uuid;
 
 macro_rules! id_type {
@@ -729,6 +731,16 @@ pub struct RemoteControlSessionSnapshot {
     pub control_request: Option<ControlRequestRecord>,
     pub requests: Vec<RemoteControlRequestRecord>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionSnapshotRemoteControlRequestsKey {
+    session_id: SessionId,
+    seq: u64,
+}
+
+static SESSION_SNAPSHOT_REMOTE_CONTROL_REQUESTS: LazyLock<
+    Mutex<HashMap<SessionSnapshotRemoteControlRequestsKey, Vec<RemoteControlRequestRecord>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolError {
@@ -1747,7 +1759,7 @@ impl ExecutionState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, JsonSchema)]
 pub struct SessionSnapshot {
     pub session_id: SessionId,
     pub task_id: TaskId,
@@ -1759,6 +1771,108 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub pending_approval: Option<PendingToolApproval>,
     pub events_written: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionSnapshotSerde {
+    session_id: SessionId,
+    task_id: TaskId,
+    seq: u64,
+    turns_completed: u32,
+    last_compaction_seq: Option<u64>,
+    state: ExecutionState,
+    final_output: Option<String>,
+    #[serde(default)]
+    pending_approval: Option<PendingToolApproval>,
+    events_written: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remote_control_requests: Vec<RemoteControlRequestRecord>,
+}
+
+impl SessionSnapshot {
+    fn remote_control_requests_key(&self) -> SessionSnapshotRemoteControlRequestsKey {
+        SessionSnapshotRemoteControlRequestsKey {
+            session_id: self.session_id.clone(),
+            seq: self.seq,
+        }
+    }
+
+    fn store_remote_control_requests_for_key(
+        key: SessionSnapshotRemoteControlRequestsKey,
+        mut requests: Vec<RemoteControlRequestRecord>,
+    ) {
+        requests.sort_by(|left, right| left.request_id.0.cmp(&right.request_id.0));
+        let mut registry = SESSION_SNAPSHOT_REMOTE_CONTROL_REQUESTS
+            .lock()
+            .expect("session snapshot remote control requests");
+        if requests.is_empty() {
+            registry.remove(&key);
+        } else {
+            registry.insert(key, requests);
+        }
+    }
+
+    #[must_use]
+    pub fn with_remote_control_requests(self, requests: Vec<RemoteControlRequestRecord>) -> Self {
+        Self::store_remote_control_requests_for_key(self.remote_control_requests_key(), requests);
+        self
+    }
+
+    #[must_use]
+    pub fn remote_control_requests(&self) -> Vec<RemoteControlRequestRecord> {
+        SESSION_SNAPSHOT_REMOTE_CONTROL_REQUESTS
+            .lock()
+            .expect("session snapshot remote control requests")
+            .get(&self.remote_control_requests_key())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl Serialize for SessionSnapshot {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        SessionSnapshotSerde {
+            session_id: self.session_id.clone(),
+            task_id: self.task_id.clone(),
+            seq: self.seq,
+            turns_completed: self.turns_completed,
+            last_compaction_seq: self.last_compaction_seq,
+            state: self.state.clone(),
+            final_output: self.final_output.clone(),
+            pending_approval: self.pending_approval.clone(),
+            events_written: self.events_written,
+            remote_control_requests: self.remote_control_requests(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionSnapshot {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let decoded = SessionSnapshotSerde::deserialize(deserializer)?;
+        let snapshot = Self {
+            session_id: decoded.session_id,
+            task_id: decoded.task_id,
+            seq: decoded.seq,
+            turns_completed: decoded.turns_completed,
+            last_compaction_seq: decoded.last_compaction_seq,
+            state: decoded.state,
+            final_output: decoded.final_output,
+            pending_approval: decoded.pending_approval,
+            events_written: decoded.events_written,
+        };
+        Self::store_remote_control_requests_for_key(
+            snapshot.remote_control_requests_key(),
+            decoded.remote_control_requests,
+        );
+        Ok(snapshot)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2009,6 +2123,62 @@ mod tests {
         .expect("deserialize legacy snapshot");
 
         assert_eq!(snapshot.pending_approval, None);
+        assert!(snapshot.remote_control_requests().is_empty());
+    }
+
+    #[test]
+    fn session_snapshot_remote_control_requests_round_trip() {
+        let session_id = SessionId("session-remote-round-trip".to_string());
+        let task_id = TaskId("task-remote-round-trip".to_string());
+        let record = RemoteControlRequestRecord {
+            request_id: RemoteControlRequestId("remote-round-trip-request".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(7),
+            },
+            payload: RemoteControlRequestPayload::None,
+            state: RemoteControlRequestLifecycleState::Admitted,
+            boundary: Some(RemoteControlBoundarySummary::CurrentOwner {
+                task_id: task_id.clone(),
+                generation: 7,
+                claim_id: 3,
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: None,
+            message: Some("viewer admitted".to_string()),
+            cancelled_by: None,
+            cancel_reason: None,
+        };
+        let snapshot = SessionSnapshot {
+            session_id: session_id.clone(),
+            task_id: task_id,
+            seq: 42,
+            turns_completed: 3,
+            last_compaction_seq: Some(21),
+            state: ExecutionState::Completed,
+            final_output: Some("done".to_string()),
+            pending_approval: None,
+            events_written: 42,
+        }
+        .with_remote_control_requests(vec![record.clone()]);
+
+        let encoded = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        assert_eq!(
+            encoded
+                .get("remote_control_requests")
+                .and_then(Value::as_array)
+                .map(std::vec::Vec::len),
+            Some(1)
+        );
+
+        let decoded: SessionSnapshot =
+            serde_json::from_value(encoded).expect("deserialize snapshot with remote requests");
+        assert_eq!(decoded.session_id, session_id);
+        assert_eq!(decoded.remote_control_requests(), vec![record]);
     }
 
     #[test]

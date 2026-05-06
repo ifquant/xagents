@@ -788,6 +788,32 @@ cargo test -p xagents-cli --bin xagents-cli
 cargo fmt --check
 ```
 
+### Phase 40: Durable Remote Manager State Before Transport Work
+
+- [x] 先把 remote manager state 收回到现有 session snapshot 路径，而不是提前引入 websocket/bridge 专用 store。当前 `SessionSnapshot` 的 serde 负载已经能携带 `remote_control_requests`，并保持旧 snapshot 反序列化兼容。
+- [x] 让 runtime 每次写 session snapshot 时都把当下已知的 session-scoped remote request record 一起写进去，避免 request registry 只活在单进程内。当前 waiting-for-approval / completed / cancelled 三条 snapshot 写入路径都已经复用同一条 request 注入 helper；forwarding 在把 request record 从 admitted 升级到 completed/blocked 后，也会回写最新 snapshot，避免 snapshot 停在 admitted 旧状态。
+- [x] 让 session-scoped manager inspection 先具备 standalone-safe fallback：当进程内 request registry 对某个 session 为空时，`inspect_remote_control_session_snapshot(...)` 会回退到 latest snapshot 里的 persisted request records，但同进程 live registry 仍然优先。
+- [x] 让 request-id inspection 至少具备 resumed-snapshot fallback：`inspect_registered_remote_control_request(...)` 仍然先查 live registry；若未命中，则会查本进程已经从 snapshot/resume 恢复出来的 request record cache，为 standalone process 读面提供最小可用的历史查找。
+- [x] 补 focused tests，锁住 snapshot round-trip、fresh-runtime snapshot fallback、以及 resumed-snapshot request lookup fallback。
+- [x] 补中文教程并提交，明确这一步是 “durable manager state foundation”，不是 websocket/bridge/live attach 承诺。
+- [ ] 只有在这层 durable state foundation 稳定后，才继续 websocket / bridge transport、cross-process live forwarding、或 richer remote manager attach 语义。
+- [ ] 若后续要做真正的 cross-process request lookup / live attach，再决定是否需要 session index、manager daemon 或 transport ownership recovery；本 phase 不提前承诺。
+
+完成标准：
+
+- standalone runtime 至少能从 persisted session snapshot 里恢复 session-scoped remote request 观察面。
+- request-id 读面不再完全依赖单进程 live registry。
+- 本阶段不引入 websocket server/client、不扩 bridge protocol、不声称 cross-process live attach。
+
+建议验证：
+
+```bash
+cargo test -p xagents-core --lib
+cargo test -p xagents-runtime --lib
+cargo fmt --check
+git diff --check
+```
+
 ## 冻结规则
 
 以下工作暂停，除非有已落地的主线行为作为前置原因：
