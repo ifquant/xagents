@@ -388,6 +388,37 @@ cargo run -p xagents-cli -- remote-request <request-id>
 
 它不会 forward request，也不会替代 `remote-snapshot` 的 session 级视图。
 
+如果已经有一份 transport-neutral `RemoteControlRequestEnvelope` JSON，也可以直接让 CLI 做一次 thin forwarding：
+
+```bash
+cargo run -p xagents-cli -- remote-forward /path/to/request.json
+```
+
+例如一个只读 viewer attach request 可以直接写成：
+
+```json
+{
+  "request_id": "remote-request-1",
+  "session_id": "session-1",
+  "actor_role": "Viewer",
+  "kind": "AttachViewer",
+  "target": {
+    "Session": {
+      "session_id": "session-1",
+      "generation": null
+    }
+  },
+  "payload": "None"
+}
+```
+
+这条命令仍然是 thin adapter：
+
+- 输入直接是 `RemoteControlRequestEnvelope`
+- 输出直接是 `RemoteControlResponseEnvelope`
+- CLI 不拆 actor role / target / payload 语义
+- CLI 不暴露 runtime-only handle，也不重新包装 transport-neutral contract
+
 把 schema bundle 以 pretty JSON 打印到 stdout：
 
 ```bash

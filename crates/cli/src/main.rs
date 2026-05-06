@@ -1,7 +1,7 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xagents_core::{
     AgentProfile, ExecutionState, PendingToolApprovalCommandSelector,
@@ -84,6 +84,8 @@ enum Commands {
     RemoteSnapshot { session_id: String },
     /// Print one registered remote control request record as pretty JSON.
     RemoteRequest { request_id: String },
+    /// Forward one transport-neutral remote control request envelope from a JSON file.
+    RemoteForward { request_path: PathBuf },
     /// List trace summaries for a session, or print one trace detail when TRACE_ID is present.
     #[command(
         after_help = "Modes:\n  xagents-cli trace <session-id>             List/query trace summaries.\n  xagents-cli trace <session-id> <trace-id>  Print one trace detail.\n\nTRACE_ID detail mode rejects query filters, grouping, sorting, pagination, and time-window options."
@@ -574,6 +576,12 @@ async fn main() -> Result<()> {
                 )?
             );
         }
+        Commands::RemoteForward { request_path } => {
+            println!(
+                "{}",
+                remote_forward_command_output(&cli.state_dir, &request_path).await?
+            );
+        }
         Commands::Trace {
             session_id,
             trace_id,
@@ -960,6 +968,29 @@ fn remote_control_request_record_pretty_json(
     Ok(serde_json::to_string_pretty(record)?)
 }
 
+fn remote_control_response_envelope_pretty_json(
+    response: &xagents_core::RemoteControlResponseEnvelope,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(response)?)
+}
+
+fn load_remote_control_request_envelope(
+    request_path: &Path,
+) -> Result<xagents_core::RemoteControlRequestEnvelope> {
+    let raw = std::fs::read_to_string(request_path).with_context(|| {
+        format!(
+            "failed to read remote control request envelope from {}",
+            request_path.display()
+        )
+    })?;
+    serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "failed to deserialize remote control request envelope from {}",
+            request_path.display()
+        )
+    })
+}
+
 fn remote_request_command_output(
     runtime: &AgentRuntime,
     request_id: xagents_core::RemoteControlRequestId,
@@ -968,6 +999,13 @@ fn remote_request_command_output(
         .inspect_registered_remote_control_request(&request_id)
         .ok_or_else(|| anyhow::anyhow!("remote control request {} not found", request_id.0))?;
     remote_control_request_record_pretty_json(&record)
+}
+
+async fn remote_forward_command_output(state_dir: &PathBuf, request_path: &Path) -> Result<String> {
+    let request = load_remote_control_request_envelope(request_path)?;
+    let runtime = build_runtime(state_dir)?;
+    let response = runtime.forward_remote_control_request(&request).await?;
+    remote_control_response_envelope_pretty_json(&response)
 }
 
 fn session_handle_lines(
@@ -2284,6 +2322,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remote_control_response_envelope_pretty_json_output_is_stable_json_object() {
+        let output = remote_control_response_envelope_pretty_json(
+            &xagents_core::RemoteControlResponseEnvelope {
+                request_id: xagents_core::RemoteControlRequestId("remote-response-1".to_string()),
+                session_id: SessionId("session-1".to_string()),
+                outcome: xagents_core::RemoteControlResponseOutcome::Completed,
+                boundary: Some(xagents_core::RemoteControlBoundarySummary::Missing),
+                control_request: None,
+                resolution_summary: None,
+                attach_payload: None,
+                message: Some("remote forwarded".to_string()),
+            },
+        )
+        .expect("response json");
+
+        let parsed = parse_remote_control_response_output(&output);
+        assert_eq!(
+            parsed.request_id,
+            xagents_core::RemoteControlRequestId("remote-response-1".to_string())
+        );
+        assert_eq!(
+            parsed.outcome,
+            xagents_core::RemoteControlResponseOutcome::Completed
+        );
+        assert_eq!(parsed.message, Some("remote forwarded".to_string()));
+    }
+
     #[tokio::test]
     async fn remote_request_command_output_uses_registered_runtime_request_record() {
         let state_dir = unique_test_state_dir("remote-request");
@@ -2338,6 +2404,104 @@ mod tests {
         std::fs::remove_dir_all(state_dir).ok();
     }
 
+    #[tokio::test]
+    async fn remote_forward_command_output_uses_transport_neutral_request_contract() {
+        let state_dir = unique_test_state_dir("remote-forward");
+        let profile = shell_pending_approval_profile();
+        let runtime = build_runtime_for_profile(&state_dir, &profile).expect("runtime");
+        let pending = runtime
+            .start_task(
+                "shell:printf 'remote forward approve\\n'".to_string(),
+                profile.clone(),
+            )
+            .await
+            .expect("start pending task");
+        let inspection = runtime
+            .inspect_pending_tool_approval(&pending.session_id)
+            .await
+            .expect("inspect pending approval");
+        let xagents_runtime::PendingToolApprovalInspection::Waiting(handle) = inspection else {
+            panic!("expected waiting pending approval");
+        };
+        let request = xagents_core::RemoteControlRequestEnvelope {
+            request_id: xagents_core::RemoteControlRequestId(
+                "remote-forward-approve-cli-1".to_string(),
+            ),
+            session_id: pending.session_id.clone(),
+            actor_role: xagents_core::RemoteControlActorRole::Controller,
+            kind: xagents_core::RemoteControlRequestKind::ApprovePendingToolApproval,
+            target: xagents_core::RemoteControlTarget::PendingApproval {
+                session_id: pending.session_id.clone(),
+                call_id: handle.pending_approval.call.id.clone(),
+                request_id: handle.pending_approval.request_id.clone(),
+            },
+            payload: xagents_core::RemoteControlRequestPayload::PendingApprovalResolution {
+                reason: None,
+                profile,
+            },
+        };
+        let request_path = write_test_json_file(
+            &state_dir,
+            "remote-forward-request.json",
+            &serde_json::to_string_pretty(&request).expect("serialize request"),
+        );
+
+        let output = remote_forward_command_output(&state_dir, &request_path)
+            .await
+            .expect("remote forward output");
+        let parsed = parse_remote_control_response_output(&output);
+
+        assert_eq!(parsed.request_id, request.request_id);
+        assert_eq!(parsed.session_id, pending.session_id);
+        assert_eq!(
+            parsed.outcome,
+            xagents_core::RemoteControlResponseOutcome::Completed
+        );
+        assert_eq!(
+            parsed.resolution_summary,
+            Some(xagents_core::ControlRequestResolutionSummary::Approved)
+        );
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn remote_forward_command_output_errors_for_malformed_json() {
+        let state_dir = unique_test_state_dir("remote-forward-malformed");
+        let request_path = state_dir.join("invalid-request.json");
+        std::fs::write(&request_path, "{ invalid json").expect("write malformed json");
+
+        let error = remote_forward_command_output(&state_dir, &request_path)
+            .await
+            .expect_err("malformed remote request should error");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to deserialize remote control request envelope")
+        );
+        assert!(error.to_string().contains("invalid-request.json"));
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn remote_forward_command_output_errors_for_missing_request_file() {
+        let state_dir = unique_test_state_dir("remote-forward-missing");
+        let request_path = state_dir.join("missing-request.json");
+
+        let error = remote_forward_command_output(&state_dir, &request_path)
+            .await
+            .expect_err("missing remote request file should error");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to read remote control request envelope")
+        );
+        assert!(error.to_string().contains("missing-request.json"));
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
     fn parse_schema_bundle_output(output: &str) -> SchemaBundle {
         serde_json::from_str(output).expect("valid schema bundle json")
     }
@@ -2352,6 +2516,34 @@ mod tests {
         output: &str,
     ) -> xagents_core::RemoteControlRequestRecord {
         serde_json::from_str(output).expect("valid remote control request record json")
+    }
+
+    fn parse_remote_control_response_output(
+        output: &str,
+    ) -> xagents_core::RemoteControlResponseEnvelope {
+        serde_json::from_str(output).expect("valid remote control response json")
+    }
+
+    fn shell_pending_approval_profile() -> AgentProfile {
+        let mut profile = AgentProfile::coding_default();
+        if !profile
+            .permission_policy
+            .allowlist
+            .contains(&"shell".to_string())
+        {
+            profile
+                .permission_policy
+                .allowlist
+                .push("shell".to_string());
+        }
+        profile.permission_policy.auto_allow = false;
+        profile
+    }
+
+    fn write_test_json_file(dir: &Path, name: &str, json: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, json).expect("write test json file");
+        path
     }
 
     fn schema_bundle_output_keys(output: &str) -> Vec<String> {
@@ -3027,6 +3219,16 @@ mod tests {
 
         assert!(help.contains("remote-request"));
         assert!(help.contains("registered remote control request record"));
+    }
+
+    #[test]
+    fn cli_help_describes_remote_forward_command() {
+        let mut help = Vec::new();
+        Cli::command().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("remote-forward"));
+        assert!(help.contains("transport-neutral remote control request envelope"));
     }
 
     #[test]
