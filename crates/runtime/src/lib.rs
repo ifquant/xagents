@@ -9423,8 +9423,14 @@ impl AgentRuntime {
                 RemoteControlTarget::Session { session_id, .. },
                 RemoteControlRequestPayload::None,
             ) => {
-                let control_request = self.inspect_control_request(session_id).await?;
-                let boundary = self.remote_control_boundary_for_session(session_id).await?;
+                let inspection = self
+                    .inspect_session_control_action_availability(session_id)
+                    .await?;
+                let boundary = Some(
+                    Self::remote_control_boundary_from_claim_aware_reconnect_admission(
+                        &inspection.attach_reconnect,
+                    ),
+                );
                 Ok(RemoteControlResponseEnvelope {
                     request_id: request.request_id.clone(),
                     session_id: request.session_id.clone(),
@@ -9434,10 +9440,11 @@ impl AgentRuntime {
                         RemoteControlResponseOutcome::Admitted
                     },
                     boundary,
-                    resolution_summary: control_request
+                    resolution_summary: inspection
+                        .request
                         .as_ref()
                         .and_then(|record| record.summary.clone()),
-                    control_request,
+                    control_request: inspection.request,
                     attach_payload: None,
                     message: None,
                 })
@@ -24644,6 +24651,49 @@ mod tests {
                 claim_id: handle.claim.claim_id,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn remote_control_attach_viewer_admission_uses_claim_aware_boundary_but_stays_admitted() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(_handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+
+        let response = runtime
+            .inspect_remote_control_request_admission(&RemoteControlRequestEnvelope {
+                request_id: RemoteControlRequestId(
+                    "remote-viewer-attach-claim-aware-1".to_string(),
+                ),
+                session_id: session_id.clone(),
+                actor_role: RemoteControlActorRole::Viewer,
+                kind: RemoteControlRequestKind::AttachViewer,
+                target: RemoteControlTarget::Session {
+                    session_id: session_id.clone(),
+                    generation: Some(1),
+                },
+                payload: RemoteControlRequestPayload::None,
+            })
+            .await
+            .expect("inspect remote viewer attach admission");
+
+        assert_eq!(response.outcome, RemoteControlResponseOutcome::Admitted);
+        assert_eq!(
+            response.boundary,
+            Some(RemoteControlBoundarySummary::OwnershipConflict {
+                task_id,
+                generation: 1,
+            })
+        );
+        assert_eq!(response.message, None);
     }
 
     #[tokio::test]
