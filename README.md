@@ -360,6 +360,20 @@ cargo run -p xagents-cli -- deny <session-id> <call-id> --request-id <request-id
 
 `approve` / `deny` 仍然要求显式 profile，因为 runtime 会继续复用这份 profile 做 tool allowlist / permission policy 校验，而不是绕过现有执行边界。CLI 本身仍然保持 thin adapter：它只是把 `<session-id> + <call-id> + optional request-id` 包成 runtime command selector，再交给既有 command family / dispatch 路径。
 
+如果只是想读取已经稳定的 Phase 37 transport-neutral manager view，而不是继续发控制命令，可以直接打印某个 session 的 remote control snapshot：
+
+```bash
+cargo run -p xagents-cli -- remote-snapshot <session-id>
+```
+
+这条命令是只读的。它直接消费 runtime 的 `inspect_remote_control_session_snapshot(...)`，输出 pretty JSON，其中会包含：
+
+- 当前 session 的 remote-control boundary summary
+- 当前 session 上的 control request summary（如果有）
+- 已登记的 remote request lifecycle records
+
+它不会创建新的 remote request，也不会暴露 runtime-only handle。
+
 把 schema bundle 以 pretty JSON 打印到 stdout：
 
 ```bash

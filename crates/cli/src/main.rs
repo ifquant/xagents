@@ -80,6 +80,8 @@ enum Commands {
         #[arg(long, default_value = "coding-default")]
         profile: String,
     },
+    /// Print the transport-neutral remote control session snapshot as pretty JSON.
+    RemoteSnapshot { session_id: String },
     /// List trace summaries for a session, or print one trace detail when TRACE_ID is present.
     #[command(
         after_help = "Modes:\n  xagents-cli trace <session-id>             List/query trace summaries.\n  xagents-cli trace <session-id> <trace-id>  Print one trace detail.\n\nTRACE_ID detail mode rejects query filters, grouping, sorting, pagination, and time-window options."
@@ -553,6 +555,13 @@ async fn main() -> Result<()> {
                 println!("{line}");
             }
         }
+        Commands::RemoteSnapshot { session_id } => {
+            let runtime = build_runtime(&cli.state_dir)?;
+            println!(
+                "{}",
+                remote_snapshot_command_output(&runtime, SessionId(session_id)).await?
+            );
+        }
         Commands::Trace {
             session_id,
             trace_id,
@@ -915,6 +924,22 @@ fn schema_bundle_pretty_json(bundle: &SchemaBundle) -> Result<String> {
 fn schema_command_output() -> Result<String> {
     let bundle = export_schema_bundle();
     schema_bundle_pretty_json(&bundle)
+}
+
+fn remote_control_session_snapshot_pretty_json(
+    snapshot: &xagents_core::RemoteControlSessionSnapshot,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(snapshot)?)
+}
+
+async fn remote_snapshot_command_output(
+    runtime: &AgentRuntime,
+    session_id: SessionId,
+) -> Result<String> {
+    let snapshot = runtime
+        .inspect_remote_control_session_snapshot(&session_id)
+        .await?;
+    remote_control_session_snapshot_pretty_json(&snapshot)
 }
 
 fn session_handle_lines(
@@ -1861,8 +1886,8 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use xagents_core::{
-        ExecutionEvent, ResumeConfirmationPattern, RuntimeCommandId, SessionCompaction,
-        SessionSnapshot, TaskId,
+        ExecutionEvent, RemoteControlBoundarySummary, RemoteControlSessionSnapshot,
+        ResumeConfirmationPattern, RuntimeCommandId, SessionCompaction, SessionSnapshot, TaskId,
     };
     use xagents_protocol::SCHEMA_BUNDLE_CONTRACT;
     use xagents_session::PlanningTraceAggregateStats;
@@ -2147,8 +2172,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remote_control_session_snapshot_pretty_json_output_is_stable_json_object() {
+        let output = remote_control_session_snapshot_pretty_json(
+            &xagents_core::RemoteControlSessionSnapshot {
+                session_id: SessionId("session-1".to_string()),
+                boundary: Some(xagents_core::RemoteControlBoundarySummary::Missing),
+                control_request: None,
+                requests: Vec::new(),
+            },
+        )
+        .expect("snapshot json");
+
+        let parsed = parse_remote_control_session_snapshot_output(&output);
+        assert_eq!(parsed.session_id, SessionId("session-1".to_string()));
+        assert_eq!(
+            parsed.boundary,
+            Some(xagents_core::RemoteControlBoundarySummary::Missing)
+        );
+        assert!(parsed.control_request.is_none());
+        assert!(parsed.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_snapshot_command_output_uses_runtime_snapshot_contract() {
+        let state_dir = unique_test_state_dir("remote-snapshot");
+        let runtime = build_runtime(&state_dir).expect("runtime");
+        let session_id = SessionId("session-1".to_string());
+
+        let output = remote_snapshot_command_output(&runtime, session_id.clone())
+            .await
+            .expect("remote snapshot output");
+        let parsed = parse_remote_control_session_snapshot_output(&output);
+
+        assert_eq!(parsed.session_id, session_id);
+        assert_eq!(parsed.boundary, Some(RemoteControlBoundarySummary::Missing));
+        assert!(parsed.control_request.is_none());
+        assert!(parsed.requests.is_empty());
+
+        std::fs::remove_dir_all(state_dir).ok();
+    }
+
     fn parse_schema_bundle_output(output: &str) -> SchemaBundle {
         serde_json::from_str(output).expect("valid schema bundle json")
+    }
+
+    fn parse_remote_control_session_snapshot_output(
+        output: &str,
+    ) -> xagents_core::RemoteControlSessionSnapshot {
+        serde_json::from_str(output).expect("valid remote control session snapshot json")
     }
 
     fn schema_bundle_output_keys(output: &str) -> Vec<String> {
@@ -2157,6 +2229,19 @@ mod tests {
         let mut keys: Vec<_> = object.keys().cloned().collect();
         keys.sort_unstable();
         keys
+    }
+
+    fn unique_test_state_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xagents-cli-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp state dir");
+        dir
     }
 
     #[test]
@@ -2779,6 +2864,16 @@ mod tests {
         assert!(help.contains("approve"));
         assert!(help.contains("deny"));
         assert!(help.contains("pending tool call"));
+    }
+
+    #[test]
+    fn cli_help_describes_remote_snapshot_command() {
+        let mut help = Vec::new();
+        Cli::command().write_long_help(&mut help).unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        assert!(help.contains("remote-snapshot"));
+        assert!(help.contains("transport-neutral remote control session snapshot"));
     }
 
     #[test]
