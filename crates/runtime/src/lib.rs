@@ -31,14 +31,15 @@ use xagents_core::{
     RemoteControlRequestEnvelope, RemoteControlRequestId, RemoteControlRequestKind,
     RemoteControlRequestLifecycleState, RemoteControlRequestPayload, RemoteControlRequestRecord,
     RemoteControlResponseEnvelope, RemoteControlResponseOutcome, RemoteControlSessionSnapshot,
-    RemoteControlTarget, ResumeConfirmationPattern, ResumeConfirmationSource,
-    ResumeConfirmationSourceHistoryEntry, ResumeProvenance, ResumeProvenanceHistoryEntry,
-    ResumeStopReason, ResumedAppendState, ReviewObservation, RuntimeCommand, RuntimeCommandId,
-    RuntimeCommandKind, RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult,
-    RuntimeCommandScope, SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot,
-    StatusAnswerSource, TaskId, TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus,
-    TimeoutObservation, ToolCall, ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation,
-    ToolResult, TurnStopDriver, WorkerSpawnStrategy,
+    RemoteControlTarget, RemoteManagerAttachAdmissionView, RemoteManagerSessionView,
+    ResumeConfirmationPattern, ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry,
+    ResumeProvenance, ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState,
+    ReviewObservation, RuntimeCommand, RuntimeCommandId, RuntimeCommandKind,
+    RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope,
+    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId,
+    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
+    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, TurnStopDriver,
+    WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -8855,6 +8856,24 @@ impl AgentRuntime {
         })
     }
 
+    pub async fn inspect_remote_manager_session_view(
+        &self,
+        session_id: &SessionId,
+        actor_role: RemoteControlActorRole,
+    ) -> Result<RemoteManagerSessionView> {
+        let snapshot = self
+            .inspect_remote_control_session_snapshot(session_id)
+            .await?;
+        let attach_admission = self
+            .inspect_remote_manager_attach_admission(session_id, &actor_role)
+            .await?;
+        Ok(RemoteManagerSessionView {
+            actor_role,
+            snapshot,
+            attach_admission,
+        })
+    }
+
     pub async fn inspect_session_control_action_availability(
         &self,
         session_id: &SessionId,
@@ -11270,6 +11289,52 @@ impl AgentRuntime {
         }
     }
 
+    async fn inspect_remote_manager_attach_admission(
+        &self,
+        session_id: &SessionId,
+        actor_role: &RemoteControlActorRole,
+    ) -> Result<RemoteManagerAttachAdmissionView> {
+        match actor_role {
+            RemoteControlActorRole::Viewer => {
+                let boundary = self.remote_control_boundary_for_session(session_id).await?;
+                Ok(RemoteManagerAttachAdmissionView {
+                    actor_role: actor_role.clone(),
+                    outcome: if matches!(boundary, Some(RemoteControlBoundarySummary::Missing)) {
+                        RemoteControlResponseOutcome::Blocked
+                    } else {
+                        RemoteControlResponseOutcome::Admitted
+                    },
+                    boundary,
+                    message: None,
+                })
+            }
+            RemoteControlActorRole::Controller | RemoteControlActorRole::ReconnectingController => {
+                let inspection = self
+                    .inspect_session_control_action_availability(session_id)
+                    .await?;
+                Ok(RemoteManagerAttachAdmissionView {
+                    actor_role: actor_role.clone(),
+                    outcome: if matches!(
+                        inspection.attach_reconnect,
+                        ClaimAwareReconnectAdmissionInspection::Attachable(_)
+                    ) {
+                        RemoteControlResponseOutcome::Admitted
+                    } else {
+                        RemoteControlResponseOutcome::Blocked
+                    },
+                    boundary: Some(
+                        Self::remote_control_boundary_from_claim_aware_reconnect_admission(
+                            &inspection.attach_reconnect,
+                        ),
+                    ),
+                    message: Self::remote_control_message_from_claim_aware_admission(
+                        &inspection.attach_reconnect,
+                    ),
+                })
+            }
+        }
+    }
+
     fn remote_control_message_from_pending_availability(
         availability: &PendingToolApprovalActionAvailability,
     ) -> Option<String> {
@@ -12484,7 +12549,7 @@ mod tests {
         RemoteControlRequestEnvelope, RemoteControlRequestId, RemoteControlRequestKind,
         RemoteControlRequestLifecycleState, RemoteControlRequestPayload,
         RemoteControlRequestRecord, RemoteControlResponseOutcome, RemoteControlTarget,
-        ResumedAppendState, ToolPermissionLevel, ToolSpec,
+        RemoteManagerAttachAdmissionView, ResumedAppendState, ToolPermissionLevel, ToolSpec,
     };
     use xagents_session::FileSessionStore;
     use xagents_tools::{BasicToolExecutor, ToolOutputStream};
@@ -25201,6 +25266,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspect_remote_manager_session_view_projects_controller_attachable_admission() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let view = runtime
+            .inspect_remote_manager_session_view(&session_id, RemoteControlActorRole::Controller)
+            .await
+            .expect("inspect remote manager session view");
+
+        assert_eq!(view.actor_role, RemoteControlActorRole::Controller);
+        assert_eq!(view.snapshot.session_id, session_id);
+        assert_eq!(
+            view.attach_admission,
+            RemoteManagerAttachAdmissionView {
+                actor_role: RemoteControlActorRole::Controller,
+                outcome: RemoteControlResponseOutcome::Admitted,
+                boundary: Some(RemoteControlBoundarySummary::Attachable {
+                    task_id,
+                    generation: 1,
+                }),
+                message: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_manager_session_view_projects_reconnecting_controller_and_viewer_boundaries()
+     {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+        let attached = runtime
+            .attach_reconnect_session(&session_id)
+            .await
+            .expect("attach reconnect");
+        let AttachReconnectAttemptResult::Attached(_handle) = attached else {
+            panic!("expected attached reconnect handle");
+        };
+
+        let reconnecting = runtime
+            .inspect_remote_manager_session_view(
+                &session_id,
+                RemoteControlActorRole::ReconnectingController,
+            )
+            .await
+            .expect("inspect reconnecting controller manager view");
+        assert_eq!(
+            reconnecting.attach_admission,
+            RemoteManagerAttachAdmissionView {
+                actor_role: RemoteControlActorRole::ReconnectingController,
+                outcome: RemoteControlResponseOutcome::Blocked,
+                boundary: Some(RemoteControlBoundarySummary::OwnershipConflict {
+                    task_id: task_id.clone(),
+                    generation: 1,
+                }),
+                message: Some("controller ownership conflict".to_string()),
+            }
+        );
+
+        let viewer = runtime
+            .inspect_remote_manager_session_view(&session_id, RemoteControlActorRole::Viewer)
+            .await
+            .expect("inspect viewer manager view");
+        assert_eq!(
+            viewer.attach_admission,
+            RemoteManagerAttachAdmissionView {
+                actor_role: RemoteControlActorRole::Viewer,
+                outcome: RemoteControlResponseOutcome::Admitted,
+                boundary: Some(RemoteControlBoundarySummary::Attachable {
+                    task_id,
+                    generation: 1,
+                }),
+                message: None,
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_remote_control_session_snapshot_includes_admitted_attach_viewer_without_attach_payload_and_sorts_requests()
      {
         let dir = tempdir().expect("tempdir");
@@ -25367,6 +25515,69 @@ mod tests {
                 live_generation: None,
                 final_output: Some("session cancelled: persist snapshot request".to_string()),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn inspect_remote_manager_session_view_carries_persisted_requests_after_restart() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-view-restart-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "persist manager view".to_string(),
+            },
+        };
+        runtime
+            .forward_remote_control_request(&request)
+            .await
+            .expect("forward remote request before restart");
+
+        let fresh_runtime = runtime_for(&dir);
+        let view = fresh_runtime
+            .inspect_remote_manager_session_view(&session_id, RemoteControlActorRole::Viewer)
+            .await
+            .expect("inspect manager session view after restart");
+
+        assert_eq!(view.actor_role, RemoteControlActorRole::Viewer);
+        assert_eq!(view.snapshot.session_id, session_id);
+        assert_eq!(view.snapshot.requests.len(), 1);
+        assert_eq!(view.snapshot.requests[0].request_id, request.request_id);
+        assert_eq!(
+            view.snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+        assert_eq!(
+            view.snapshot.boundary,
+            Some(RemoteControlBoundarySummary::Cancelled {
+                task_id: task_id.clone(),
+                live_generation: None,
+                final_output: Some("session cancelled: persist manager view".to_string()),
+            })
+        );
+        assert_eq!(
+            view.attach_admission,
+            RemoteManagerAttachAdmissionView {
+                actor_role: RemoteControlActorRole::Viewer,
+                outcome: RemoteControlResponseOutcome::Admitted,
+                boundary: Some(RemoteControlBoundarySummary::Cancelled {
+                    task_id,
+                    live_generation: None,
+                    final_output: Some("session cancelled: persist manager view".to_string()),
+                }),
+                message: None,
+            }
         );
     }
 

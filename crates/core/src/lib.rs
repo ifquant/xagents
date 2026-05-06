@@ -732,6 +732,23 @@ pub struct RemoteControlSessionSnapshot {
     pub requests: Vec<RemoteControlRequestRecord>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteManagerAttachAdmissionView {
+    pub actor_role: RemoteControlActorRole,
+    pub outcome: RemoteControlResponseOutcome,
+    #[serde(default)]
+    pub boundary: Option<RemoteControlBoundarySummary>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteManagerSessionView {
+    pub actor_role: RemoteControlActorRole,
+    pub snapshot: RemoteControlSessionSnapshot,
+    pub attach_admission: RemoteManagerAttachAdmissionView,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionSnapshotRemoteControlRequestsKey {
     session_id: SessionId,
@@ -3543,6 +3560,46 @@ mod tests {
         let decoded: RemoteControlCancelEnvelope =
             serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, envelope);
+    }
+
+    #[test]
+    fn remote_manager_session_view_round_trips_without_runtime_handle_fields() {
+        let view = RemoteManagerSessionView {
+            actor_role: RemoteControlActorRole::Viewer,
+            snapshot: RemoteControlSessionSnapshot {
+                session_id: SessionId("session-manager".to_string()),
+                boundary: Some(RemoteControlBoundarySummary::CurrentOwner {
+                    task_id: TaskId("task-manager".to_string()),
+                    generation: 3,
+                    claim_id: 7,
+                }),
+                control_request: None,
+                requests: vec![],
+            },
+            attach_admission: RemoteManagerAttachAdmissionView {
+                actor_role: RemoteControlActorRole::Viewer,
+                outcome: RemoteControlResponseOutcome::Admitted,
+                boundary: Some(RemoteControlBoundarySummary::CurrentOwner {
+                    task_id: TaskId("task-manager".to_string()),
+                    generation: 3,
+                    claim_id: 7,
+                }),
+                message: None,
+            },
+        };
+
+        let json = serde_json::to_value(&view).expect("serialize");
+        let decoded: RemoteManagerSessionView =
+            serde_json::from_value(json.clone()).expect("deserialize");
+
+        assert_eq!(decoded, view);
+        assert!(json.get("attach_payload").is_none());
+        assert!(json.get("lease").is_none());
+        assert!(
+            json.get("attach_admission")
+                .and_then(serde_json::Value::as_object)
+                .is_some()
+        );
     }
 
     #[test]
