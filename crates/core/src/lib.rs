@@ -749,6 +749,20 @@ pub struct RemoteManagerSessionView {
     pub attach_admission: RemoteManagerAttachAdmissionView,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteManagerRequestResult {
+    pub response: RemoteControlResponseEnvelope,
+    pub request_record: RemoteControlRequestRecord,
+    pub view: RemoteManagerSessionView,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteManagerCancelResult {
+    #[serde(default)]
+    pub cancelled_record: Option<RemoteControlRequestRecord>,
+    pub view: RemoteManagerSessionView,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionSnapshotRemoteControlRequestsKey {
     session_id: SessionId,
@@ -3600,6 +3614,132 @@ mod tests {
                 .and_then(serde_json::Value::as_object)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn remote_manager_request_result_round_trips() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-request".to_string()),
+            session_id: SessionId("session-manager-request".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: SessionId("session-manager-request".to_string()),
+                generation: Some(4),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "manager request".to_string(),
+            },
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Completed,
+            boundary: Some(RemoteControlBoundarySummary::Cancelled {
+                task_id: TaskId("task-manager-request".to_string()),
+                live_generation: None,
+                final_output: Some("session cancelled: manager request".to_string()),
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: None,
+            message: None,
+        };
+        let request_record = RemoteControlRequestRecord::from_response(&request, &response);
+        let result = RemoteManagerRequestResult {
+            response,
+            request_record,
+            view: RemoteManagerSessionView {
+                actor_role: RemoteControlActorRole::Controller,
+                snapshot: RemoteControlSessionSnapshot {
+                    session_id: request.session_id.clone(),
+                    boundary: Some(RemoteControlBoundarySummary::Cancelled {
+                        task_id: TaskId("task-manager-request".to_string()),
+                        live_generation: None,
+                        final_output: Some("session cancelled: manager request".to_string()),
+                    }),
+                    control_request: None,
+                    requests: vec![],
+                },
+                attach_admission: RemoteManagerAttachAdmissionView {
+                    actor_role: RemoteControlActorRole::Controller,
+                    outcome: RemoteControlResponseOutcome::Blocked,
+                    boundary: Some(RemoteControlBoundarySummary::Cancelled {
+                        task_id: TaskId("task-manager-request".to_string()),
+                        live_generation: None,
+                        final_output: Some("session cancelled: manager request".to_string()),
+                    }),
+                    message: Some("session is cancelled".to_string()),
+                },
+            },
+        };
+
+        let json = serde_json::to_string(&result).expect("serialize");
+        let decoded: RemoteManagerRequestResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn remote_manager_cancel_result_round_trips() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-cancelled".to_string()),
+            session_id: SessionId("session-manager-cancel".to_string()),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: SessionId("session-manager-cancel".to_string()),
+                generation: Some(4),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Admitted,
+            boundary: Some(RemoteControlBoundarySummary::Attachable {
+                task_id: TaskId("task-manager-cancel".to_string()),
+                generation: 4,
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: None,
+            message: None,
+        };
+        let cancelled_record = RemoteControlRequestRecord::from_response(&request, &response)
+            .apply_cancel(&RemoteControlCancelEnvelope {
+                request_id: RemoteControlRequestId("remote-manager-cancel-marker".to_string()),
+                cancelled_request_id: request.request_id.clone(),
+                reason: "viewer disconnected".to_string(),
+            })
+            .expect("cancel should apply");
+        let result = RemoteManagerCancelResult {
+            cancelled_record: Some(cancelled_record),
+            view: RemoteManagerSessionView {
+                actor_role: RemoteControlActorRole::Viewer,
+                snapshot: RemoteControlSessionSnapshot {
+                    session_id: request.session_id.clone(),
+                    boundary: Some(RemoteControlBoundarySummary::Attachable {
+                        task_id: TaskId("task-manager-cancel".to_string()),
+                        generation: 4,
+                    }),
+                    control_request: None,
+                    requests: vec![],
+                },
+                attach_admission: RemoteManagerAttachAdmissionView {
+                    actor_role: RemoteControlActorRole::Viewer,
+                    outcome: RemoteControlResponseOutcome::Admitted,
+                    boundary: Some(RemoteControlBoundarySummary::Attachable {
+                        task_id: TaskId("task-manager-cancel".to_string()),
+                        generation: 4,
+                    }),
+                    message: None,
+                },
+            },
+        };
+
+        let json = serde_json::to_string(&result).expect("serialize");
+        let decoded: RemoteManagerCancelResult = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, result);
     }
 
     #[test]

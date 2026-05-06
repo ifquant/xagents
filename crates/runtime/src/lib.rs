@@ -31,15 +31,15 @@ use xagents_core::{
     RemoteControlRequestEnvelope, RemoteControlRequestId, RemoteControlRequestKind,
     RemoteControlRequestLifecycleState, RemoteControlRequestPayload, RemoteControlRequestRecord,
     RemoteControlResponseEnvelope, RemoteControlResponseOutcome, RemoteControlSessionSnapshot,
-    RemoteControlTarget, RemoteManagerAttachAdmissionView, RemoteManagerSessionView,
-    ResumeConfirmationPattern, ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry,
-    ResumeProvenance, ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState,
-    ReviewObservation, RuntimeCommand, RuntimeCommandId, RuntimeCommandKind,
-    RuntimeCommandMetadata, RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope,
-    SessionCompaction, SessionId, SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId,
-    TaskQueue, TaskStep, TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall,
-    ToolCallId, ToolError, ToolErrorKind, ToolFailureObservation, ToolResult, TurnStopDriver,
-    WorkerSpawnStrategy,
+    RemoteControlTarget, RemoteManagerAttachAdmissionView, RemoteManagerCancelResult,
+    RemoteManagerRequestResult, RemoteManagerSessionView, ResumeConfirmationPattern,
+    ResumeConfirmationSource, ResumeConfirmationSourceHistoryEntry, ResumeProvenance,
+    ResumeProvenanceHistoryEntry, ResumeStopReason, ResumedAppendState, ReviewObservation,
+    RuntimeCommand, RuntimeCommandId, RuntimeCommandKind, RuntimeCommandMetadata,
+    RuntimeCommandOutput, RuntimeCommandResult, RuntimeCommandScope, SessionCompaction, SessionId,
+    SessionMemoryPacket, SessionSnapshot, StatusAnswerSource, TaskId, TaskQueue, TaskStep,
+    TaskStepId, TaskStepKind, TaskStepStatus, TimeoutObservation, ToolCall, ToolCallId, ToolError,
+    ToolErrorKind, ToolFailureObservation, ToolResult, TurnStopDriver, WorkerSpawnStrategy,
 };
 use xagents_session::{ResumedContext, SessionRecord, SessionStore};
 use xagents_tools::{
@@ -8855,6 +8855,54 @@ impl AgentRuntime {
             actor_role,
             snapshot,
             attach_admission,
+        })
+    }
+
+    pub async fn open_remote_manager_bridge(
+        &self,
+        session_id: &SessionId,
+        actor_role: RemoteControlActorRole,
+    ) -> Result<RemoteManagerSessionView> {
+        self.inspect_remote_manager_session_view(session_id, actor_role)
+            .await
+    }
+
+    pub async fn apply_remote_manager_request(
+        &self,
+        request: &RemoteControlRequestEnvelope,
+    ) -> Result<RemoteManagerRequestResult> {
+        let response = self.forward_remote_control_request(request).await?;
+        let request_record = self
+            .inspect_registered_remote_control_request(&request.request_id)
+            .context("remote manager request record missing after forwarding")?;
+        let view = self
+            .open_remote_manager_bridge(&request.session_id, request.actor_role.clone())
+            .await?;
+        Ok(RemoteManagerRequestResult {
+            response,
+            request_record,
+            view,
+        })
+    }
+
+    pub async fn apply_remote_manager_cancel(
+        &self,
+        session_id: &SessionId,
+        actor_role: RemoteControlActorRole,
+        cancel: &RemoteControlCancelEnvelope,
+    ) -> Result<RemoteManagerCancelResult> {
+        let cancelled_record = self.apply_remote_control_cancel(cancel)?;
+        if let Some(record) = cancelled_record.as_ref() {
+            if &record.session_id != session_id {
+                bail!("remote manager cancel session_id does not match cancelled request record");
+            }
+        }
+        let view = self
+            .open_remote_manager_bridge(session_id, actor_role)
+            .await?;
+        Ok(RemoteManagerCancelResult {
+            cancelled_record,
+            view,
         })
     }
 
@@ -25652,6 +25700,217 @@ mod tests {
                     task_id,
                     live_generation: None,
                     final_output: Some("session cancelled: persist manager view".to_string()),
+                }),
+                message: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn open_remote_manager_bridge_returns_current_view() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let view = runtime
+            .open_remote_manager_bridge(&session_id, RemoteControlActorRole::Controller)
+            .await
+            .expect("open remote manager bridge");
+        let expected = runtime
+            .inspect_remote_manager_session_view(&session_id, RemoteControlActorRole::Controller)
+            .await
+            .expect("inspect remote manager session view");
+
+        assert_eq!(view, expected);
+    }
+
+    #[tokio::test]
+    async fn apply_remote_manager_request_returns_response_record_and_refreshed_view() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-shell-request-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "manager bridge request".to_string(),
+            },
+        };
+
+        let result = runtime
+            .apply_remote_manager_request(&request)
+            .await
+            .expect("apply remote manager request");
+
+        assert_eq!(
+            result.response.outcome,
+            RemoteControlResponseOutcome::Completed
+        );
+        assert_eq!(result.request_record.request_id, request.request_id);
+        assert_eq!(
+            result.request_record.state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+        assert_eq!(result.view.actor_role, RemoteControlActorRole::Controller);
+        assert_eq!(result.view.snapshot.session_id, session_id);
+        assert_eq!(result.view.snapshot.requests.len(), 1);
+        assert_eq!(
+            result.view.snapshot.requests[0].request_id,
+            request.request_id
+        );
+        assert_eq!(
+            result.view.snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+        assert_eq!(result.view.snapshot.requests[0], result.request_record);
+        assert_eq!(result.view.snapshot.boundary, result.response.boundary);
+        assert_eq!(
+            result.view.attach_admission.boundary,
+            result.view.snapshot.boundary
+        );
+        assert_eq!(
+            result.view.attach_admission.outcome,
+            RemoteControlResponseOutcome::Blocked
+        );
+        assert_eq!(
+            result.view.attach_admission.message.as_deref(),
+            Some("session is cancelled")
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_remote_manager_cancel_returns_cancelled_record_and_refreshed_view() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-shell-cancel-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register remote control request");
+
+        let result = runtime
+            .apply_remote_manager_cancel(
+                &session_id,
+                RemoteControlActorRole::Viewer,
+                &RemoteControlCancelEnvelope {
+                    request_id: RemoteControlRequestId(
+                        "remote-manager-shell-cancel-marker-1".to_string(),
+                    ),
+                    cancelled_request_id: request.request_id.clone(),
+                    reason: "viewer bridge disconnect".to_string(),
+                },
+            )
+            .await
+            .expect("apply remote manager cancel");
+
+        let cancelled = result.cancelled_record.expect("cancelled record");
+        assert_eq!(cancelled.request_id, request.request_id);
+        assert_eq!(
+            cancelled.state,
+            RemoteControlRequestLifecycleState::Cancelled
+        );
+        assert_eq!(
+            cancelled.cancel_reason.as_deref(),
+            Some("viewer bridge disconnect")
+        );
+        assert_eq!(result.view.actor_role, RemoteControlActorRole::Viewer);
+        assert_eq!(result.view.snapshot.session_id, session_id);
+        assert_eq!(result.view.snapshot.requests.len(), 1);
+        assert_eq!(result.view.snapshot.requests[0], cancelled);
+        assert_eq!(
+            result.view.attach_admission.boundary,
+            result.view.snapshot.boundary
+        );
+        assert_eq!(
+            result.view.attach_admission.outcome,
+            RemoteControlResponseOutcome::Admitted
+        );
+    }
+
+    #[tokio::test]
+    async fn open_remote_manager_bridge_carries_persisted_requests_after_restart() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-shell-restart-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "persist manager bridge shell".to_string(),
+            },
+        };
+        runtime
+            .apply_remote_manager_request(&request)
+            .await
+            .expect("apply remote manager request before restart");
+
+        let fresh_runtime = runtime_for(&dir);
+        let view = fresh_runtime
+            .open_remote_manager_bridge(&session_id, RemoteControlActorRole::Viewer)
+            .await
+            .expect("open remote manager bridge after restart");
+
+        assert_eq!(view.actor_role, RemoteControlActorRole::Viewer);
+        assert_eq!(view.snapshot.session_id, session_id);
+        assert_eq!(view.snapshot.requests.len(), 1);
+        assert_eq!(view.snapshot.requests[0].request_id, request.request_id);
+        assert_eq!(
+            view.snapshot.requests[0].state,
+            RemoteControlRequestLifecycleState::Completed
+        );
+        assert_eq!(
+            view.snapshot.boundary,
+            Some(RemoteControlBoundarySummary::Cancelled {
+                task_id: task_id.clone(),
+                live_generation: None,
+                final_output: Some("session cancelled: persist manager bridge shell".to_string()),
+            })
+        );
+        assert_eq!(
+            view.attach_admission,
+            RemoteManagerAttachAdmissionView {
+                actor_role: RemoteControlActorRole::Viewer,
+                outcome: RemoteControlResponseOutcome::Admitted,
+                boundary: Some(RemoteControlBoundarySummary::Cancelled {
+                    task_id,
+                    live_generation: None,
+                    final_output: Some(
+                        "session cancelled: persist manager bridge shell".to_string()
+                    ),
                 }),
                 message: None,
             }

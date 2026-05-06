@@ -797,7 +797,8 @@ cargo fmt --check
 - [x] 补 focused tests，锁住 snapshot round-trip、fresh-runtime snapshot fallback、以及 resumed-snapshot request lookup fallback。
 - [x] 补中文教程并提交，明确这一步是 “durable manager state foundation”，不是 websocket/bridge/live attach 承诺。
 - [x] 在 websocket / bridge 之前，先补一个 transport-neutral 的 manager-side session view。当前 `xagents-core` 已新增 `RemoteManagerSessionView + RemoteManagerAttachAdmissionView`，runtime 也已补 `inspect_remote_manager_session_view(session_id, actor_role)`，把 `RemoteControlSessionSnapshot` 与 actor-role-specific attach admission 投影收成同一条稳定读面，供后续 websocket/bridge 直接消费，而不泄露 runtime-only handle。
-- [ ] 在这条 manager-side session view 稳定后，再继续 websocket / bridge transport、cross-process live forwarding、或 richer remote manager attach 语义。
+- [x] 在这条 manager-side session view 之上，先补一个 transport-neutral 的 manager-side bridge shell，避免 future websocket/bridge 自己手拼 “open view + forward request + apply cancel + refresh view”。当前 `xagents-core` 已新增 `RemoteManagerRequestResult + RemoteManagerCancelResult`，runtime 也已补 `open_remote_manager_bridge(...)`、`apply_remote_manager_request(...)`、`apply_remote_manager_cancel(...)` 三个薄 wrapper；它们只复用既有 `inspect_remote_manager_session_view(...)`、`forward_remote_control_request(...)`、`apply_remote_control_cancel(...)` 与 persisted request state，不引入新 transport/store/protocol。
+- [ ] 在这条 manager-side bridge shell 稳定后，再继续 websocket / bridge transport、cross-process live forwarding、或 richer remote manager attach 语义。
 - [ ] 若后续要做真正的 cross-process request lookup / live attach，再决定是否需要 session index、manager daemon 或 transport ownership recovery；本 phase 不提前承诺。
 
 完成标准：
