@@ -763,6 +763,27 @@ pub struct RemoteManagerCancelResult {
     pub view: RemoteManagerSessionView,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteManagerBridgeInboundMessage {
+    Open {
+        session_id: SessionId,
+        actor_role: RemoteControlActorRole,
+    },
+    Request(RemoteControlRequestEnvelope),
+    Cancel {
+        session_id: SessionId,
+        actor_role: RemoteControlActorRole,
+        cancel: RemoteControlCancelEnvelope,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum RemoteManagerBridgeOutboundMessage {
+    Opened(RemoteManagerSessionView),
+    RequestResult(RemoteManagerRequestResult),
+    CancelResult(RemoteManagerCancelResult),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionSnapshotRemoteControlRequestsKey {
     session_id: SessionId,
@@ -3740,6 +3761,106 @@ mod tests {
         let json = serde_json::to_string(&result).expect("serialize");
         let decoded: RemoteManagerCancelResult = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn remote_manager_bridge_messages_round_trip() {
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-message-request".to_string()),
+            session_id: SessionId("session-manager-message".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: SessionId("session-manager-message".to_string()),
+                generation: Some(9),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "message bridge request".to_string(),
+            },
+        };
+        let cancel = RemoteControlCancelEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-message-cancel".to_string()),
+            cancelled_request_id: request.request_id.clone(),
+            reason: "bridge dropped".to_string(),
+        };
+
+        let open = RemoteManagerBridgeInboundMessage::Open {
+            session_id: request.session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+        };
+        let forwarded = RemoteManagerBridgeInboundMessage::Request(request.clone());
+        let cancelled = RemoteManagerBridgeInboundMessage::Cancel {
+            session_id: request.session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            cancel: cancel.clone(),
+        };
+
+        for message in [open, forwarded, cancelled] {
+            let json = serde_json::to_string(&message).expect("serialize inbound");
+            let decoded: RemoteManagerBridgeInboundMessage =
+                serde_json::from_str(&json).expect("deserialize inbound");
+            assert_eq!(decoded, message);
+        }
+
+        let opened_view = RemoteManagerSessionView {
+            actor_role: RemoteControlActorRole::Viewer,
+            snapshot: RemoteControlSessionSnapshot {
+                session_id: request.session_id.clone(),
+                boundary: Some(RemoteControlBoundarySummary::Attachable {
+                    task_id: TaskId("task-manager-message".to_string()),
+                    generation: 9,
+                }),
+                control_request: None,
+                requests: vec![],
+            },
+            attach_admission: RemoteManagerAttachAdmissionView {
+                actor_role: RemoteControlActorRole::Viewer,
+                outcome: RemoteControlResponseOutcome::Admitted,
+                boundary: Some(RemoteControlBoundarySummary::Attachable {
+                    task_id: TaskId("task-manager-message".to_string()),
+                    generation: 9,
+                }),
+                message: None,
+            },
+        };
+        let response = RemoteControlResponseEnvelope {
+            request_id: request.request_id.clone(),
+            session_id: request.session_id.clone(),
+            outcome: RemoteControlResponseOutcome::Completed,
+            boundary: Some(RemoteControlBoundarySummary::Cancelled {
+                task_id: TaskId("task-manager-message".to_string()),
+                live_generation: None,
+                final_output: Some("session cancelled: message bridge request".to_string()),
+            }),
+            control_request: None,
+            resolution_summary: None,
+            attach_payload: None,
+            message: None,
+        };
+        let request_record = RemoteControlRequestRecord::from_response(&request, &response);
+        let cancel_record = request_record
+            .apply_cancel(&cancel)
+            .expect("cancel should apply to request result");
+
+        let outbound_messages = [
+            RemoteManagerBridgeOutboundMessage::Opened(opened_view.clone()),
+            RemoteManagerBridgeOutboundMessage::RequestResult(RemoteManagerRequestResult {
+                response,
+                request_record,
+                view: opened_view.clone(),
+            }),
+            RemoteManagerBridgeOutboundMessage::CancelResult(RemoteManagerCancelResult {
+                cancelled_record: Some(cancel_record),
+                view: opened_view,
+            }),
+        ];
+
+        for message in outbound_messages {
+            let json = serde_json::to_string(&message).expect("serialize outbound");
+            let decoded: RemoteManagerBridgeOutboundMessage =
+                serde_json::from_str(&json).expect("deserialize outbound");
+            assert_eq!(decoded, message);
+        }
     }
 
     #[test]
