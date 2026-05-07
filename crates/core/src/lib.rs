@@ -769,7 +769,11 @@ pub enum RemoteManagerBridgeInboundMessage {
         session_id: SessionId,
         actor_role: RemoteControlActorRole,
     },
-    Request(RemoteControlRequestEnvelope),
+    Request {
+        session_id: SessionId,
+        actor_role: RemoteControlActorRole,
+        request: RemoteControlRequestEnvelope,
+    },
     Cancel {
         session_id: SessionId,
         actor_role: RemoteControlActorRole,
@@ -3788,7 +3792,11 @@ mod tests {
             session_id: request.session_id.clone(),
             actor_role: RemoteControlActorRole::Viewer,
         };
-        let forwarded = RemoteManagerBridgeInboundMessage::Request(request.clone());
+        let forwarded = RemoteManagerBridgeInboundMessage::Request {
+            session_id: request.session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            request: request.clone(),
+        };
         let cancelled = RemoteManagerBridgeInboundMessage::Cancel {
             session_id: request.session_id.clone(),
             actor_role: RemoteControlActorRole::Viewer,

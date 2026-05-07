@@ -416,6 +416,43 @@ impl std::fmt::Display for RuntimeCommandDispatchBlockedError {
 
 impl std::error::Error for RuntimeCommandDispatchBlockedError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteManagerCancelScopeErrorKind {
+    SessionMismatch,
+    ActorRoleMismatch,
+}
+
+#[derive(Debug)]
+pub struct RemoteManagerCancelScopeError {
+    pub kind: RemoteManagerCancelScopeErrorKind,
+    pub request_id: RemoteControlRequestId,
+    pub session_id: SessionId,
+    pub manager_actor_role: RemoteControlActorRole,
+    pub request_session_id: SessionId,
+    pub request_actor_role: RemoteControlActorRole,
+}
+
+impl std::fmt::Display for RemoteManagerCancelScopeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            RemoteManagerCancelScopeErrorKind::SessionMismatch => {
+                write!(
+                    f,
+                    "remote manager cancel session_id does not match cancelled request record"
+                )
+            }
+            RemoteManagerCancelScopeErrorKind::ActorRoleMismatch => {
+                write!(
+                    f,
+                    "remote manager actor_role cannot cancel a request owned by another actor_role"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RemoteManagerCancelScopeError {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttachReconnectAttemptResult {
     Attached(AttachedReconnectHandle),
@@ -8895,15 +8932,21 @@ impl AgentRuntime {
         if let Some(record) =
             self.inspect_registered_remote_control_request(&cancel.cancelled_request_id)
         {
-            if &record.session_id != session_id {
-                bail!("remote manager cancel session_id does not match cancelled request record");
-            }
+            Self::validate_remote_manager_cancel_scope(
+                session_id,
+                &actor_role,
+                cancel,
+                &record,
+            )?;
         }
         let cancelled_record = self.apply_remote_control_cancel(cancel)?;
         if let Some(record) = cancelled_record.as_ref() {
-            if &record.session_id != session_id {
-                bail!("remote manager cancel session_id does not match cancelled request record");
-            }
+            Self::validate_remote_manager_cancel_scope(
+                session_id,
+                &actor_role,
+                cancel,
+                record,
+            )?;
         }
         let view = self
             .open_remote_manager_bridge(session_id, actor_role)
@@ -8926,9 +8969,15 @@ impl AgentRuntime {
                 self.open_remote_manager_bridge(session_id, actor_role.clone())
                     .await?,
             )),
-            RemoteManagerBridgeInboundMessage::Request(request) => {
+            RemoteManagerBridgeInboundMessage::Request {
+                session_id,
+                actor_role,
+                request,
+            } => {
+                let scoped_request =
+                    Self::remote_manager_scoped_request(session_id, actor_role, request);
                 Ok(RemoteManagerBridgeOutboundMessage::RequestResult(
-                    self.apply_remote_manager_request(request).await?,
+                    self.apply_remote_manager_request(&scoped_request).await?,
                 ))
             }
             RemoteManagerBridgeInboundMessage::Cancel {
@@ -10755,6 +10804,46 @@ impl AgentRuntime {
                 session_id == &request.session_id
             }
         }
+    }
+
+    fn remote_manager_scoped_request(
+        session_id: &SessionId,
+        actor_role: &RemoteControlActorRole,
+        request: &RemoteControlRequestEnvelope,
+    ) -> RemoteControlRequestEnvelope {
+        let mut scoped = request.clone();
+        scoped.session_id = session_id.clone();
+        scoped.actor_role = actor_role.clone();
+        scoped
+    }
+
+    fn validate_remote_manager_cancel_scope(
+        session_id: &SessionId,
+        actor_role: &RemoteControlActorRole,
+        cancel: &RemoteControlCancelEnvelope,
+        record: &RemoteControlRequestRecord,
+    ) -> Result<()> {
+        if &record.session_id != session_id {
+            return Err(anyhow!(RemoteManagerCancelScopeError {
+                kind: RemoteManagerCancelScopeErrorKind::SessionMismatch,
+                request_id: cancel.cancelled_request_id.clone(),
+                session_id: session_id.clone(),
+                manager_actor_role: actor_role.clone(),
+                request_session_id: record.session_id.clone(),
+                request_actor_role: record.actor_role.clone(),
+            }));
+        }
+        if &record.actor_role != actor_role {
+            return Err(anyhow!(RemoteManagerCancelScopeError {
+                kind: RemoteManagerCancelScopeErrorKind::ActorRoleMismatch,
+                request_id: cancel.cancelled_request_id.clone(),
+                session_id: session_id.clone(),
+                manager_actor_role: actor_role.clone(),
+                request_session_id: record.session_id.clone(),
+                request_actor_role: record.actor_role.clone(),
+            }));
+        }
+        Ok(())
     }
 
     async fn remote_control_boundary_for_session(
@@ -25877,9 +25966,11 @@ mod tests {
         };
 
         let result = runtime
-            .handle_remote_manager_bridge_message(&RemoteManagerBridgeInboundMessage::Request(
-                request.clone(),
-            ))
+            .handle_remote_manager_bridge_message(&RemoteManagerBridgeInboundMessage::Request {
+                session_id: session_id.clone(),
+                actor_role: RemoteControlActorRole::Controller,
+                request: request.clone(),
+            })
             .await
             .expect("handle request bridge message");
 
@@ -25896,6 +25987,62 @@ mod tests {
             routed.request_record.state,
             RemoteControlRequestLifecycleState::Completed
         );
+        assert_eq!(routed.view.snapshot.requests[0], routed.request_record);
+    }
+
+    #[tokio::test]
+    async fn handle_remote_manager_bridge_message_overwrites_forged_request_scope_before_dispatch()
+    {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let forged_envelope = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-message-forged-request-1".to_string()),
+            session_id: SessionId("forged-session".to_string()),
+            actor_role: RemoteControlActorRole::Controller,
+            kind: RemoteControlRequestKind::CancelSession,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::SessionReason {
+                reason: "forged manager bridge request".to_string(),
+            },
+        };
+
+        let result = runtime
+            .handle_remote_manager_bridge_message(&RemoteManagerBridgeInboundMessage::Request {
+                session_id: session_id.clone(),
+                actor_role: RemoteControlActorRole::Viewer,
+                request: forged_envelope.clone(),
+            })
+            .await
+            .expect("handle forged request bridge message");
+
+        let routed = match result {
+            RemoteManagerBridgeOutboundMessage::RequestResult(result) => result,
+            other => panic!("expected request result, got {other:?}"),
+        };
+        assert_eq!(routed.response.session_id, session_id);
+        assert_eq!(routed.response.outcome, RemoteControlResponseOutcome::Rejected);
+        assert_eq!(
+            routed.response.message.as_deref(),
+            Some("viewer role cannot issue mutating control requests")
+        );
+        assert_eq!(routed.request_record.request_id, forged_envelope.request_id);
+        assert_eq!(routed.request_record.session_id, session_id);
+        assert_eq!(
+            routed.request_record.actor_role,
+            RemoteControlActorRole::Viewer
+        );
+        assert_eq!(
+            routed.request_record.state,
+            RemoteControlRequestLifecycleState::Rejected
+        );
+        assert_eq!(routed.view.actor_role, RemoteControlActorRole::Viewer);
         assert_eq!(routed.view.snapshot.requests[0], routed.request_record);
     }
 
@@ -26055,6 +26202,10 @@ mod tests {
             )
             .await
             .expect_err("cross-session cancel should fail");
+        let scoped = error
+            .downcast_ref::<RemoteManagerCancelScopeError>()
+            .expect("typed cancel scope error");
+        assert_eq!(scoped.request_actor_role, RemoteControlActorRole::Viewer);
         assert_eq!(
             error.to_string(),
             "remote manager cancel session_id does not match cancelled request record"
@@ -26076,6 +26227,62 @@ mod tests {
             view.snapshot.requests[0].state,
             RemoteControlRequestLifecycleState::Admitted
         );
+    }
+
+    #[tokio::test]
+    async fn apply_remote_manager_cancel_rejects_cross_actor_request_before_mutation() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = runtime_for(&dir);
+        let session_id = SessionId::new();
+        let task_id = TaskId::new();
+        runtime.register_live_session(&session_id, &task_id);
+
+        let request = RemoteControlRequestEnvelope {
+            request_id: RemoteControlRequestId("remote-manager-shell-cross-actor-1".to_string()),
+            session_id: session_id.clone(),
+            actor_role: RemoteControlActorRole::Viewer,
+            kind: RemoteControlRequestKind::AttachViewer,
+            target: RemoteControlTarget::Session {
+                session_id: session_id.clone(),
+                generation: Some(1),
+            },
+            payload: RemoteControlRequestPayload::None,
+        };
+        runtime
+            .register_remote_control_request(&request)
+            .await
+            .expect("register viewer request");
+
+        let error = runtime
+            .apply_remote_manager_cancel(
+                &session_id,
+                RemoteControlActorRole::Controller,
+                &RemoteControlCancelEnvelope {
+                    request_id: RemoteControlRequestId(
+                        "remote-manager-shell-cross-actor-cancel-1".to_string(),
+                    ),
+                    cancelled_request_id: request.request_id.clone(),
+                    reason: "controller tried to cancel viewer request".to_string(),
+                },
+            )
+            .await
+            .expect_err("cross-actor cancel should fail");
+        let scoped = error
+            .downcast_ref::<RemoteManagerCancelScopeError>()
+            .expect("typed cancel scope error");
+        assert_eq!(scoped.session_id, session_id);
+        assert_eq!(scoped.manager_actor_role, RemoteControlActorRole::Controller);
+        assert_eq!(scoped.request_actor_role, RemoteControlActorRole::Viewer);
+        assert_eq!(
+            error.to_string(),
+            "remote manager actor_role cannot cancel a request owned by another actor_role"
+        );
+
+        let stored = runtime
+            .inspect_registered_remote_control_request(&request.request_id)
+            .expect("stored request after rejected cross-actor cancel");
+        assert_eq!(stored.state, RemoteControlRequestLifecycleState::Admitted);
+        assert_eq!(stored.cancel_reason, None);
     }
 
     #[tokio::test]

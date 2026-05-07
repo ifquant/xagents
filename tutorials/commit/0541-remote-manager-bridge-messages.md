@@ -40,7 +40,7 @@ Phase 40 到上一次提交为止，已经有两层基础：
 最小消息形状和 manager 语义一一对应：
 
 - inbound `Open { session_id, actor_role }`
-- inbound `Request(RemoteControlRequestEnvelope)`
+- inbound `Request { session_id, actor_role, request }`
 - inbound `Cancel { session_id, actor_role, cancel }`
 - outbound `Opened(RemoteManagerSessionView)`
 - outbound `RequestResult(RemoteManagerRequestResult)`
@@ -53,7 +53,7 @@ Phase 40 到上一次提交为止，已经有两层基础：
 这个入口本身不发明新行为，只做一层薄分发：
 
 - `Open` -> `open_remote_manager_bridge(...)`
-- `Request` -> `apply_remote_manager_request(...)`
+- `Request` -> 先用外层 bridge scope 覆盖 envelope 的 `session_id + actor_role`，再走 `apply_remote_manager_request(...)`
 - `Cancel` -> `apply_remote_manager_cancel(...)`
 
 这样后续任何 websocket / bridge transport，只要把外部 IO 翻译成这三个 inbound message 之一，再把 runtime 返回值翻译出去，就能站在同一条 manager shell 上。
@@ -85,6 +85,38 @@ message handler 继续显式要求：
 - `actor_role`
 
 这样 runtime 在 cancel 完成后，才能回到调用方声明的那张 manager view 上刷新结果，而不是偷偷从 request record 反推一个 session 再假定 transport 想看哪张 view。
+
+### 为什么 `Request` 现在也要带 `session_id` 和 `actor_role`
+
+单独的 `RemoteControlRequestEnvelope` 会把 transport caller 声称的 scope 和 inner envelope scope 混在一起。
+
+如果 bridge message 只携带 envelope，transport client 就能伪造：
+
+- envelope 里的 `session_id`
+- envelope 里的 `actor_role`
+
+然后让 runtime 在错误的 manager scope 上执行 request，或者用更高权限的 actor role 冒充当前 bridge caller。
+
+现在 message shell 显式要求：
+
+- 外层 bridge `session_id`
+- 外层 bridge `actor_role`
+- 内层 `request`
+
+runtime handler 会先用外层 bridge scope 覆盖 inner envelope 的 `session_id + actor_role`，再继续做 admission / forward。
+
+这样 transport 真正拥有的只是 “我以哪张 manager scope 在说话”，而不是 “我可以随意声明 inner envelope 属于谁”。
+
+### 为什么 cancel 现在还要求 actor role 一致
+
+之前 `apply_remote_manager_cancel(...)` 只校验 session 一致，这意味着只要在同一个 session scope 里，一个 manager actor 就可以取消另一个 actor 挂起的 request。
+
+这次先把 contract 收紧到最保守的版本：
+
+- 同 session
+- 同 actor role
+
+只有未来真的定义了 “某种 manager actor 可以替别人 cancel” 的显式 contract，再放开这条约束。当前 bridge shell 不提前偷渡这种权限。
 
 ## 补充知识
 
