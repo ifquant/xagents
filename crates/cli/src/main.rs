@@ -3480,6 +3480,27 @@ mod tests {
     }
 
     #[test]
+    fn schema_command_output_exposes_remote_manager_bridge_variant_schemas() {
+        let output = schema_command_output().expect("schema command output");
+        let parsed_bundle = parse_schema_bundle_output(&output);
+
+        for key in [
+            "remote_manager_bridge_inbound_message",
+            "remote_manager_bridge_outbound_message",
+        ] {
+            let entry = schema_bundle_contract_entry(key);
+            let _ = entry
+                .schema(&parsed_bundle)
+                .as_object()
+                .expect("schema bundle entry should serialize as object");
+            assert!(
+                entry.variant_schema_variants(&parsed_bundle).is_some(),
+                "expected variant schema shape for {key}"
+            );
+        }
+    }
+
+    #[test]
     fn schema_bundle_pretty_json_exposes_remote_control_contract_properties() {
         let bundle = export_schema_bundle();
         let output = schema_bundle_pretty_json(&bundle).expect("schema json");

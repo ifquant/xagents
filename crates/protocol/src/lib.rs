@@ -4,7 +4,8 @@ use serde_json::{Map, Value};
 use xagents_core::{
     ExecutionEvent, PlannerContextPacket, RemoteControlCancelEnvelope,
     RemoteControlRequestEnvelope, RemoteControlRequestRecord, RemoteControlResponseEnvelope,
-    RemoteControlSessionSnapshot, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
+    RemoteControlSessionSnapshot, RemoteManagerBridgeInboundMessage,
+    RemoteManagerBridgeOutboundMessage, SessionCompaction, SessionSnapshot, ToolCall, ToolResult,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -118,7 +119,7 @@ impl SchemaBundleContractEntry {
     }
 }
 
-pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 11] = [
+pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 13] = [
     SchemaBundleContractEntry {
         key: "execution_event",
         is_variant: true,
@@ -174,6 +175,16 @@ pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 11] = [
         is_variant: false,
         schema_accessor: |bundle| &bundle.remote_control_session_snapshot,
     },
+    SchemaBundleContractEntry {
+        key: "remote_manager_bridge_inbound_message",
+        is_variant: true,
+        schema_accessor: |bundle| &bundle.remote_manager_bridge_inbound_message,
+    },
+    SchemaBundleContractEntry {
+        key: "remote_manager_bridge_outbound_message",
+        is_variant: true,
+        schema_accessor: |bundle| &bundle.remote_manager_bridge_outbound_message,
+    },
 ];
 
 /// Top-level JSON schema bundle exported by the protocol layer.
@@ -190,9 +201,12 @@ pub const SCHEMA_BUNDLE_CONTRACT: [SchemaBundleContractEntry; 11] = [
 /// - `remote_control_cancel_envelope`
 /// - `remote_control_request_record`
 /// - `remote_control_session_snapshot`
+/// - `remote_manager_bridge_inbound_message`
+/// - `remote_manager_bridge_outbound_message`
 ///
-/// `execution_event` exports a variant-oriented schema via `oneOf`; the other
-/// top-level members export object schemas.
+/// `execution_event`, `remote_manager_bridge_inbound_message`, and
+/// `remote_manager_bridge_outbound_message` export variant-oriented schemas via
+/// `oneOf`; the other top-level members export object schemas.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaBundle {
     pub execution_event: Value,
@@ -206,6 +220,8 @@ pub struct SchemaBundle {
     pub remote_control_cancel_envelope: Value,
     pub remote_control_request_record: Value,
     pub remote_control_session_snapshot: Value,
+    pub remote_manager_bridge_inbound_message: Value,
+    pub remote_manager_bridge_outbound_message: Value,
 }
 
 impl SchemaBundle {}
@@ -241,6 +257,14 @@ pub fn export_schema_bundle() -> SchemaBundle {
         .expect("schema"),
         remote_control_session_snapshot: serde_json::to_value(schema_for!(
             RemoteControlSessionSnapshot
+        ))
+        .expect("schema"),
+        remote_manager_bridge_inbound_message: serde_json::to_value(schema_for!(
+            RemoteManagerBridgeInboundMessage
+        ))
+        .expect("schema"),
+        remote_manager_bridge_outbound_message: serde_json::to_value(schema_for!(
+            RemoteManagerBridgeOutboundMessage
         ))
         .expect("schema"),
     }
@@ -347,6 +371,31 @@ mod tests {
         values.sort_unstable();
 
         assert_eq!(values, sorted_contract_keys());
+    }
+
+    #[test]
+    fn schema_bundle_contract_preserves_existing_order_and_appends_bridge_messages_at_tail() {
+        assert_eq!(
+            SCHEMA_BUNDLE_CONTRACT
+                .iter()
+                .map(|entry| entry.key_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "execution_event",
+                "planner_context_packet",
+                "session_compaction",
+                "session_snapshot",
+                "tool_call",
+                "tool_result",
+                "remote_control_request_envelope",
+                "remote_control_response_envelope",
+                "remote_control_cancel_envelope",
+                "remote_control_request_record",
+                "remote_control_session_snapshot",
+                "remote_manager_bridge_inbound_message",
+                "remote_manager_bridge_outbound_message",
+            ]
+        );
     }
 
     #[test]
@@ -595,6 +644,42 @@ mod tests {
             assert!(
                 properties.contains_key(key),
                 "missing remote control session snapshot schema key: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_manager_bridge_message_schemas_export_variant_contracts() {
+        let bundle = export_schema_bundle();
+        let inbound = contract_entry("remote_manager_bridge_inbound_message");
+        let outbound = contract_entry("remote_manager_bridge_outbound_message");
+
+        for (entry, variant_name) in [
+            (inbound, "Open"),
+            (inbound, "Request"),
+            (inbound, "Cancel"),
+            (outbound, "Opened"),
+            (outbound, "RequestResult"),
+            (outbound, "CancelResult"),
+        ] {
+            assert!(
+                entry.variant_schema_variants(&bundle).is_some(),
+                "expected variant schema for {}",
+                entry.key_str()
+            );
+            assert!(
+                entry
+                    .variant_schema_variants(&bundle)
+                    .expect("variant schema")
+                    .iter()
+                    .any(|variant| {
+                        variant
+                            .get("properties")
+                            .and_then(serde_json::Value::as_object)
+                            .is_some_and(|properties| properties.contains_key(variant_name))
+                    }),
+                "missing {variant_name} variant in {} schema",
+                entry.key_str()
             );
         }
     }
